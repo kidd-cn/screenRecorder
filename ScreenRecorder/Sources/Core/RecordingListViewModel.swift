@@ -26,6 +26,29 @@ protocol ZoomRendering {
         transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
         options: ExportVideoOptions, progress: @escaping (Double) -> Void
     ) async throws -> URL
+
+    /// 混合模式变体（02.png Task 6）：既有实现（含无头测试假件）缺省落 extension
+    /// 转发（blendMode 丢弃）；生产实现覆写本要求真转发。协议要求（非 extension
+    /// 普通方法）——存在 existential 调用须走动态派发到具体 witness。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL
+}
+
+extension ZoomRendering {
+    /// blendMode 缺省实现（既有假实现零改动缝）：丢弃 blendMode 落旧签名——假件
+    /// 消费面只钉进度/编排语义，混合模式与其无关。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await render(sourceURL: sourceURL, segments: segments, clips: clips,
+                         keyframes: keyframes, transitions: transitions, transform: transform,
+                         adjust: adjust, options: options, progress: progress)
+    }
 }
 
 /// `ZoomRendering` 生产实现：直调 OfflineZoomRenderer 静态函数（T17 消费契约零损耗转发）。
@@ -39,6 +62,18 @@ struct OfflineZoomRendererService: ZoomRendering {
             sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
             transitions: transitions, transform: transform, adjust: adjust,
             options: options, progress: progress)
+    }
+
+    /// 混合模式真转发（覆写 extension 缺省——blendMode 落渲染器 blend 分派）。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
+            transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, options: options, progress: progress)
     }
 }
 
@@ -391,6 +426,7 @@ final class RecordingListViewModel: ObservableObject {
                     clips: [EditClip] = [], keyframes: [EditKeyframe] = [],
                     transitions: [Int: EditTransition] = [:],
                     transform: EditTransform = .identity, adjust: EditAdjust = .identity,
+                    blendMode: EditBlendMode = .normal,
                     options: ExportVideoOptions) async -> URL? {
         guard !zoomRenderInFlight, !exportInFlight else { return nil }
         zoomRenderInFlight = true
@@ -417,6 +453,7 @@ final class RecordingListViewModel: ObservableObject {
                 transitions: transitions,
                 transform: transform.validated,
                 adjust: adjust.validated,
+                blendMode: blendMode,
                 options: options, progress: forward)
             await refresh() // 自动入列（成功产物立即可见；_压缩.mp4 先例）
             // Q6 编辑导出后动作（仅本编排挂钩）：偏好**导出完成时刻**读缝（两次导出间

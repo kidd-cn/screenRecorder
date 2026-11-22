@@ -787,6 +787,7 @@ final class ZoomEditorModel: ObservableObject {
                 itemRef, segments: document.zoomSegments, clips: document.clips,
                 keyframes: document.keyframes, transitions: document.transitions,
                 transform: document.transform, adjust: document.adjust,
+                blendMode: document.blendMode,
                 options: exportOptions)
             // 配乐混音（批次 4b）：渲染成功且有配乐 → AVMutableComposition 双音轨混音，
             // 原地替换成片（tmp 导出后替换）。

@@ -519,15 +519,23 @@ enum OfflineZoomRenderer {
 
     /// 画面变换（剪映 02.png 画面面板，纯函数）：以画布中心为基准旋转+缩放、按画布
     /// 比例平移，余处填黑；圆角用 CIRoundedRectangleGenerator 生成 alpha 掩膜。
+    /// scaleY 非 nil → 纵向独立缩放（非等比）；flipH → 水平翻转（中心镜像，并进
+    /// x 缩放符号）。尾部合成按 `blend` 分派（02.png「混合」面板，Task 6 接线）：
+    /// normal = `composited(over: black)`（逐位不变）；其余五模式走对应 `CIBlendMode*`
+    /// 滤镜对黑底画布混合（黑底 = 内容下方图层）。
     static func applyingFrameTransform(_ image: CIImage,
-                                       transform: EditTransform) -> CIImage {
+                                       transform: EditTransform,
+                                       blend: EditBlendMode = .normal) -> CIImage {
         let clean = transform.validated
         let extent = image.extent
         let width = extent.width
         let height = extent.height
         var affine = CGAffineTransform(translationX: extent.midX, y: extent.midY)
         affine = affine.rotated(by: CGFloat(clean.rotationDegrees) * .pi / 180)
-        affine = affine.scaledBy(x: CGFloat(clean.scale), y: CGFloat(clean.scale))
+        // scaleY 非等比纵向独立（nil = 等比跟随 scale）；flipH 以中心负 x 缩放镜像。
+        // 等比 + 不翻转时与旧式 scaledBy(x: scale, y: scale) 同式逐位一致。
+        affine = affine.scaledBy(x: CGFloat(clean.scale) * (clean.flipH ? -1 : 1),
+                                 y: CGFloat(clean.scaleY ?? clean.scale))
         affine = affine.translatedBy(x: -extent.midX, y: -extent.midY)
         affine = affine.translatedBy(x: width * CGFloat(clean.offsetX),
                                      y: height * CGFloat(clean.offsetY))
@@ -549,7 +557,26 @@ enum OfflineZoomRenderer {
         }
         // 收束回画布（旋转/平移可能超出 extent——多余部分裁掉、空处由黑底合成）
         let black = CIImage(color: .black).cropped(to: extent)
-        return transformed.cropped(to: extent).composited(over: black)
+        let cropped = transformed.cropped(to: extent)
+        switch blend {
+        case .normal:
+            return cropped.composited(over: black)
+        case .screen:
+            return cropped.applyingFilter("CIScreenBlendMode",
+                                          parameters: [kCIInputBackgroundImageKey: black])
+        case .multiply:
+            return cropped.applyingFilter("CIMultiplyBlendMode",
+                                          parameters: [kCIInputBackgroundImageKey: black])
+        case .overlay:
+            return cropped.applyingFilter("CIOverlayBlendMode",
+                                          parameters: [kCIInputBackgroundImageKey: black])
+        case .darken:
+            return cropped.applyingFilter("CIDarkenBlendMode",
+                                          parameters: [kCIInputBackgroundImageKey: black])
+        case .lighten:
+            return cropped.applyingFilter("CILightenBlendMode",
+                                          parameters: [kCIInputBackgroundImageKey: black])
+        }
     }
 
     /// 音频线性重采样（变速·v1 变调）：按 speed 对源 PCM 帧最近邻抽帧/复制，构造新
@@ -774,11 +801,15 @@ enum OfflineZoomRenderer {
     /// 规整；clips 空 = 全程恒等直通转码。折叠语义：clips 定义成品轨——源帧 PTS t 经
     /// `EditDocument.outputTime(t)` 映射（裁掉区间 nil = 跳帧；速度 ≠ 1 由映射折算），
     /// 缩放段照常在源时间轴上查找变换（映射不动源坐标语义）。含剪辑痕迹 → 输出命名
-    /// `_剪辑.mp4`，否则 `_缩放.mp4`。`context` 供 headless 测试注入软件渲染上下文。
+    /// `_剪辑.mp4`，否则 `_缩放.mp4`。画面变换逐帧取 `effectiveTransform(atOutputTime:)`
+    ///（变换关键帧插值覆盖，无关键帧 = 静态原样）；`blendMode`（02.png 混合）走
+    /// applyingFrameTransform 尾部分派（normal = 既有填黑合成不变）。
+    /// `context` 供 headless 测试注入软件渲染上下文。
     static func render(sourceURL: URL, segments: [ZoomSegment], clips: [EditClip]? = nil,
                        keyframes: [EditKeyframe] = [], transitions: [Int: EditTransition] = [:],
                        transform: EditTransform = .identity,
                        adjust: EditAdjust = .identity,
+                       blendMode: EditBlendMode = .normal,
                        options: ExportVideoOptions,
                        progress: @escaping (Double) -> Void,
                        context: CIContext = CIContext(options: [.useSoftwareRenderer: false])) async throws -> URL {
@@ -803,7 +834,8 @@ enum OfflineZoomRenderer {
         let editDocument = EditDocument(
             clips: validatedClips ?? EditDocument.initial(duration: durationSeconds).clips,
             zoomSegments: [], keyframes: keyframes,
-            transitions: validatedTransitions, transform: transform, adjust: adjust)
+            transitions: validatedTransitions, transform: transform, adjust: adjust,
+            blendMode: blendMode)
 
         let naturalSize = try await videoTrack.load(.naturalSize)
         let preferredTransform = try await videoTrack.load(.preferredTransform)
@@ -1178,17 +1210,20 @@ enum OfflineZoomRenderer {
                 .concatenating(canvasScale)
 
             // 画面变换（剪映 02.png「画面」面板）：缩放/位置/旋转/圆角——画布不变、余处填黑。
-            let frameTransform = editDocument.transform
+            // 变换关键帧（Task 6）：逐属性按成品时间插值覆盖静态值；无关键帧时恰为
+            // 静态变换（直通判定与变换路径行为逐位不变）。
+            let frameTransform = editDocument.effectiveTransform(atOutputTime: outSeconds)
             let hasFrameTransform = !frameTransform.isIdentity
             let adjustValue = editDocument.adjust
             let hasAdjust = !adjustValue.isIdentity
             var outputBuffer: CVPixelBuffer
-            if total == .identity && !hasFrameTransform && !hasAdjust {
-                outputBuffer = sourceBuffer // 无缩放/变换且画布同尺寸：零渲染直通
+            if total == .identity && !hasFrameTransform && !hasAdjust && blendMode == .normal {
+                outputBuffer = sourceBuffer // 无缩放/变换/混合且画布同尺寸：零渲染直通
             } else {
                 var image = CIImage(cvPixelBuffer: sourceBuffer).transformed(by: total)
-                if hasFrameTransform {
-                    image = OfflineZoomRenderer.applyingFrameTransform(image, transform: frameTransform)
+                if hasFrameTransform || blendMode != .normal {
+                    image = OfflineZoomRenderer.applyingFrameTransform(image, transform: frameTransform,
+                                                                       blend: blendMode)
                 }
                 if hasAdjust {
                     image = OfflineZoomRenderer.applyingAdjust(image, adjust: adjustValue)

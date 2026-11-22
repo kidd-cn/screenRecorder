@@ -153,8 +153,8 @@ struct EditAdjust: Codable, Equatable {
 }
 
 /// 混合模式（剪映 02.png「基础-混合」复刻，2026-11-22 批次）：作用于成片画布上的
-/// 视频内容与黑底画布的合成方式。渲染接线在后续任务（applyingFrameTransform blend
-/// 分派）；rawValue 直落草稿 JSON。
+/// 视频内容与黑底画布的合成方式。渲染接线：applyingFrameTransform 尾部 blend 分派
+///（Task 6）；rawValue 直落草稿 JSON。
 enum EditBlendMode: String, Codable, CaseIterable {
     case normal, screen, multiply, overlay, darken, lighten
 
@@ -365,7 +365,7 @@ struct EditDocument: Codable, Equatable {
     var transform: EditTransform
     /// 画面调整（亮度/对比度/饱和度；剪映 02.png 调整面板）。
     var adjust: EditAdjust
-    /// 混合模式（normal = 原样；剪映 02.png 混合；渲染接线后续任务）。
+    /// 混合模式（normal = 原样；剪映 02.png 混合；渲染接线 Task 6）。
     var blendMode: EditBlendMode = .normal
     /// 配音槽（nil = 未配音；渲染混音后续任务；音量钳制归模型层闸）。
     var voiceover: EditVoiceover?
@@ -582,6 +582,33 @@ struct EditDocument: Codable, Equatable {
             return clip.speed
         }
         return nil
+    }
+
+    // MARK: 画面变换插值（02.png Task 6：导出渲染逐属性关键帧覆盖）
+
+    /// 渲染帧的生效变换（纯函数）：静态 transform **逐属性**被关键帧插值覆盖——设有
+    /// 该属性帧的插值优先（三态口径同 `EditKeyframe.value(of:atOutputTime:keyframes:)`：
+    /// 首帧前取首帧、末帧后取末帧）；某属性无任何帧 → 保持静态值。scale 与 scaleY
+    /// 独立寻址：等比文档（scaleY 静态 nil）一旦出现 scaleY 帧，覆盖后即为非等比；
+    /// flipH 无关键帧属性（不可插值），恒透传静态值。输出过 `validated` 收口
+    ///（关键帧值经 validate 已钳制，此处为防御性兜底——手改草稿直塞未验值的最后闸）。
+    /// 无关键帧时返回值恰等于静态 transform（渲染直通路径逐位不变的基座）。
+    func effectiveTransform(atOutputTime t: TimeInterval) -> EditTransform {
+        EditTransform(
+            scale: EditKeyframe.value(of: .scale, atOutputTime: t, keyframes: keyframes)
+                ?? transform.scale,
+            scaleY: EditKeyframe.value(of: .scaleY, atOutputTime: t, keyframes: keyframes)
+                ?? transform.scaleY,
+            offsetX: EditKeyframe.value(of: .offsetX, atOutputTime: t, keyframes: keyframes)
+                ?? transform.offsetX,
+            offsetY: EditKeyframe.value(of: .offsetY, atOutputTime: t, keyframes: keyframes)
+                ?? transform.offsetY,
+            rotationDegrees: EditKeyframe.value(of: .rotationDegrees, atOutputTime: t, keyframes: keyframes)
+                ?? transform.rotationDegrees,
+            cornerRadius: EditKeyframe.value(of: .cornerRadius, atOutputTime: t, keyframes: keyframes)
+                ?? transform.cornerRadius,
+            flipH: transform.flipH)
+            .validated
     }
 
     // MARK: 剪映式编辑操作（纯函数——模型统一闸 + 钉测共用）

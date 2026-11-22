@@ -278,6 +278,38 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(wild.validated.scaleY ?? 0, 4, accuracy: 1e-9)
     }
 
+    // MARK: 导出渲染——变换关键帧逐属性覆盖（02.png Task 6）
+
+    func testEffectiveTransformOverridesPerProperty() throws {
+        // 静态 scale=1.5 / offsetX=0.25 / offsetY=−0.5；关键帧 scale 0→2、scaleY
+        // 0.5→1.5（帧挂 [0s, 2s]）。scale=0 经 validate 钳到 0.1 → 中点插值
+        // (0.1+2)/2 = 1.05（≠ 静态 1.5，覆盖证明）。
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 10)],
+            zoomSegments: [],
+            keyframes: [
+                EditKeyframe(outputTime: 0, scale: 0, scaleY: 0.5),
+                EditKeyframe(outputTime: 2, scale: 2, scaleY: 1.5),
+            ],
+            transform: EditTransform(scale: 1.5, scaleY: nil, offsetX: 0.25, offsetY: -0.5))
+        let mid = document.effectiveTransform(atOutputTime: 1)
+        XCTAssertEqual(mid.scale, 1.05, accuracy: 1e-9, "scale 中点被关键帧插值覆盖（非静态 1.5）")
+        // scaleY 独立插值：中点 (0.5+1.5)/2 = 1.0，与 scale（1.05）互不相扰
+        XCTAssertEqual(try XCTUnwrap(mid.scaleY), 1.0, accuracy: 1e-9, "scaleY 独立插值")
+        // 无帧属性保持静态值
+        XCTAssertEqual(mid.offsetX, 0.25, accuracy: 1e-9, "offsetX 无帧 → 静态值")
+        XCTAssertEqual(mid.offsetY, -0.5, accuracy: 1e-9)
+        XCTAssertEqual(mid.rotationDegrees, 0, accuracy: 1e-9)
+        XCTAssertEqual(mid.cornerRadius, 0, accuracy: 1e-9)
+        XCTAssertFalse(mid.flipH)
+        // 插值三态同口径：首帧前取首帧、末帧后取末帧
+        XCTAssertEqual(document.effectiveTransform(atOutputTime: 0).scale, 0.1, accuracy: 1e-9)
+        XCTAssertEqual(document.effectiveTransform(atOutputTime: 5).scale, 2, accuracy: 1e-9)
+        // 无关键帧 → 恰为静态变换（渲染直通路径行为不变的面）
+        let plain = EditDocument.initial(duration: 10)
+        XCTAssertEqual(plain.effectiveTransform(atOutputTime: 1), plain.transform)
+    }
+
     // MARK: 定格 / 倒放（02.png 复刻）
 
     func testFrozenAndReversedClipsMappingAndValidate() throws {

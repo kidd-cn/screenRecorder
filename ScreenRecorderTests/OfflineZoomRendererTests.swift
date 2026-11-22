@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import CoreMedia
 import CoreVideo
 import XCTest
@@ -698,6 +699,58 @@ final class OfflineZoomRendererTests: XCTestCase {
         let frame = try await generator.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image
         let pixel = try pixelComponents(of: frame, x: 150, y: 170)
         XCTAssertGreaterThan(pixel.0, 0.25, "亮度 +0.25 后背景提亮")
+    }
+
+    /// 画面变换钉测（02.png Task 6）：非等比 scaleY / flipH / 混合模式——
+    /// `applyingFrameTransform` 纯函数直测（程序生成非对称输入 + 软件 CIContext 渲染 +
+    /// 像素探针，同文件夹具/取色纪律）。CI 坐标系 y 向上、探针 y 以内存行计
+    ///（64px 高：行 r ↔ CI y = 64−r），纵向断言坐标已按此换算。
+    func testApplyingFrameTransformNonUniformFlipBlend() throws {
+        let canvas = CGRect(x: 0, y: 0, width: 64, height: 64)
+        // 输入 A：左半白 / 右半黑（水平非对称——flipH/blend 探针）
+        let leftWhite = CIImage(color: .white)
+            .cropped(to: CGRect(x: 0, y: 0, width: 32, height: 64))
+            .composited(over: CIImage(color: .black).cropped(to: canvas))
+        // 输入 B：上半白 / 下半黑（垂直非对称——scaleY 探针）
+        let topWhite = CIImage(color: .white)
+            .cropped(to: CGRect(x: 0, y: 32, width: 64, height: 32))
+            .composited(over: CIImage(color: .black).cropped(to: canvas))
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        func render(_ image: CIImage) throws -> CGImage {
+            try XCTUnwrap(context.createCGImage(image, from: canvas), "软件 CI 渲染失败")
+        }
+
+        // 基线（恒等）：左白右黑
+        let baseline = try render(OfflineZoomRenderer.applyingFrameTransform(leftWhite, transform: .identity))
+        try assertPixel(baseline, x: 8, y: 32, near: (1, 1, 1), "基线：左半白")
+        try assertPixel(baseline, x: 56, y: 32, near: (0, 0, 0), "基线：右半黑")
+        // flipH → 水平镜像：左右颠倒
+        let flipped = try render(OfflineZoomRenderer.applyingFrameTransform(
+            leftWhite, transform: EditTransform(flipH: true)))
+        try assertPixel(flipped, x: 8, y: 32, near: (0, 0, 0), "flipH：左半变黑（原右半）")
+        try assertPixel(flipped, x: 56, y: 32, near: (1, 1, 1), "flipH：右半变白（原左半）")
+
+        // scaleY=0.5（scale=1）→ 纵向压半：内容带 CI y ∈ [16,48)，白带 CI y ∈ [32,48)
+        //（↔ 内存行 [16,32)），上下各 1/4 空出；横向仍铺满（非等比）。
+        let squashed = try render(OfflineZoomRenderer.applyingFrameTransform(
+            topWhite, transform: EditTransform(scale: 1, scaleY: 0.5)))
+        try assertPixel(squashed, x: 8, y: 24, near: (1, 1, 1), "scaleY：左缘仍白（横向未缩）")
+        try assertPixel(squashed, x: 32, y: 8, near: (0, 0, 0), "scaleY：顶 1/4 空出")
+        try assertPixel(squashed, x: 32, y: 56, near: (0, 0, 0), "scaleY：底 1/4 空出")
+        // uniform scale=0.5 对照（同一输入）：横向也缩 → 左缘同位探针变黑，
+        // 与 squashed 的白即非等比差异证明。
+        let uniform = try render(OfflineZoomRenderer.applyingFrameTransform(
+            topWhite, transform: EditTransform(scale: 0.5)))
+        try assertPixel(uniform, x: 8, y: 24, near: (0, 0, 0), "uniform：左缘空出（横向缩进对照）")
+        try assertPixel(uniform, x: 24, y: 24, near: (1, 1, 1), "uniform：内容仍在（仅缩小）")
+
+        // blend .multiply 对黑底 → 输出 ≠ normal（乘黑全黑；normal 保持内容）
+        let blendNormal = try render(OfflineZoomRenderer.applyingFrameTransform(leftWhite, transform: .identity))
+        let blended = try render(OfflineZoomRenderer.applyingFrameTransform(
+            leftWhite, transform: .identity, blend: .multiply))
+        try assertPixel(blendNormal, x: 16, y: 32, near: (1, 1, 1), "normal：内容原样")
+        try assertPixel(blended, x: 16, y: 32, near: (0, 0, 0), "multiply：乘黑底变黑（≠ normal）")
+        try assertPixel(blended, x: 48, y: 32, near: (0, 0, 0), "multiply：右半仍黑")
     }
 
     /// 黑场转场集成钉测（批次 4c-2 Task B）：2s 夹具切两 clip、缝 1 处挂黑场 0.4s
