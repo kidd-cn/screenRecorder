@@ -88,7 +88,7 @@ func testKeyframeMultiPropertyValidateAndInterpolation() {
         EditKeyframe(outputTime: 0.5, rotationDegrees: 200),  // 钳 180
     ])
     XCTAssertEqual(frames.count, 3)
-    XCTAssertEqual(frames[0].rotationDegrees ?? 0, 180, accuracy: 1e-9)
+    XCTAssertEqual(frames[1].rotationDegrees ?? 0, 180, accuracy: 1e-9) // validate 升序——[t0 音量帧, t0.5 旋转帧, t1 scale 帧]
     // volume 仅 0 处一帧 → 首帧前/后取首帧值
     XCTAssertEqual(EditKeyframe.value(of: .volume, atOutputTime: 0.5, keyframes: frames) ?? 0,
                    0.2, accuracy: 1e-9)
