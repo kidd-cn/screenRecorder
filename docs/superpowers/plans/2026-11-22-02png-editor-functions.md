@@ -204,7 +204,7 @@ func testDraftV5DecodesWithoutNewFields() throws {
   - `EditDocument.insertingClip(_ clip: EditClip, at index: Int) -> EditDocument`：插入 clip；插入点（新 clip 输出起点）右侧 keyframes `outputTime += clip.displayDuration`；transitions 接缝下标 ≥ index → +1（validate 收口越界）；validate 全文。
   - `EditDocument.keyframesShifted(after anchor: TimeInterval, by delta: TimeInterval) -> [EditKeyframe]`：`outputTime >= anchor` → `+delta` 后 validate（Task 4 整帧保留口径）。
   - `EditDocument.trimmedClip(at index: Int, sourceStart: TimeInterval, sourceEnd: TimeInterval) -> EditDocument`：裁剪统一面——旧输出区间 [outStart, outEnd)，新 [outStart, outStart + newDuration)；被裁掉的输出窗内关键帧丢弃、右侧 `−Δ` 平移；transitions 下标不变（clip 数不变）。
-  - `movingSeam`（既有 :440-467）补关键帧语义：缝两侧源窗口变化的输出窗内关键帧丢弃、右侧按净 Δ（新总时长 − 旧总时长）平移。
+  - `movingSeam`（既有 :440-467）补关键帧语义：缝两侧源窗口变化的输出窗内关键帧丢弃、窗右侧按**被裁窗长**平移（同侧收缩/找回混合时以内容锚定为准——收缩窗长即右侧位移量；等速共享切点下「净 Δ」口径不成立）
 
 - [ ] **Step 1: 写失败测试**
 
