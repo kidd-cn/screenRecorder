@@ -141,25 +141,100 @@ struct EditTransition: Codable, Equatable {
     static let durationRange: ClosedRange<TimeInterval> = 0.2...2.0
 }
 
-/// 音量关键帧（剪辑 v2 批次 4c-2）：**成品时间轴**上锚定的原声音量点。相邻帧线性
-/// 插值；首帧前取首帧值、末帧后取末帧值；无关键帧 → 自动首尾 0.5s 淡入淡出（4c-1）。
+/// 关键帧（02.png 复刻批次 A 泛化；剪辑 v2 批次 4c-2 起点）：**成品时间轴**上锚定的
+/// 多属性点。各属性独立插值：相邻设值帧线性、首帧前取首帧值、末帧后取末帧值；某属性
+/// 无任何帧 → nil（volume nil 时回退自动首尾 0.5s 淡入淡出，4c-1）。nil = 该帧不含
+/// 此属性（不参与该属性的钳制与插值）。
 struct EditKeyframe: Codable, Equatable {
-    var outputTime: TimeInterval
-    var volume: Double
-
-    init(outputTime: TimeInterval, volume: Double) {
-        self.outputTime = outputTime
-        self.volume = volume
+    /// 关键帧属性种类（`value(of:atOutputTime:keyframes:)` / `clamp(_:for:)` 寻址用）。
+    enum Property: CaseIterable {
+        case volume, scale, scaleY, offsetX, offsetY, rotationDegrees, cornerRadius
     }
 
-    /// 关键帧集校验 + 规整：时间有限非负、音量钳 0…1、**先排序后去重**（1e-6 内保留
-    /// 先者——去重若在排序前执行，无序输入会把更早时间误判为重复而丢弃）。
+    /// 输出时间（成品时间轴秒，≥ 0）。
+    var outputTime: TimeInterval
+    /// 原声音量 0…1（nil = 非音量帧）。
+    var volume: Double?
+    /// 缩放 0.1…4（1 = 100%）。
+    var scale: Double?
+    /// 垂直缩放 0.1…4（非等比缩放）。
+    var scaleY: Double?
+    /// 水平偏移（画布宽度比例，−1…1）。
+    var offsetX: Double?
+    /// 垂直偏移（画布高度比例，−1…1）。
+    var offsetY: Double?
+    /// 旋转角度（度，−180…180）。
+    var rotationDegrees: Double?
+    /// 圆角（min(宽,高) 比例，0…0.5）。
+    var cornerRadius: Double?
+
+    /// 成员逐一构造（既有 `EditKeyframe(outputTime:volume:)` 调用点原样兼容；
+    /// 未指定属性 = nil）。
+    init(outputTime: TimeInterval, volume: Double? = nil, scale: Double? = nil,
+         scaleY: Double? = nil, offsetX: Double? = nil, offsetY: Double? = nil,
+         rotationDegrees: Double? = nil, cornerRadius: Double? = nil) {
+        self.outputTime = outputTime
+        self.volume = volume
+        self.scale = scale
+        self.scaleY = scaleY
+        self.offsetX = offsetX
+        self.offsetY = offsetY
+        self.rotationDegrees = rotationDegrees
+        self.cornerRadius = cornerRadius
+    }
+
+    /// 该帧上的属性值（nil = 未设）。
+    func value(of property: Property) -> Double? {
+        switch property {
+        case .volume: return volume
+        case .scale: return scale
+        case .scaleY: return scaleY
+        case .offsetX: return offsetX
+        case .offsetY: return offsetY
+        case .rotationDegrees: return rotationDegrees
+        case .cornerRadius: return cornerRadius
+        }
+    }
+
+    private mutating func setValue(_ newValue: Double?, for property: Property) {
+        switch property {
+        case .volume: volume = newValue
+        case .scale: scale = newValue
+        case .scaleY: scaleY = newValue
+        case .offsetX: offsetX = newValue
+        case .offsetY: offsetY = newValue
+        case .rotationDegrees: rotationDegrees = newValue
+        case .cornerRadius: cornerRadius = newValue
+        }
+    }
+
+    /// 单属性钳制（validate 用；区间与 EditTransform.validated 同口径）。
+    static func clamp(_ value: Double, for property: Property) -> Double {
+        switch property {
+        case .volume: return min(max(value, 0), 1)
+        case .scale, .scaleY: return min(max(value, 0.1), 4)
+        case .offsetX, .offsetY: return min(max(value, -1), 1)
+        case .rotationDegrees: return min(max(value, -180), 180)
+        case .cornerRadius: return min(max(value, 0), 0.5)
+        }
+    }
+
+    /// 关键帧集校验 + 规整：时间有限非负、逐属性钳制（volume 0…1 / scale、scaleY
+    /// 0.1…4 / offset ±1 / rotation ±180 / corner 0…0.5；已设属性任一非有限 → 整帧
+    /// 丢弃，延续音量口径）、**至少一属性非 nil 否则丢帧**、**先排序后去重**（1e-6 内
+    /// 保留先者——去重若在排序前执行，无序输入会把更早时间误判为重复而丢弃）。
     static func validate(_ keyframes: [EditKeyframe]) -> [EditKeyframe] {
         var cleaned: [EditKeyframe] = []
         for var keyframe in keyframes {
-            guard keyframe.outputTime.isFinite, keyframe.outputTime >= 0,
-                  keyframe.volume.isFinite else { continue }
-            keyframe.volume = min(max(keyframe.volume, 0), 1)
+            guard keyframe.outputTime.isFinite, keyframe.outputTime >= 0 else { continue }
+            var kept = false
+            for property in Property.allCases {
+                guard let raw = keyframe.value(of: property) else { continue }
+                guard raw.isFinite else { kept = false; break }
+                keyframe.setValue(clamp(raw, for: property), for: property)
+                kept = true
+            }
+            guard kept else { continue } // 全 nil（或含非有限值）→ 丢帧
             cleaned.append(keyframe)
         }
         let sorted = cleaned.sorted { $0.outputTime < $1.outputTime }
@@ -173,20 +248,31 @@ struct EditKeyframe: Codable, Equatable {
         return result
     }
 
-    /// 插值（纯函数）：帧间线性；首帧前=首帧值；末帧后=末帧值；空集 → nil（回退自动淡入淡出）。
+    /// 音量插值（4c-2 口径保留；sourceGain / renderPitchPreservedAudio 调用方不动）。
     static func volume(atOutputTime t: TimeInterval, keyframes: [EditKeyframe]) -> Double? {
-        let sorted = keyframes // validate 后有序；调用方闸保证
-        guard let first = sorted.first else { return nil }
-        if t <= first.outputTime { return first.volume }
-        guard let last = sorted.last else { return nil }
-        if t >= last.outputTime { return last.volume }
-        for (previous, next) in zip(sorted, sorted.dropFirst()) where t >= previous.outputTime && t <= next.outputTime {
-            let span = next.outputTime - previous.outputTime
-            guard span > 1e-9 else { return next.volume }
-            let progress = (t - previous.outputTime) / span
-            return previous.volume + (next.volume - previous.volume) * progress
+        value(of: .volume, atOutputTime: t, keyframes: keyframes)
+    }
+
+    /// 属性插值（纯函数；音量插值算法按属性泛化）：仅**设有该属性**的帧参与（缺属性
+    /// 帧不参与该属性插值）。帧间线性；首帧前 = 首个设值帧；末帧后 = 末个设值帧；
+    /// 空集 / 无该属性帧 → nil。
+    static func value(of property: Property, atOutputTime t: TimeInterval,
+                      keyframes: [EditKeyframe]) -> Double? {
+        let frames = keyframes.compactMap { keyframe -> (time: TimeInterval, value: Double)? in
+            keyframe.value(of: property).map { (time: keyframe.outputTime, value: $0) }
         }
-        return last.volume
+        guard let first = frames.first else { return nil }
+        if t <= first.time { return first.value }
+        guard let last = frames.last else { return nil }
+        if t >= last.time { return last.value }
+        for (previous, next) in zip(frames, frames.dropFirst())
+        where t >= previous.time && t <= next.time {
+            let span = next.time - previous.time
+            guard span > 1e-9 else { return next.value }
+            let progress = (t - previous.time) / span
+            return previous.value + (next.value - previous.value) * progress
+        }
+        return last.value
     }
 }
 

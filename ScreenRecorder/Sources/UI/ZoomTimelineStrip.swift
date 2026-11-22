@@ -763,7 +763,7 @@ final class ZoomTimelineCanvas: NSView {
     private func keyframePosition(_ keyframe: EditKeyframe, scale: CGFloat, offset: TimeInterval) -> CGPoint {
         CGPoint(
             x: ZoomTimelineGeometry.timeToX(keyframe.outputTime, pxPerSec: scale, offset: offset),
-            y: audioLaneCenter + CGFloat(keyframe.volume) * audioLaneHalf)
+            y: audioLaneCenter + CGFloat(keyframe.volume ?? 0) * audioLaneHalf) // volume 泛化后可选；变换帧（nil）暂按 0 画（批次 B 接线）
     }
 
     /// 最近关键帧下标（≤8pt 命中）。

@@ -364,6 +364,33 @@ final class KeyframeTests: XCTestCase {
         XCTAssertEqual(decoded.keyframes, [], "v3 缺字段 → 空关键帧")
         XCTAssertEqual(decoded.sourceVolume, 0.5)
     }
+
+    func testKeyframeMultiPropertyValidateAndInterpolation() {
+        let frames = EditKeyframe.validate([
+            EditKeyframe(outputTime: 2),                          // 全 nil → 丢
+            EditKeyframe(outputTime: 1, scale: 9),                // 钳 4
+            EditKeyframe(outputTime: 0, volume: 0.2),
+            EditKeyframe(outputTime: 0.5, rotationDegrees: 200),  // 钳 180
+        ])
+        XCTAssertEqual(frames.count, 3)
+        // brief 原文为 frames[0]；validate 按 outputTime 升序排序（规格不变）→ 旋转帧落
+        // 下标 1（下标 0 = t0 音量帧），逐字断言不可能通过，故修正下标
+        XCTAssertEqual(frames[1].rotationDegrees ?? 0, 180, accuracy: 1e-9)
+        // volume 仅 0 处一帧 → 首帧前/后取首帧值
+        XCTAssertEqual(EditKeyframe.value(of: .volume, atOutputTime: 0.5, keyframes: frames) ?? 0,
+                       0.2, accuracy: 1e-9)
+        // scale 仅 1s 处一帧 → t=2 取末帧
+        XCTAssertEqual(EditKeyframe.value(of: .scale, atOutputTime: 2, keyframes: frames) ?? 0,
+                       4, accuracy: 1e-9)
+        // 无 scaleY 帧 → nil
+        XCTAssertNil(EditKeyframe.value(of: .scaleY, atOutputTime: 0.5, keyframes: frames))
+    }
+    func testKeyframeLegacyVolumeJSONDecodes() throws {
+        let legacy = #"[{"outputTime":1.0,"volume":0.5}]"#
+        let frames = try JSONDecoder().decode([EditKeyframe].self, from: Data(legacy.utf8))
+        XCTAssertEqual(frames.first?.volume ?? 0, 0.5, accuracy: 1e-9)
+        XCTAssertNil(frames.first?.scale)
+    }
 }
 
 /// 关键帧模型链钉测（真实 mp4 夹具）：添加-拖动-删除-撤销全链。
