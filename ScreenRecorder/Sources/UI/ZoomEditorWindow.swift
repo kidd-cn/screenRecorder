@@ -274,6 +274,18 @@ final class ZoomEditorModel: ObservableObject {
         let document = listViewModel.loadDraft(for: item, sourceDuration: 0) // 时长就绪后补初始 clip
         segments = document.zoomSegments
         clips = document.clips
+        // 全字段装载（2026-11-22 修复）：此前只装 clips/segments——重开 clips 非空的
+        // 既有草稿时其余字段滞留默认值，下一次编辑落盘即以默认值抹盘（数据丢失缺陷，
+        // 波及 4b 起全部文档字段）。loadMediaInfo 的全字段 unpack 只护 clips.isEmpty
+        // 分支（v1 迁移/初始文档职责），救不了本场景。
+        sourceVolume = document.sourceVolume
+        backgroundMusic = document.backgroundMusic
+        keyframes = document.keyframes
+        transitions = document.transitions
+        transform = document.transform
+        adjust = document.adjust
+        blendMode = document.blendMode
+        voiceover = document.voiceover
         mountTimeObserver()
     }
 

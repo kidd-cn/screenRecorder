@@ -303,6 +303,66 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertTrue(edited.transform.flipH, "波纹删除后 flipH 仍在")
     }
 
+    /// 草稿重开全字段装载钉测（2026-11-22 修复）：init 曾只装 clips/segments——重开
+    /// clips 非空的草稿时其余字段滞留默认值，下一次编辑落盘即以默认值抹盘。现 init
+    /// 装载全部文档字段；loadMediaInfo 的 unpack 只护 clips.isEmpty 分支救不了本场景。
+    @MainActor
+    func testDraftReopenLoadsAllFieldsIntoModel() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DraftReopen-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("重开夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        // 先落草稿（重开场景：草稿先于模型存在；clips 非空 → loadMediaInfo 分支跳过）
+        var transform = EditTransform()
+        transform.scale = 1.5; transform.scaleY = 0.7; transform.flipH = true
+        let music = EditMusicTrack(bookmark: Data("书签".utf8), name: "配乐.mp3", volume: 0.5)
+        let voiceover = EditVoiceover(fileName: "配音.m4a", volume: 0.8)
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 0.5, reversed: true),
+                    EditClip(sourceStart: 0.5, sourceEnd: 1, frozenDuration: 0.3)],
+            zoomSegments: [],
+            sourceVolume: 0.8,
+            backgroundMusic: music,
+            keyframes: [EditKeyframe(outputTime: 0.2, volume: 0.4, scale: 2, offsetX: 0.1)],
+            transform: transform, blendMode: .screen, voiceover: voiceover), for: item)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo() // 镜像真实重开链路；clips 非空 → unpack 分支不执行
+
+        XCTAssertEqual(model.clips.count, 2)
+        XCTAssertEqual(model.sourceVolume, 0.8, accuracy: 1e-9, "init 装载 sourceVolume")
+        XCTAssertEqual(model.backgroundMusic, music, "init 装载 backgroundMusic")
+        XCTAssertEqual(model.keyframes.count, 1, "init 装载 keyframes")
+        XCTAssertEqual(model.transform.scaleY ?? 0, 0.7, accuracy: 1e-9, "init 装载 transform.scaleY")
+        XCTAssertTrue(model.transform.flipH, "init 装载 transform.flipH")
+        XCTAssertEqual(model.blendMode, .screen, "init 装载 blendMode")
+        XCTAssertEqual(model.voiceover, voiceover, "init 装载 voiceover")
+
+        // 无关编辑后全字段存活 + 草稿回读仍含全字段（修复前：init 丢字段 → 落盘即抹）
+        model.addSegment(at: 0.5)
+        XCTAssertEqual(model.segments.count, 1, "无关编辑确已发生")
+        XCTAssertEqual(model.blendMode, .screen, "无关编辑后 blendMode 存活")
+        XCTAssertEqual(model.voiceover, voiceover, "无关编辑后 voiceover 存活")
+        XCTAssertEqual(model.sourceVolume, 0.8, accuracy: 1e-9)
+        XCTAssertEqual(model.backgroundMusic, music)
+        XCTAssertEqual(model.keyframes.first?.scale ?? 0, 2, accuracy: 1e-9)
+        let draft = vm.loadDraft(for: item, sourceDuration: 1.0)
+        XCTAssertEqual(draft.blendMode, .screen, "草稿回读 blendMode")
+        XCTAssertEqual(draft.voiceover, voiceover, "草稿回读 voiceover")
+        XCTAssertEqual(draft.sourceVolume, 0.8, accuracy: 1e-9, "草稿回读 sourceVolume")
+        XCTAssertEqual(draft.backgroundMusic, music, "草稿回读 backgroundMusic")
+        XCTAssertEqual(draft.transform.scaleY ?? 0, 0.7, accuracy: 1e-9, "草稿回读 scaleY")
+        XCTAssertTrue(draft.transform.flipH, "草稿回读 flipH")
+        XCTAssertEqual(draft.clips.count, 2, "草稿回读 clips")
+        XCTAssertEqual(draft.keyframes.count, 1, "草稿回读 keyframes")
+        XCTAssertEqual(draft.zoomSegments.count, 1, "草稿回读无关编辑产物")
+    }
+
     /// v5 草稿（frozen/reversed 时代，无 blendMode/voiceover 键）decode 不失败、默认值正确、
     /// 既有字段不受影响。
     func testDraftV5DecodesWithoutNewFields() throws {
