@@ -144,7 +144,7 @@ func testFrozenAndReversedClipsMappingAndValidate() {
     XCTAssertEqual(document.mutedOutputWindows().last?.end ?? 0, 2.5, accuracy: 1e-9)
     // validate：定格时长过小丢弃；frozen 段速度强制 1
     let dropped = EditDocument.validate(EditDocument(
-        clips: [EditClip(sourceStart: 3, sourceEnd: 3, frozen: 0.01)], zoomSegments: []))
+        clips: [EditClip(sourceStart: 3, sourceEnd: 3, frozenDuration: 0.01)], zoomSegments: []))
     XCTAssertTrue(dropped.clips.isEmpty)
 }
 func testEditClipLegacyJSONDecodes() throws {
