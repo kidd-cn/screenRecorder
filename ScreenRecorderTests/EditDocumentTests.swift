@@ -182,6 +182,39 @@ final class EditDocumentTests: XCTestCase {
         var wild = EditTransform(); wild.scaleY = 99
         XCTAssertEqual(wild.validated.scaleY ?? 0, 4, accuracy: 1e-9)
     }
+
+    // MARK: 定格 / 倒放（02.png 复刻）
+
+    func testFrozenAndReversedClipsMappingAndValidate() throws {
+        // clips: [0,1) 原速 + frozen@1 (0.5s) + [1,2) reversed 原速 → 成片 2.5s
+        let document = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5),
+                    EditClip(sourceStart: 1, sourceEnd: 2, reversed: true)],
+            zoomSegments: []))
+        XCTAssertEqual(document.outputDuration, 2.5, accuracy: 1e-9)
+        // frozen 段：输出 [1, 1.5) → 源恒 1
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 1.2)), 1, accuracy: 1e-9)
+        // reversed 段：输出 1.5 → 源 2；输出 2.0 → 源 1.5（镜像）
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 1.5)), 2, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 2.0)), 1.5, accuracy: 1e-9)
+        // 反演：源 1.75（reversed 段中点）→ 输出 1.75
+        XCTAssertEqual(try XCTUnwrap(document.outputTime(forSourceTime: 1.75)), 1.75, accuracy: 1e-9)
+        // 静音窗口 = [1, 1.5) ∪ [1.5, 2.5)
+        XCTAssertEqual(document.mutedOutputWindows().count, 2)
+        XCTAssertEqual(document.mutedOutputWindows().first?.start ?? 0, 1, accuracy: 1e-9)
+        XCTAssertEqual(document.mutedOutputWindows().last?.end ?? 0, 2.5, accuracy: 1e-9)
+        // validate：定格时长过小丢弃；frozen 段速度强制 1
+        let dropped = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 3, sourceEnd: 3, frozenDuration: 0.01)], zoomSegments: []))
+        XCTAssertTrue(dropped.clips.isEmpty)
+    }
+
+    func testEditClipLegacyJSONDecodes() throws {
+        let legacy = #"[{"sourceStart":0,"sourceEnd":5,"speed":1}]"#
+        let clips = try JSONDecoder().decode([EditClip].self, from: Data(legacy.utf8))
+        XCTAssertNil(clips[0].frozenDuration); XCTAssertFalse(clips[0].reversed)
+    }
 }
 
 /// 模型链路钉测（剪辑 v2）：ZoomEditorModel 波纹删除/撤销栈/scrub-settle——真实 mp4

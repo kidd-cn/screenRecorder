@@ -4,21 +4,54 @@ import Foundation
 /// 剪辑片段（剪辑 v2 片段流·剪映同构）：时间线 = 有序 clip 拼接成的**成品轨**。
 /// 波纹删除/接缝修剪/变速全部作用在 clips 上；原文件只读不动。
 struct EditClip: Codable, Equatable {
-    /// 源入点（源时间轴秒，钳 ≥ 0）。
+    /// 源入点（源时间轴秒，钳 ≥ 0；定格段 = 冻结的源时刻）。
     var sourceStart: TimeInterval
-    /// 源出点（> sourceStart；半开 [sourceStart, sourceEnd)）。
+    /// 源出点（> sourceStart；半开 [sourceStart, sourceEnd)；定格段 == sourceStart）。
     var sourceEnd: TimeInterval
-    /// 播放速度（> 0；1 = 原速；显示时长 = (sourceEnd − sourceStart) / speed）。
+    /// 播放速度（> 0；1 = 原速；显示时长 = (sourceEnd − sourceStart) / speed；定格段强制 1）。
     var speed: Double
+    /// 定格时长（秒；非 nil = 定格段——冻结 sourceStart 处的源画面，音频静音）。
+    var frozenDuration: TimeInterval?
+    /// 倒放（源区间镜像播放：输出起点 ↔ sourceEnd；音频静音）。
+    var reversed: Bool
 
-    init(sourceStart: TimeInterval, sourceEnd: TimeInterval, speed: Double = 1) {
+    init(sourceStart: TimeInterval, sourceEnd: TimeInterval, speed: Double = 1,
+         frozenDuration: TimeInterval? = nil, reversed: Bool = false) {
         self.sourceStart = sourceStart
         self.sourceEnd = sourceEnd
         self.speed = speed
+        self.frozenDuration = frozenDuration
+        self.reversed = reversed
     }
 
-    /// 显示时长（成品轨上的秒数）。
-    var displayDuration: TimeInterval { (sourceEnd - sourceStart) / speed }
+    /// 显示时长（成品轨上的秒数；定格段 = frozenDuration）。
+    var displayDuration: TimeInterval { frozenDuration ?? (sourceEnd - sourceStart) / speed }
+}
+
+/// EditClip 手写 Codable（旧草稿无 frozenDuration/reversed 键 → decodeIfPresent 兜底；
+/// synthesized 对非可选 reversed 遇缺键直接抛 keyNotFound）。
+extension EditClip {
+    enum CodingKeys: String, CodingKey {
+        case sourceStart, sourceEnd, speed, frozenDuration, reversed
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sourceStart = try container.decode(TimeInterval.self, forKey: .sourceStart)
+        sourceEnd = try container.decode(TimeInterval.self, forKey: .sourceEnd)
+        speed = try container.decodeIfPresent(Double.self, forKey: .speed) ?? 1
+        frozenDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .frozenDuration)
+        reversed = try container.decodeIfPresent(Bool.self, forKey: .reversed) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(sourceStart, forKey: .sourceStart)
+        try container.encode(sourceEnd, forKey: .sourceEnd)
+        try container.encode(speed, forKey: .speed)
+        try container.encodeIfPresent(frozenDuration, forKey: .frozenDuration)
+        try container.encode(reversed, forKey: .reversed)
+    }
 }
 
 /// 配乐轨（剪辑 v2 批次 4b）：导入的本地音频文件（security-scoped bookmark 锚定）+
@@ -370,13 +403,20 @@ struct EditDocument: Codable, Equatable {
     }
 
     /// 校验 + 规整：clips 非法丢弃/钳制/排序/去重叠保留先者；zoom 段过既有闸。
+    /// 定格段豁免源长下限闸（源区间退化），改验 frozenDuration 有限 ≥ 最短约束
+    ///（否则整段丢弃）、强制 speed = 1；倒放段源长闸照旧。
     static func validate(_ document: EditDocument) -> EditDocument {
         var cleaned: [EditClip] = []
         for var clip in document.clips {
             guard clip.sourceStart.isFinite, clip.sourceEnd.isFinite, clip.speed.isFinite else { continue }
             clip.sourceStart = max(0, clip.sourceStart)
-            clip.speed = min(max(clip.speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
-            guard clip.sourceEnd - clip.sourceStart >= Self.minimumClipSourceDuration else { continue }
+            if let frozen = clip.frozenDuration {
+                guard frozen.isFinite, frozen >= Self.minimumClipSourceDuration else { continue }
+                clip.speed = 1
+            } else {
+                clip.speed = min(max(clip.speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
+                guard clip.sourceEnd - clip.sourceStart >= Self.minimumClipSourceDuration else { continue }
+            }
             cleaned.append(clip)
         }
         let sorted = cleaned.sorted { $0.sourceStart < $1.sourceStart }
@@ -405,14 +445,21 @@ struct EditDocument: Codable, Equatable {
     }
 
     /// 成品时间 → 源时间（二分定位 clip；t ∈ [0, outputDuration] 之外 → nil）。
-    /// 映射：s = clip.sourceStart + (t − clip 输出起点) × clip.speed。
+    /// 映射：s = clip.sourceStart + (t − clip 输出起点) × clip.speed；倒放段镜像
+    ///（s = sourceEnd − (t − 输出起点) × speed）；定格段恒返回 clip.sourceStart。
+    /// 定格段占输出**半开区间** [起点, 起点+时长)——右边界（解冻瞬间）归属下一段
+    /// 的恢复播放帧。
     func sourceTime(forOutputTime t: TimeInterval) -> TimeInterval? {
         guard t.isFinite, t >= 0 else { return nil }
         var outputCursor: TimeInterval = 0
         for clip in clips {
             let span = clip.displayDuration
-            if t <= outputCursor + span {
-                return clip.sourceStart + (t - outputCursor) * clip.speed
+            if clip.frozenDuration != nil {
+                if t >= outputCursor, t < outputCursor + span { return clip.sourceStart }
+            } else if t <= outputCursor + span {
+                return clip.reversed
+                    ? clip.sourceEnd - (t - outputCursor) * clip.speed
+                    : clip.sourceStart + (t - outputCursor) * clip.speed
             }
             outputCursor += span
         }
@@ -420,15 +467,41 @@ struct EditDocument: Codable, Equatable {
     }
 
     /// 源时间 → 成品时间（s 落在裁掉区间 / 任何 clip 之外 → nil——该帧不进成品）。
-    /// 映射：t = clip 输出起点 + (s − clip.sourceStart) / clip.speed。
+    /// 映射：t = clip 输出起点 + (s − clip.sourceStart) / clip.speed；倒放段反演镜像
+    ///（t = 输出起点 + (sourceEnd − s) / speed）。
     func outputTime(forSourceTime s: TimeInterval) -> TimeInterval? {
         guard s.isFinite, s >= 0 else { return nil }
         var outputCursor: TimeInterval = 0
         for clip in clips {
             if s >= clip.sourceStart, s < clip.sourceEnd {
-                return outputCursor + (s - clip.sourceStart) / clip.speed
+                return clip.reversed
+                    ? outputCursor + (clip.sourceEnd - s) / clip.speed
+                    : outputCursor + (s - clip.sourceStart) / clip.speed
             }
             outputCursor += clip.displayDuration
+        }
+        return nil
+    }
+
+    /// 需静音的成品区间（02.png 复刻）：定格 ∪ 倒放各段的输出区间（升序、相邻不合并；
+    /// 音频渲染按窗口置零）。纯函数。
+    func mutedOutputWindows() -> [(start: TimeInterval, end: TimeInterval)] {
+        var windows: [(start: TimeInterval, end: TimeInterval)] = []
+        var outputCursor: TimeInterval = 0
+        for clip in clips {
+            let span = clip.displayDuration
+            if clip.frozenDuration != nil || clip.reversed {
+                windows.append((start: outputCursor, end: outputCursor + span))
+            }
+            outputCursor += span
+        }
+        return windows
+    }
+
+    /// 首个认领源时间 s 的 clip（定格段退化区间不认领任何源；不在任何 clip → nil）。纯函数。
+    func sourceOwner(_ s: TimeInterval) -> EditClip? {
+        for clip in clips where clip.frozenDuration == nil {
+            if s >= clip.sourceStart, s < clip.sourceEnd { return clip }
         }
         return nil
     }
@@ -475,16 +548,27 @@ struct EditDocument: Codable, Equatable {
                 result.append(clip) // 不相交 → 原样保留
                 continue
             }
-            // 保留前段 [clipStart, a) 与后段 [b, clipEnd)（输出→源换算）
+            // 定格段被删除区间命中 → 整体消亡（静帧不可部分保留）
+            if clip.frozenDuration != nil { continue }
+            // 保留前段 [clipStart, a) 与后段 [b, clipEnd)（输出→源换算；倒放段镜像反解，
+            // 继承 reversed——倒放的「前段」播源尾部 [E−Δ, E]，映射为 [S, E) 段的低位截断）
             if a - clipStart > Self.minimumClipSourceDuration {
-                let sourceCut = clip.sourceStart + (a - clipStart) * clip.speed
-                result.append(EditClip(
-                    sourceStart: clip.sourceStart, sourceEnd: sourceCut, speed: clip.speed))
+                let kept = clip.reversed
+                    ? EditClip(sourceStart: clip.sourceEnd - (a - clipStart) * clip.speed,
+                               sourceEnd: clip.sourceEnd, speed: clip.speed, reversed: true)
+                    : EditClip(sourceStart: clip.sourceStart,
+                               sourceEnd: clip.sourceStart + (a - clipStart) * clip.speed,
+                               speed: clip.speed)
+                result.append(kept)
             }
             if clipEnd - b > Self.minimumClipSourceDuration {
-                let sourceCut = clip.sourceStart + (b - clipStart) * clip.speed
-                result.append(EditClip(
-                    sourceStart: sourceCut, sourceEnd: clip.sourceEnd, speed: clip.speed))
+                let kept = clip.reversed
+                    ? EditClip(sourceStart: clip.sourceStart,
+                               sourceEnd: clip.sourceEnd - (b - clipStart) * clip.speed,
+                               speed: clip.speed, reversed: true)
+                    : EditClip(sourceStart: clip.sourceStart + (b - clipStart) * clip.speed,
+                               sourceEnd: clip.sourceEnd, speed: clip.speed)
+                result.append(kept)
             }
         }
         // 关键帧随接合平移：删除区间内的丢弃，右侧 −(hi−lo) 平移（validate 去重）
