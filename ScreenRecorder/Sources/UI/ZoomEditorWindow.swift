@@ -646,28 +646,32 @@ final class ZoomEditorModel: ObservableObject {
         return nil
     }
 
-    /// 向左裁剪（剪映 01.png 工具栏）：裁掉播放头所在片段的左半——入点移到播放头。
+    /// 向左裁剪（剪映 01.png 工具栏）：裁掉播放头所在片段的左半——入点移到播放头
+    ///（经 trimmedClip 统一面：被裁输出窗内关键帧丢弃、右侧波纹平移）。
     func trimLeftAtPlayhead() {
         guard let address = clipAddress(atOutputTime: playhead) else { return }
         applyClipEdit { document in
             guard document.clips.indices.contains(address.index) else { return }
-            var clip = document.clips[address.index]
+            let clip = document.clips[address.index]
             guard address.sourceTime - clip.sourceStart >= EditDocument.minimumClipSourceDuration else { return }
-            clip.sourceStart = address.sourceTime
-            document.clips[address.index] = clip
+            document = document.trimmedClip(at: address.index,
+                                            sourceStart: address.sourceTime,
+                                            sourceEnd: clip.sourceEnd)
         }
         selectedClipIndex = nil
     }
 
-    /// 向右裁剪（剪映 01.png 工具栏）：裁掉播放头所在片段的右半——出点移到播放头。
+    /// 向右裁剪（剪映 01.png 工具栏）：裁掉播放头所在片段的右半——出点移到播放头
+    ///（经 trimmedClip 统一面：被裁输出窗内关键帧丢弃、右侧波纹平移）。
     func trimRightAtPlayhead() {
         guard let address = clipAddress(atOutputTime: playhead) else { return }
         applyClipEdit { document in
             guard document.clips.indices.contains(address.index) else { return }
-            var clip = document.clips[address.index]
+            let clip = document.clips[address.index]
             guard clip.sourceEnd - address.sourceTime >= EditDocument.minimumClipSourceDuration else { return }
-            clip.sourceEnd = address.sourceTime
-            document.clips[address.index] = clip
+            document = document.trimmedClip(at: address.index,
+                                            sourceStart: clip.sourceStart,
+                                            sourceEnd: address.sourceTime)
         }
         selectedClipIndex = nil
     }

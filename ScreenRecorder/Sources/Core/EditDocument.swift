@@ -457,13 +457,25 @@ struct EditDocument: Codable, Equatable {
             if let frozen = clip.frozenDuration {
                 guard frozen.isFinite, frozen >= Self.minimumClipSourceDuration else { continue }
                 clip.speed = 1
+                clip.sourceEnd = clip.sourceStart // 归一退化区间（防御手改草稿 frozen+非退化与 sourceOwner 口径矛盾）
             } else {
                 clip.speed = min(max(clip.speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
                 guard clip.sourceEnd - clip.sourceStart >= Self.minimumClipSourceDuration else { continue }
             }
             cleaned.append(clip)
         }
-        let sorted = cleaned.sorted { $0.sourceStart < $1.sourceStart }
+        // 排序 + 同起点 tie-break（enumerated 稳定排序——Swift sorted 不保证稳定）：
+        // frozen 段优先于同起点普通段，否则重叠保先者会把 frozen 段当重叠丢弃；
+        // 真同型同起点保插入序（波纹删除保先者语义的确定性基座）。
+        let sorted = cleaned.enumerated().sorted { lhs, rhs in
+            if lhs.element.sourceStart != rhs.element.sourceStart {
+                return lhs.element.sourceStart < rhs.element.sourceStart
+            }
+            let lhsFrozen = lhs.element.frozenDuration != nil
+            let rhsFrozen = rhs.element.frozenDuration != nil
+            if lhsFrozen != rhsFrozen { return lhsFrozen } // frozen 优先
+            return lhs.offset < rhs.offset // 稳定：同型同起点保插入序
+        }.map(\.element)
         var clips: [EditClip] = []
         for clip in sorted {
             if let previous = clips.last, clip.sourceStart < previous.sourceEnd { continue } // 重叠保留先者
@@ -662,6 +674,96 @@ struct EditDocument: Codable, Equatable {
         }
     }
 
+    // MARK: 波纹统一（Task 5：插入/裁剪/接缝移动共用关键帧平移助手）
+
+    /// 关键帧平移核心（波纹统一助手）：`outputTime >= anchor` 的帧**整帧保留**只改
+    /// outputTime（2026-11-22 波纹删除同口径——曾用 `EditKeyframe(outputTime:volume:)`
+    /// 重建丢帧上 scale/offset 等其它属性），其余原样；经 EditKeyframe.validate 收口
+    /// （排序/去重/钳制，平移落负的帧丢弃）。纯函数。
+    static func shiftedKeyframes(_ keyframes: [EditKeyframe], after anchor: TimeInterval,
+                                 by delta: TimeInterval) -> [EditKeyframe] {
+        EditKeyframe.validate(keyframes.map { keyframe -> EditKeyframe in
+            guard keyframe.outputTime >= anchor else { return keyframe }
+            var shifted = keyframe
+            shifted.outputTime += delta
+            return shifted
+        })
+    }
+
+    /// 本文档关键帧平移（插入波纹用；算法同上）。纯函数。
+    func keyframesShifted(after anchor: TimeInterval, by delta: TimeInterval) -> [EditKeyframe] {
+        Self.shiftedKeyframes(keyframes, after: anchor, by: delta)
+    }
+
+    /// 被裁输出窗波纹（裁剪/接缝移动共用）：窗内帧丢弃、窗右 −窗长平移；多窗按
+    /// lower 自高向低逐窗处理（高窗先平移——低窗坐标不受影响，头尾同裁可组合）。
+    /// 纯函数。
+    static func rippledKeyframes(_ keyframes: [EditKeyframe],
+                                 windows: [(lower: TimeInterval, upper: TimeInterval)]) -> [EditKeyframe] {
+        var frames = keyframes
+        for window in windows.sorted(by: { $0.lower > $1.lower }) {
+            frames = Self.shiftedKeyframes(
+                frames.filter { $0.outputTime < window.lower || $0.outputTime >= window.upper },
+                after: window.upper,
+                by: -(window.upper - window.lower))
+        }
+        return frames
+    }
+
+    /// 插入片段（波纹统一——定格/复制片段铺路）：新 clip 挂下标 index（新 clip 输出
+    /// 起点 = 插入点），插入点右侧关键帧 `+clip.displayDuration` 平移；接缝转场下标
+    /// ≥ index → +1（validate 收口越界）。纯函数。
+    func insertingClip(_ clip: EditClip, at index: Int) -> EditDocument {
+        let clamped = max(0, min(index, clips.count))
+        let insertionOutput = clips.prefix(clamped).reduce(0) { $0 + $1.displayDuration }
+        var newClips = clips
+        newClips.insert(clip, at: clamped)
+        let reindexed = Dictionary(uniqueKeysWithValues: transitions.map { seam, transition in
+            (seam >= clamped ? seam + 1 : seam, transition)
+        })
+        return EditDocument.validate(EditDocument(
+            clips: newClips, zoomSegments: zoomSegments,
+            sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
+            keyframes: keyframesShifted(after: insertionOutput, by: clip.displayDuration),
+            transitions: reindexed, transform: transform, adjust: adjust,
+            blendMode: blendMode, voiceover: voiceover))
+    }
+
+    /// 裁剪统一面（模型 trimLeft/trimRight 共用；剪映 trim 语义）：改第 index 个 clip
+    /// 的源区间，被裁掉的输出窗内关键帧丢弃、窗右侧 −Δ 平移；transitions 下标不变
+    /// （clip 数不变）。倒放段源↔输出镜像——头裁窗落在输出尾、尾裁窗落在输出头。
+    /// 定格段不参与（时长归 frozenDuration，源窗裁剪无意义）→ 原样返回。纯函数。
+    func trimmedClip(at index: Int, sourceStart newStart: TimeInterval,
+                     sourceEnd newEnd: TimeInterval) -> EditDocument {
+        guard clips.indices.contains(index), clips[index].frozenDuration == nil else { return self }
+        var newClips = clips
+        let old = newClips[index]
+        let outStart = clips.prefix(index).reduce(0) { $0 + $1.displayDuration }
+        let oldDuration = old.displayDuration
+        let headCut = max(newStart - old.sourceStart, 0) / old.speed
+        let tailCut = max(old.sourceEnd - newEnd, 0) / old.speed
+        // 被裁输出窗（倒放段镜像：头裁窗在输出尾、尾裁窗在输出头）
+        var windows: [(lower: TimeInterval, upper: TimeInterval)] = []
+        if headCut > 1e-9 {
+            windows.append(old.reversed
+                ? (outStart + oldDuration - headCut, outStart + oldDuration)
+                : (outStart, outStart + headCut))
+        }
+        if tailCut > 1e-9 {
+            windows.append(old.reversed
+                ? (outStart, outStart + tailCut)
+                : (outStart + oldDuration - tailCut, outStart + oldDuration))
+        }
+        newClips[index] = EditClip(sourceStart: newStart, sourceEnd: newEnd, speed: old.speed,
+                                   frozenDuration: old.frozenDuration, reversed: old.reversed)
+        return EditDocument.validate(EditDocument(
+            clips: newClips, zoomSegments: zoomSegments,
+            sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
+            keyframes: Self.rippledKeyframes(keyframes, windows: windows),
+            transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, voiceover: voiceover))
+    }
+
     /// 成品时间的转场状态（纯函数）：命中窗口 → (kind, progress 0…1)；否则 nil。
     func transitionState(atOutputTime t: TimeInterval) -> (kind: EditTransition.Kind, progress: Double)? {
         guard !transitions.isEmpty else { return nil }
@@ -693,33 +795,59 @@ struct EditDocument: Codable, Equatable {
     /// 接缝移动（剪映 trim 语义）：seamIndex ∈ 0...clips.count——0 = 片头裁切
     ///（clips[0].sourceStart）、count = 片尾裁切（last.sourceEnd）、i = 内接缝
     ///（clips[i-1].sourceEnd 与 clips[i].sourceStart 共享移动到 s：右移 = 找回删除
-    /// 区间、左移 = 扩大删除）。越界/越邻界/源长不足 → nil。
+    /// 区间、左移 = 扩大删除）。越界/越邻界/源长不足 → nil；seam 两侧任一 clip 为
+    /// 定格段 → nil（定格时长不经接缝拖拽改，归时长面板）。
+    /// 关键帧波纹（Task 5 统一）：收缩侧被裁输出窗内帧丢弃、窗右 −窗长平移；扩张侧
+    /// 找回的素材此前波纹删除时已丢帧，无帧可回补。
     func movingSeam(at seamIndex: Int, toSourceTime s: TimeInterval) -> EditDocument? {
         guard s.isFinite, s >= 0 else { return nil }
         var clips = self.clips
+        var shrinkWindow: (lower: TimeInterval, upper: TimeInterval)?
         switch seamIndex {
         case 0:
-            guard let first = clips.first else { return nil }
+            guard let first = clips.first, first.frozenDuration == nil else { return nil }
             guard s < first.sourceEnd - Self.minimumClipSourceDuration else { return nil }
+            if s > first.sourceStart { // 片头收缩：被裁输出窗 [0, δhead)
+                shrinkWindow = (0, (s - first.sourceStart) / first.speed)
+            }
             clips[0].sourceStart = s
         case clips.count:
-            guard let last = clips.last else { return nil }
+            guard let last = clips.last, last.frozenDuration == nil else { return nil }
             guard s > last.sourceStart + Self.minimumClipSourceDuration else { return nil }
+            if s < last.sourceEnd { // 片尾收缩：被裁输出窗 [末 − δtail, 末)
+                shrinkWindow = (outputDuration - (last.sourceEnd - s) / last.speed, outputDuration)
+            }
             clips[clips.count - 1].sourceEnd = s
         default:
             guard clips.indices.contains(seamIndex), seamIndex < clips.count else { return nil }
+            guard clips[seamIndex - 1].frozenDuration == nil,
+                  clips[seamIndex].frozenDuration == nil else { return nil }
             let left = clips[seamIndex - 1]
             let right = clips[seamIndex]
             let lowerBound = max(left.sourceStart, 0) + Self.minimumClipSourceDuration
             let upperBound = min(right.sourceEnd - Self.minimumClipSourceDuration,
                                  left.sourceEnd + (Self.speedRange.upperBound) * 1) // 右移找回上限 = 右 clip 允许的源延伸由 validate 收口
             guard s >= lowerBound, s <= max(upperBound, lowerBound) else { return nil }
+            let boundary = clips.prefix(seamIndex).reduce(0) { $0 + $1.displayDuration }
+            let leftTail = max(left.sourceEnd - s, 0) / left.speed
+            let rightHead = max(s - right.sourceStart, 0) / right.speed
+            if leftTail > 0 { // 左收缩：被裁输出窗 [边界 − δ左尾, 边界)
+                shrinkWindow = (boundary - leftTail, boundary)
+            } else if rightHead > 0 { // 右收缩：被裁输出窗 [边界, 边界 + δ右头)
+                shrinkWindow = (boundary, boundary + rightHead)
+            }
             clips[seamIndex - 1].sourceEnd = s
             clips[seamIndex].sourceStart = s
         }
+        let finalKeyframes: [EditKeyframe]
+        if let window = shrinkWindow {
+            finalKeyframes = Self.rippledKeyframes(keyframes, windows: [window])
+        } else {
+            finalKeyframes = keyframes
+        }
         return EditDocument.validate(EditDocument(clips: clips, zoomSegments: zoomSegments,
                                                   sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
-                                                  keyframes: keyframes, transitions: transitions,
+                                                  keyframes: finalKeyframes, transitions: transitions,
                                                   transform: transform, adjust: adjust,
                                                   blendMode: blendMode, voiceover: voiceover))
     }

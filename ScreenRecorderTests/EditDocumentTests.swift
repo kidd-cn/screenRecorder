@@ -120,6 +120,101 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertNil(split.movingSeam(at: 1, toSourceTime: -1))
     }
 
+    /// 接缝移动关键帧波纹（Task 5 统一——此前接缝移动不动关键帧）：缝左移的收缩窗
+    /// 内帧丢弃、窗右按窗长平移。
+    func testMovingSeamShiftsKeyframes() throws {
+        // clips [0,5)+[5,10)，缝 1 左移到源 3（左收缩窗 [3,5)）→ 窗内 @4 丢、右侧 @7 −2
+        let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 5),
+                                        EditClip(sourceStart: 5, sourceEnd: 10)],
+                                zoomSegments: [],
+                                keyframes: [EditKeyframe(outputTime: 4, volume: 0.1),
+                                            EditKeyframe(outputTime: 7, volume: 0.9)])
+        let moved = try XCTUnwrap(base.movingSeam(at: 1, toSourceTime: 3))
+        XCTAssertEqual(moved.clips[0].sourceEnd, 3, accuracy: 1e-9)
+        XCTAssertEqual(moved.clips[1].sourceStart, 3, accuracy: 1e-9)
+        XCTAssertEqual(moved.keyframes.count, 1, "窗内帧 @4 丢弃")
+        XCTAssertEqual(try XCTUnwrap(moved.keyframes.first).outputTime, 5, accuracy: 1e-9, "右侧 −2 平移")
+        XCTAssertEqual(try XCTUnwrap(moved.keyframes.first).volume ?? 0, 0.9, accuracy: 1e-9, "整帧保留")
+    }
+
+    /// movingSeam 定格段守卫（Task 5 派单）：seam 两侧任一 clip 是 frozen 段 → nil
+    ///（定格时长不经接缝拖拽改，归时长面板）。
+    func testMovingSeamAdjacentFrozenRejected() {
+        // 内接缝：左/右两侧 frozen → nil
+        let inner = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                                         EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5),
+                                         EditClip(sourceStart: 1, sourceEnd: 3)],
+                                 zoomSegments: [])
+        XCTAssertNil(inner.movingSeam(at: 1, toSourceTime: 0.8), "缝右侧 frozen → nil")
+        XCTAssertNil(inner.movingSeam(at: 2, toSourceTime: 2), "缝左侧 frozen → nil")
+        // 片头缝 / 片尾缝命中 frozen clip → nil
+        let headFrozen = EditDocument(clips: [EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 1),
+                                              EditClip(sourceStart: 1, sourceEnd: 3)], zoomSegments: [])
+        XCTAssertNil(headFrozen.movingSeam(at: 0, toSourceTime: 0.5), "片头缝命中 frozen clip → nil")
+        let tailFrozen = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                                              EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 1)],
+                                      zoomSegments: [])
+        XCTAssertNil(tailFrozen.movingSeam(at: 2, toSourceTime: 2.5), "片尾缝命中 frozen clip → nil")
+    }
+
+    // MARK: 波纹统一（Task 5：插入/裁剪关键帧平移助手）
+
+    /// 插入片段（后续定格/复制片段铺路）：插入点右侧关键帧平移、接缝转场重排。
+    func testInsertingClipShiftsKeyframesAndReindexesTransitions() throws {
+        // clips [0,1)+[2,3)；关键帧 @0.5、@1.5；缝 1 挂黑场转场
+        let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                                        EditClip(sourceStart: 2, sourceEnd: 3)],
+                                zoomSegments: [],
+                                keyframes: [EditKeyframe(outputTime: 0.5, volume: 0.2),
+                                            EditKeyframe(outputTime: 1.5, volume: 0.8)],
+                                transitions: [1: EditTransition(kind: .black)])
+        // 在缝 1（输出 1.0）后插入源 [1,2)：右侧帧 @1.5 → 2.5；@0.5 不动；转场缝 1 → 2
+        let withClip = base.insertingClip(EditClip(sourceStart: 1, sourceEnd: 2), at: 1)
+        XCTAssertEqual(withClip.clips.count, 3)
+        XCTAssertEqual(withClip.clips[1].sourceStart, 1, accuracy: 1e-9, "新 clip 挂下标 1")
+        XCTAssertEqual(try XCTUnwrap(withClip.keyframes.first).outputTime, 0.5, accuracy: 1e-9, "插入点左侧不动")
+        XCTAssertEqual(try XCTUnwrap(withClip.keyframes.last).outputTime, 2.5, accuracy: 1e-9, "右侧 +1s 平移")
+        XCTAssertEqual(try XCTUnwrap(withClip.keyframes.last).volume ?? 0, 0.8, accuracy: 1e-9, "整帧保留")
+        XCTAssertEqual(withClip.transitions[2]?.kind, .black, "转场随接缝重排 +1")
+        XCTAssertNil(withClip.transitions[1], "旧缝下标不再持有转场")
+    }
+
+    /// 裁剪统一面（模型 trimLeft/trimRight 共用）：被裁输出窗内帧丢、右侧波纹平移。
+    func testTrimmedClipDropsAndShiftsKeyframes() throws {
+        // 单 clip [0,10)；裁到 [2,10)：被裁输出窗 [0,2) 内帧丢、右侧 −2
+        let base = EditDocument.initial(duration: 10, keyframes: [
+            EditKeyframe(outputTime: 1, volume: 0.1), EditKeyframe(outputTime: 5, volume: 0.9)])
+        let trimmed = base.trimmedClip(at: 0, sourceStart: 2, sourceEnd: 10)
+        XCTAssertEqual(trimmed.clips[0].sourceStart, 2, accuracy: 1e-9)
+        XCTAssertEqual(trimmed.clips[0].sourceEnd, 10, accuracy: 1e-9)
+        XCTAssertEqual(trimmed.outputDuration, 8, accuracy: 1e-9)
+        XCTAssertEqual(trimmed.keyframes.count, 1, "窗内帧 @1 丢弃")
+        XCTAssertEqual(try XCTUnwrap(trimmed.keyframes.first).outputTime, 3, accuracy: 1e-9, "右侧 −2 平移")
+        XCTAssertEqual(try XCTUnwrap(trimmed.keyframes.first).volume ?? 0, 0.9, accuracy: 1e-9, "整帧保留")
+    }
+
+    /// keyframesShifted 公共面（波纹统一助手）：anchor 右侧整帧平移（多属性保留）。
+    func testKeyframesShiftedWholeFramePreservation() {
+        let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 10)], zoomSegments: [],
+                                keyframes: [EditKeyframe(outputTime: 1, volume: 0.2),
+                                            EditKeyframe(outputTime: 5, scale: 2, offsetY: 0.3,
+                                                         rotationDegrees: 45)])
+        let shifted = base.keyframesShifted(after: 2, by: -1)
+        XCTAssertEqual(shifted.map(\.outputTime), [1, 4], "anchor 左不动、右 −1")
+        XCTAssertEqual(shifted.last?.scale ?? 0, 2, accuracy: 1e-9, "整帧保留 scale")
+        XCTAssertEqual(shifted.last?.offsetY ?? 0, 0.3, accuracy: 1e-9, "整帧保留 offsetY")
+        XCTAssertEqual(shifted.last?.rotationDegrees ?? 0, 45, accuracy: 1e-9, "整帧保留 rotation")
+    }
+
+    /// 定格段不参与裁剪统一面（时长归 frozenDuration，源窗裁剪无意义）→ 原样返回。
+    func testTrimmedClipFrozenClipReturnsSelf() {
+        let base = EditDocument(clips: [EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 1)],
+                                zoomSegments: [],
+                                keyframes: [EditKeyframe(outputTime: 0.5, volume: 0.5)])
+        XCTAssertEqual(base.trimmedClip(at: 0, sourceStart: 2, sourceEnd: 3), base,
+                       "定格段裁剪 → 原样返回")
+    }
+
     // MARK: 缩放段映射（截断/平移/÷速度）
 
     func testMappedZoomSegments() {
@@ -210,6 +305,30 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertTrue(dropped.clips.isEmpty)
     }
 
+    /// validate 排序 tie-break（Task 5 派单）：同起点 frozen + 普通段并存时 frozen
+    /// 优先——否则重叠保先者会把 frozen 段当重叠丢弃。
+    func testValidateSameSourceStartKeepsFrozenFirst() {
+        let document = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 1, sourceEnd: 5),
+                    EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 1)],
+            zoomSegments: []))
+        XCTAssertEqual(document.clips.count, 2, "同起点并存：frozen 不被重叠规则丢弃")
+        XCTAssertNotNil(document.clips.first?.frozenDuration, "frozen 段排在前")
+        XCTAssertEqual(document.clips.last?.sourceEnd ?? 0, 5, accuracy: 1e-9, "普通段跟随其后")
+    }
+
+    /// frozen 段 validate 归一（Task 5 派单）：frozen + 非退化区间与 sourceOwner
+    /// 口径矛盾（outputTime(forSourceTime:) 会认领源时间）→ validate 归一 sourceEnd。
+    func testValidateNormalizesFrozenSourceEnd() {
+        let document = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 2, sourceEnd: 6, frozenDuration: 1)], zoomSegments: []))
+        XCTAssertEqual(document.clips.count, 1)
+        XCTAssertEqual(document.clips[0].sourceStart, 2, accuracy: 1e-9)
+        XCTAssertEqual(document.clips[0].sourceEnd, 2, accuracy: 1e-9, "frozen 段 sourceEnd 归一 = sourceStart")
+        XCTAssertEqual(document.clips[0].displayDuration, 1, accuracy: 1e-9, "时长仍归 frozenDuration")
+        XCTAssertNil(document.outputTime(forSourceTime: 3), "归一后 frozen 段不认领源时间（同 sourceOwner 口径）")
+    }
+
     func testEditClipLegacyJSONDecodes() throws {
         let legacy = #"[{"sourceStart":0,"sourceEnd":5,"speed":1}]"#
         let clips = try JSONDecoder().decode([EditClip].self, from: Data(legacy.utf8))
@@ -273,6 +392,31 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(draft.clips.last?.frozenDuration ?? 0, 0.3, accuracy: 1e-9, "草稿携带 frozen")
         XCTAssertEqual(draft.keyframes.count, 1, "草稿携带关键帧")
         XCTAssertEqual(draft.keyframes.first?.scale ?? 0, 2, accuracy: 1e-9, "草稿携带多属性关键帧")
+    }
+
+    /// applyClipEdit 路径字段携带钉测（Task 4 评审盲区补充）：setClipSpeed 经
+    /// applyClipEdit 统一闸（与 addSegment 的 applyEdit 闸不同路），blendMode 非
+    /// normal 值必须在模型面与草稿面存活。
+    @MainActor
+    func testClipEditPathKeepsBlendMode() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClipEditBlend-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("混改速夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        model.blendMode = .screen
+        model.setClipSpeed(at: 0, speed: 2)
+        XCTAssertEqual(model.clips[0].speed, 2, accuracy: 1e-9, "变速确已发生")
+        XCTAssertEqual(model.blendMode, .screen, "applyClipEdit 路径后 blendMode 存活")
+        XCTAssertEqual(vm.loadDraft(for: item, sourceDuration: 1.0).blendMode, .screen, "草稿携带 blendMode")
     }
 
     /// 波纹删除关键帧**整帧保留**（既有 bug 修复钉测）：平移处曾用
@@ -987,6 +1131,34 @@ final class TrimSidesTests: XCTestCase {
         model.undo()
         XCTAssertEqual(model.clips[0].sourceStart, 0, accuracy: 1e-9)
         XCTAssertEqual(model.clips[0].sourceEnd, 1.0, accuracy: 1e-12)
+    }
+
+    /// 裁剪统一面接线钉测（Task 5 波纹统一）：trimLeftAtPlayhead 改调 trimmedClip——
+    /// 被裁输出窗内关键帧丢弃、右侧波纹平移（此前 trim 不平移 = 既有不一致）。
+    func testTrimShiftsKeyframesThroughModel() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TrimKeyframes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("裁剪关键帧夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        model.addKeyframe(at: 0.5, volume: 0.9)
+        model.seek(to: 0.3)
+        model.trimLeftAtPlayhead()
+        // 被裁输出窗 [0, 0.3)：@0.5 在窗右 → −0.3 平移（内容锚定：源 0.5 → 新输出 0.2）
+        XCTAssertEqual(model.clips[0].sourceStart, 0.3, accuracy: 1e-9)
+        XCTAssertEqual(model.keyframes.count, 1)
+        XCTAssertEqual(model.keyframes.first?.outputTime ?? 0, 0.2, accuracy: 1e-9, "裁剪后关键帧波纹平移")
+
+        model.undo()
+        XCTAssertEqual(model.keyframes.first?.outputTime ?? 0, 0.5, accuracy: 1e-9, "撤销恢复裁剪前")
     }
 
     func testTrimAtBoundaryNoOp() async throws {
