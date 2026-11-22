@@ -215,6 +215,114 @@ final class EditDocumentTests: XCTestCase {
         let clips = try JSONDecoder().decode([EditClip].self, from: Data(legacy.utf8))
         XCTAssertNil(clips[0].frozenDuration); XCTAssertFalse(clips[0].reversed)
     }
+
+    // MARK: 混合模式 / 配音槽（02.png 复刻 Task 4）+ 字段携带大清点
+
+    /// 模型级大清点（review focus #1：漏一处携带点 = 下一次无关编辑静默抹空）：
+    /// 草稿 → loadMediaInfo 装载 → 无关编辑（addSegment 只动 zoomSegments）→ 落盘草稿，
+    /// blendMode/voiceover 与既有 scaleY/flipH/frozen/reversed/多属性关键帧全链路存活。
+    @MainActor
+    func testModelRoundtripCarriesAllNewFieldsThroughUnrelatedEdit() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BlendVoiceoverCarry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("携带清点夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        // 预写草稿（模型 init 时草稿尚未存在 → clips 空 → loadMediaInfo 走完整 unpack 路径）
+        var transform = EditTransform()
+        transform.scale = 1.5; transform.scaleY = 0.7; transform.flipH = true
+        let voiceover = EditVoiceover(fileName: "配音.m4a", volume: 0.8)
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 0.5, reversed: true),
+                    EditClip(sourceStart: 0.5, sourceEnd: 1, frozenDuration: 0.3)],
+            zoomSegments: [],
+            keyframes: [EditKeyframe(outputTime: 0.2, volume: 0.4, scale: 2, offsetX: 0.1)],
+            transform: transform, blendMode: .screen, voiceover: voiceover), for: item)
+
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.blendMode, .screen, "装载面（loadMediaInfo unpack）携带 blendMode")
+        XCTAssertEqual(model.voiceover, voiceover, "装载面携带 voiceover")
+        XCTAssertEqual(model.transform.scaleY ?? 0, 0.7, accuracy: 1e-9)
+        XCTAssertTrue(model.transform.flipH)
+        XCTAssertEqual(model.clips.count, 2)
+        XCTAssertEqual(model.keyframes.count, 1)
+
+        // 无关编辑：只动 zoomSegments（applyEdit 统一闸 → 全字段落库）
+        model.addSegment(at: 0.5)
+        XCTAssertEqual(model.segments.count, 1, "无关编辑确已发生")
+
+        XCTAssertEqual(model.blendMode, .screen, "无关编辑后 blendMode 存活")
+        XCTAssertEqual(model.voiceover, voiceover, "无关编辑后 voiceover 存活")
+        XCTAssertEqual(model.keyframes.first?.scale ?? 0, 2, accuracy: 1e-9, "多属性关键帧 scale 存活")
+        XCTAssertEqual(model.keyframes.first?.offsetX ?? 0, 0.1, accuracy: 1e-9, "多属性关键帧 offsetX 存活")
+        XCTAssertEqual(model.keyframes.first?.volume ?? 0, 0.4, accuracy: 1e-9, "关键帧 volume 存活")
+
+        // 草稿面（saveDocument → currentDocument 携带面 → saveDraft validate 透传）
+        let draft = vm.loadDraft(for: item, sourceDuration: 1.0)
+        XCTAssertEqual(draft.blendMode, .screen, "草稿携带 blendMode")
+        XCTAssertEqual(draft.voiceover, voiceover, "草稿携带 voiceover")
+        XCTAssertEqual(draft.transform.scaleY ?? 0, 0.7, accuracy: 1e-9, "草稿携带 scaleY")
+        XCTAssertTrue(draft.transform.flipH, "草稿携带 flipH")
+        XCTAssertEqual(draft.clips.first?.reversed, true, "草稿携带 reversed")
+        XCTAssertEqual(draft.clips.last?.frozenDuration ?? 0, 0.3, accuracy: 1e-9, "草稿携带 frozen")
+        XCTAssertEqual(draft.keyframes.count, 1, "草稿携带关键帧")
+        XCTAssertEqual(draft.keyframes.first?.scale ?? 0, 2, accuracy: 1e-9, "草稿携带多属性关键帧")
+    }
+
+    /// 波纹删除关键帧**整帧保留**（既有 bug 修复钉测）：平移处曾用
+    /// `EditKeyframe(outputTime:volume:)` 重建丢帧上其它属性——改为整帧保留只改 outputTime。
+    func testRippleDeletePreservesKeyframePropertiesAndNewFields() {
+        var transform = EditTransform()
+        transform.scaleY = 0.7; transform.flipH = true
+        let voiceover = EditVoiceover(fileName: "配音.m4a", volume: 0.8)
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 6)],
+            zoomSegments: [],
+            keyframes: [
+                EditKeyframe(outputTime: 1, volume: 0.2),
+                EditKeyframe(outputTime: 3, scale: 2, offsetX: 0.1), // 删除区间 [2,4) 内 → 丢
+                EditKeyframe(outputTime: 5, volume: 0.9, scale: 1.25, scaleY: 1.5,
+                             offsetX: -0.2, rotationDegrees: 45), // 右侧 → −2 平移，全属性保留
+            ],
+            transform: transform, blendMode: .multiply, voiceover: voiceover)
+        let edited = document.removingOutputRange(lower: 2, upper: 4)
+        XCTAssertEqual(edited.keyframes, [
+            EditKeyframe(outputTime: 1, volume: 0.2),
+            EditKeyframe(outputTime: 3, volume: 0.9, scale: 1.25, scaleY: 1.5,
+                         offsetX: -0.2, rotationDegrees: 45),
+        ], "波纹删除平移整帧保留——scale/scaleY/offsetX/rotation 不丢")
+        XCTAssertEqual(edited.blendMode, .multiply, "波纹删除后 blendMode 仍在")
+        XCTAssertEqual(edited.voiceover, voiceover, "波纹删除后 voiceover 仍在")
+        XCTAssertEqual(edited.transform.scaleY ?? 0, 0.7, accuracy: 1e-9, "波纹删除后 scaleY 仍在")
+        XCTAssertTrue(edited.transform.flipH, "波纹删除后 flipH 仍在")
+    }
+
+    /// v5 草稿（frozen/reversed 时代，无 blendMode/voiceover 键）decode 不失败、默认值正确、
+    /// 既有字段不受影响。
+    func testDraftV5DecodesWithoutNewFields() throws {
+        let v5JSON = """
+        {"clips":[{"sourceStart":0,"sourceEnd":5,"speed":1,"frozenDuration":0.5,"reversed":false}],
+        "zoomSegments":[],"sourceVolume":0.5,
+        "keyframes":[{"outputTime":1.0,"volume":0.5,"scale":2.0}],
+        "transitions":{"1":{"kind":"crossfade","duration":0.4}},
+        "transform":{"scale":1.2,"scaleY":0.8,"flipH":true},
+        "adjust":{"brightness":0.1,"contrast":1.1,"saturation":0.9}}
+        """
+        let decoded = try JSONDecoder().decode(EditDocument.self, from: Data(v5JSON.utf8))
+        XCTAssertEqual(decoded.blendMode, .normal, "缺键 → 默认 normal")
+        XCTAssertNil(decoded.voiceover, "缺键 → nil")
+        XCTAssertEqual(decoded.clips.first?.frozenDuration ?? 0, 0.5, accuracy: 1e-9, "v5 既有字段不受影响")
+        XCTAssertEqual(decoded.keyframes.first?.scale ?? 0, 2, accuracy: 1e-9)
+        XCTAssertEqual(decoded.transform.scaleY ?? 0, 0.8, accuracy: 1e-9)
+        XCTAssertTrue(decoded.transform.flipH)
+        XCTAssertEqual(decoded.transitions[1]?.kind, .crossfade)
+    }
 }
 
 /// 模型链路钉测（剪辑 v2）：ZoomEditorModel 波纹删除/撤销栈/scrub-settle——真实 mp4

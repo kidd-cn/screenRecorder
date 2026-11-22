@@ -152,6 +152,39 @@ struct EditAdjust: Codable, Equatable {
     }
 }
 
+/// 混合模式（剪映 02.png「基础-混合」复刻，2026-11-22 批次）：作用于成片画布上的
+/// 视频内容与黑底画布的合成方式。渲染接线在后续任务（applyingFrameTransform blend
+/// 分派）；rawValue 直落草稿 JSON。
+enum EditBlendMode: String, Codable, CaseIterable {
+    case normal, screen, multiply, overlay, darken, lighten
+
+    /// 中文显示名（混合菜单）。
+    var label: String {
+        switch self {
+        case .normal: return "正常"
+        case .screen: return "滤色"
+        case .multiply: return "正片叠底"
+        case .overlay: return "叠加"
+        case .darken: return "变暗"
+        case .lighten: return "变亮"
+        }
+    }
+}
+
+/// 配音槽（剪映 02.png「音频-配音」复刻，2026-11-22 批次）：单槽 = 一条配音文件 + 音量，
+/// 渲染后与成片混音（混音接线后续任务）。音量钳制归模型层闸（本结构不钳）。
+struct EditVoiceover: Codable, Equatable {
+    /// 配音文件名（与成片同目录；渲染时按名寻址）。
+    var fileName: String
+    /// 音量（0…1；默认 1 = 原样）。
+    var volume: Double
+
+    init(fileName: String, volume: Double = 1) {
+        self.fileName = fileName
+        self.volume = volume
+    }
+}
+
 /// 片段间转场（剪辑 v2 批次 4c-2）：挂在**接缝**上（clips[i-1] 与 clips[i] 之间，
 /// 键 = i ∈ 1..<clips.count）。转场窗口 [boundary − d/2, boundary + d/2) 占用两侧
 /// 各半——成片总时长不变（占用两侧素材的头尾）。v1 两种：黑场 / 交叉溶解。
@@ -332,19 +365,24 @@ struct EditDocument: Codable, Equatable {
     var transform: EditTransform
     /// 画面调整（亮度/对比度/饱和度；剪映 02.png 调整面板）。
     var adjust: EditAdjust
+    /// 混合模式（normal = 原样；剪映 02.png 混合；渲染接线后续任务）。
+    var blendMode: EditBlendMode = .normal
+    /// 配音槽（nil = 未配音；渲染混音后续任务；音量钳制归模型层闸）。
+    var voiceover: EditVoiceover?
 
     static let empty = EditDocument(clips: [], zoomSegments: [])
 
     /// 手写 Codable（旧版草稿缺字段 → 默认值 decodeIfPresent）。
     enum CodingKeys: String, CodingKey {
         case clips, zoomSegments, sourceVolume, backgroundMusic, keyframes, transitions,
-             transform, adjust
+             transform, adjust, blendMode, voiceover
     }
 
     init(clips: [EditClip], zoomSegments: [ZoomSegment],
          sourceVolume: Double = 1, backgroundMusic: EditMusicTrack? = nil,
          keyframes: [EditKeyframe] = [], transitions: [Int: EditTransition] = [:],
-         transform: EditTransform = .identity, adjust: EditAdjust = .identity) {
+         transform: EditTransform = .identity, adjust: EditAdjust = .identity,
+         blendMode: EditBlendMode = .normal, voiceover: EditVoiceover? = nil) {
         self.clips = clips
         self.zoomSegments = zoomSegments
         self.sourceVolume = sourceVolume
@@ -353,6 +391,8 @@ struct EditDocument: Codable, Equatable {
         self.transitions = transitions
         self.transform = transform.validated
         self.adjust = adjust.validated
+        self.blendMode = blendMode
+        self.voiceover = voiceover
     }
 
     init(from decoder: Decoder) throws {
@@ -375,6 +415,8 @@ struct EditDocument: Codable, Equatable {
                      ?? .identity).validated
         adjust = (try container.decodeIfPresent(EditAdjust.self, forKey: .adjust)
                   ?? .identity).validated
+        blendMode = try container.decodeIfPresent(EditBlendMode.self, forKey: .blendMode) ?? .normal
+        voiceover = try container.decodeIfPresent(EditVoiceover.self, forKey: .voiceover)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -388,6 +430,8 @@ struct EditDocument: Codable, Equatable {
         try container.encode(stringKeys, forKey: .transitions)
         try container.encode(transform, forKey: .transform)
         try container.encode(adjust, forKey: .adjust)
+        try container.encode(blendMode, forKey: .blendMode)
+        try container.encodeIfPresent(voiceover, forKey: .voiceover)
     }
 
     /// 最短片段源长（秒；validate 硬约束——交互闸另设更宽裕的手感下限）。
@@ -434,7 +478,8 @@ struct EditDocument: Codable, Equatable {
         return EditDocument(clips: clips, zoomSegments: ZoomSegment.validate(document.zoomSegments),
                             sourceVolume: document.sourceVolume, backgroundMusic: document.backgroundMusic,
                             keyframes: document.keyframes, transitions: transitions,
-                            transform: document.transform.validated, adjust: document.adjust.validated)
+                            transform: document.transform.validated, adjust: document.adjust.validated,
+                            blendMode: document.blendMode, voiceover: document.voiceover)
     }
 
     // MARK: 源↔成品双向映射（折叠真源——渲染 PTS、预览 seek、UI 铺排共用）
@@ -571,19 +616,24 @@ struct EditDocument: Codable, Equatable {
                 result.append(kept)
             }
         }
-        // 关键帧随接合平移：删除区间内的丢弃，右侧 −(hi−lo) 平移（validate 去重）
+        // 关键帧随接合平移：删除区间内的丢弃，右侧 −(hi−lo) 平移（validate 去重）。
+        // 整帧保留只改 outputTime——曾用 EditKeyframe(outputTime:volume:) 重建丢帧上
+        // scale/offsetX 等其它属性（2026-11-22 修复）
         let shift = hi - lo
         let shiftedKeyframes = keyframes.compactMap { keyframe -> EditKeyframe? in
             guard keyframe.outputTime < lo else { return nil }
             return keyframe
         } + keyframes.compactMap { keyframe -> EditKeyframe? in
             guard keyframe.outputTime > hi else { return nil }
-            return EditKeyframe(outputTime: keyframe.outputTime - shift, volume: keyframe.volume)
+            var shifted = keyframe
+            shifted.outputTime -= shift
+            return shifted
         }
         var document = EditDocument.validate(EditDocument(
             clips: result, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
-            keyframes: shiftedKeyframes, transform: transform, adjust: adjust))
+            keyframes: shiftedKeyframes, transform: transform, adjust: adjust,
+            blendMode: blendMode, voiceover: voiceover))
         // 转场随波纹删除重定位：与删除区间相交的窗口丢弃；其余接缝按新边界重算下标
         var repositioned: [Int: EditTransition] = [:]
         let oldBoundaries = seamBoundaries(of: clips)
@@ -670,7 +720,8 @@ struct EditDocument: Codable, Equatable {
         return EditDocument.validate(EditDocument(clips: clips, zoomSegments: zoomSegments,
                                                   sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
                                                   keyframes: keyframes, transitions: transitions,
-                                                  transform: transform, adjust: adjust))
+                                                  transform: transform, adjust: adjust,
+                                                  blendMode: blendMode, voiceover: voiceover))
     }
 
     /// 缩放段映射到成品时间轴（UI 铺排用；渲染按源时间查找不走此函数）：
