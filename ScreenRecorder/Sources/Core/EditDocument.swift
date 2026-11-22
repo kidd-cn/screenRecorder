@@ -37,6 +37,8 @@ struct EditMusicTrack: Codable, Equatable {
 struct EditTransform: Codable, Equatable {
     /// 缩放（1 = 100%；0.1…4）。
     var scale: Double = 1
+    /// 垂直缩放（非等比缩放；nil = 等比跟随 scale；0.1…4）。
+    var scaleY: Double?
     /// 水平偏移（画布宽度的比例；−1…1）。
     var offsetX: Double = 0
     /// 垂直偏移（画布高度的比例；−1…1；正 = 向上）。
@@ -45,21 +47,56 @@ struct EditTransform: Codable, Equatable {
     var rotationDegrees: Double = 0
     /// 圆角（min(宽,高) 的比例；0…0.5）。
     var cornerRadius: Double = 0
+    /// 水平翻转（false = 原样）。
+    var flipH: Bool = false
 
     static let identity = EditTransform()
 
     var isIdentity: Bool {
-        abs(scale - 1) < 1e-4 && abs(offsetX) < 1e-4 && abs(offsetY) < 1e-4
+        abs(scale - 1) < 1e-4 && scaleY == nil && !flipH
+            && abs(offsetX) < 1e-4 && abs(offsetY) < 1e-4
             && abs(rotationDegrees) < 1e-4 && abs(cornerRadius) < 1e-4
     }
 
     var validated: EditTransform {
         EditTransform(
             scale: min(max(scale, 0.1), 4),
+            scaleY: scaleY.map { min(max($0, 0.1), 4) },
             offsetX: min(max(offsetX, -1), 1),
             offsetY: min(max(offsetY, -1), 1),
             rotationDegrees: min(max(rotationDegrees, -180), 180),
-            cornerRadius: min(max(cornerRadius, 0), 0.5))
+            cornerRadius: min(max(cornerRadius, 0), 0.5),
+            flipH: flipH)
+    }
+}
+
+/// EditTransform 手写 Codable（旧草稿无 scaleY/flipH 键 → decodeIfPresent 兜底；
+/// synthesized 解码遇缺键直接抛 keyNotFound）。
+extension EditTransform {
+    enum CodingKeys: String, CodingKey {
+        case scale, scaleY, offsetX, offsetY, rotationDegrees, cornerRadius, flipH
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        scale = try container.decodeIfPresent(Double.self, forKey: .scale) ?? 1
+        scaleY = try container.decodeIfPresent(Double.self, forKey: .scaleY)
+        offsetX = try container.decodeIfPresent(Double.self, forKey: .offsetX) ?? 0
+        offsetY = try container.decodeIfPresent(Double.self, forKey: .offsetY) ?? 0
+        rotationDegrees = try container.decodeIfPresent(Double.self, forKey: .rotationDegrees) ?? 0
+        cornerRadius = try container.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 0
+        flipH = try container.decodeIfPresent(Bool.self, forKey: .flipH) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(scale, forKey: .scale)
+        try container.encodeIfPresent(scaleY, forKey: .scaleY)
+        try container.encode(offsetX, forKey: .offsetX)
+        try container.encode(offsetY, forKey: .offsetY)
+        try container.encode(rotationDegrees, forKey: .rotationDegrees)
+        try container.encode(cornerRadius, forKey: .cornerRadius)
+        try container.encode(flipH, forKey: .flipH)
     }
 }
 

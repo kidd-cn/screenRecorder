@@ -161,6 +161,27 @@ final class EditDocumentTests: XCTestCase {
             EditDocument.self, from: JSONEncoder().encode(document))
         XCTAssertEqual(decoded, document, "Codable 往返保值")
     }
+
+    // MARK: 画面变换 scaleY/flipH（02.png 批次 A）
+
+    func testTransformScaleYFlipValidateAndCodable() throws {
+        var t = EditTransform(); t.scale = 2; t.scaleY = 0.5; t.flipH = true
+        let v = t.validated
+        XCTAssertEqual(v.scaleY ?? 0, 0.5, accuracy: 1e-9)
+        XCTAssertTrue(v.flipH)
+        XCTAssertFalse(v.isIdentity)
+        // 旧草稿（无 scaleY/flipH 键）decode 不失败
+        let legacy = #"{"scale":1.5,"offsetX":0.1,"offsetY":0,"rotationDegrees":0,"cornerRadius":0}"#
+        let decoded = try JSONDecoder().decode(EditTransform.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.scaleY); XCTAssertFalse(decoded.flipH)
+        // roundtrip 保留
+        let data = try JSONEncoder().encode(v)
+        let back = try JSONDecoder().decode(EditTransform.self, from: data)
+        XCTAssertEqual(back, v)
+        // scaleY 钳 0.1…4
+        var wild = EditTransform(); wild.scaleY = 99
+        XCTAssertEqual(wild.validated.scaleY ?? 0, 4, accuracy: 1e-9)
+    }
 }
 
 /// 模型链路钉测（剪辑 v2）：ZoomEditorModel 波纹删除/撤销栈/scrub-settle——真实 mp4
