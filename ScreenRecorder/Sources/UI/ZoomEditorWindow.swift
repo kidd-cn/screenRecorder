@@ -777,7 +777,8 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 开始导出（编辑器「开始导出」按钮）：编排经列表模型（单飞门/进度 hop/通知/入列
     /// 在 `renderZoom`）；窗口保持开启，进度条展示渲染进度。剪除段随编排传入（渲染侧
-    /// 折叠时间线 + 命名分流 `_剪辑.mp4`）。
+    /// 折叠时间线 + 命名分流 `_剪辑.mp4`）。渲染成功后多轨混音（Task 8）：配乐（循环铺满）
+    /// + 配音（一次直插），任一存在则合一次 `muxAudioTracks`，原地替换成片（tmp 导出后替换）。
     func export() {
         let document = currentDocument()
         let hasEditsFlag = hasEdits
@@ -789,21 +790,37 @@ final class ZoomEditorModel: ObservableObject {
                 transform: document.transform, adjust: document.adjust,
                 blendMode: document.blendMode,
                 options: exportOptions)
-            // 配乐混音（批次 4b）：渲染成功且有配乐 → AVMutableComposition 双音轨混音，
-            // 原地替换成片（tmp 导出后替换）。
-            guard let music = document.backgroundMusic, music.volume > 0.01, let rendered else { return }
-            guard let access = resolveMusicAccess() else { return }
-            defer { access.stop() }
+            guard let rendered else { return }
+            // 混音轨编排：配乐（书签 → 可访问 URL，混音期间保持访问）+ 配音（成片同目录按
+            // 文件名寻址——Task 11 录制器写入）。配音文件不在 → 跳过配音并记日志，不阻断导出；
+            // 两者皆无（或音量 ≈ 0）→ 不混音，成片原样。
+            var tracks: [(url: URL, volume: Float, loop: Bool)] = []
+            var stopMusicAccess: (() -> Void)?
+            if let music = document.backgroundMusic, music.volume > 0.01,
+               let access = resolveMusicAccess() {
+                stopMusicAccess = access.stop
+                tracks.append((url: access.url, volume: Float(music.volume), loop: true))
+            }
+            if let voiceover = document.voiceover, voiceover.volume > 0.01 {
+                let voiceoverURL = itemRef.url.deletingLastPathComponent()
+                    .appendingPathComponent(voiceover.fileName)
+                if FileManager.default.fileExists(atPath: voiceoverURL.path) {
+                    tracks.append((url: voiceoverURL, volume: Float(voiceover.volume), loop: false))
+                } else {
+                    NSLog("Editor: 配音文件不存在，跳过配音混音（%@）", voiceover.fileName)
+                }
+            }
+            guard !tracks.isEmpty else { return }
+            defer { stopMusicAccess?() }
             do {
                 let tmpURL = rendered.deletingLastPathComponent().appendingPathComponent(
                     ".mux_\(UUID().uuidString).mp4")
-                try await OfflineZoomRenderer.muxBackgroundMusic(
-                    editedURL: rendered, musicURL: access.url,
-                    volume: Float(music.volume), outputURL: tmpURL)
+                try await OfflineZoomRenderer.muxAudioTracks(
+                    editedURL: rendered, tracks: tracks, outputURL: tmpURL)
                 _ = try FileManager.default.replaceItemAt(rendered, withItemAt: tmpURL)
-                NSLog("Editor: 配乐混音完成（%@ × %.2f）", music.name, music.volume)
+                NSLog("Editor: 混音完成（%ld 轨）", tracks.count)
             } catch {
-                NSLog("Editor: 配乐混音失败（保留无配乐成片）：\(error)")
+                NSLog("Editor: 混音失败（保留未混音成片）：\(error)")
             }
             _ = hasEditsFlag
         }

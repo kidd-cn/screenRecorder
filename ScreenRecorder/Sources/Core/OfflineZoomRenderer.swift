@@ -198,6 +198,9 @@ enum OfflineZoomRenderer {
     /// AVAudioUnitTimePitch——各 clip 段按其速度经 timePitch 播放（音高保持），
     /// 顺序渲染拼接成整条成片音轨。返回交错 float32（L R L R…）@ targetRate 双声道。
     /// 失败抛错（调用方回退线性重采样路径）。
+    /// 静音窗口（02png Task 8）：定格/倒放段追加 `displayDuration × targetRate` 帧**零**
+    ///（音频倒放静音为设计既定；与 `EditDocument.mutedOutputWindows` 同口径）——逐段
+    /// 向上取整与正常段 `expectedOutputFrames` 一致，总帧数 == outputDuration × targetRate。
     struct PitchPreservedAudio {
         let sampleRate: Double
         let channelCount: Int
@@ -239,6 +242,16 @@ enum OfflineZoomRenderer {
         output.reserveCapacity(Int((CMTimeGetSeconds(try await AVURLAsset(url: sourceURL).load(.duration)) * targetRate).rounded(.up)) * 2)
         try player.play()
         for clip in clips {
+            // 定格/倒放段：音频静音（Task 8）——追加 displayDuration × targetRate 帧零，
+            // 不排任何源段。**须先于下方 `clipSourceFrames > 0.05` 早退**：frozen 段源长
+            // 为 0，若落到该 guard 会被整段跳过 → 不产出样本 → 音轨塌缩（成片短于视频）。
+            // 逐段 `.rounded(.up)` 与正常段 expectedOutputFrames 同口径（勿改全局一次取整）。
+            if clip.frozenDuration != nil || clip.reversed {
+                guard clip.displayDuration.isFinite, clip.displayDuration > 0 else { continue }
+                let silenceFrames = Int((clip.displayDuration * targetRate).rounded(.up))
+                output.append(contentsOf: [Float](repeating: 0, count: silenceFrames * 2))
+                continue
+            }
             let clipSourceFrames = clip.sourceEnd - clip.sourceStart
             guard clipSourceFrames > 0.05 else { continue }
             let startFrame = AVAudioFramePosition(max(clip.sourceStart, 0) * fileRate)
@@ -393,13 +406,28 @@ enum OfflineZoomRenderer {
         return output
     }
 
-    /// 配乐混音导出（批次 4b）：成片（已含原声）+ 配乐文件 → AVMutableComposition 双音轨
-    /// + audioMix 音量 → AVAssetExportSession 重编码写 outputURL。配乐短于成片时循环铺满
-    ///（重复插入配乐轨段）。沙盒书签访问由调用方负责包起。
+    /// 配乐混音导出（批次 4b）——薄壳：`muxAudioTracks(tracks: [(musicURL, volume, loop: true)])`
+    ///（配乐短于成片时循环铺满）。签名不变（既有调用点/测试零改动）。沙盒书签访问由
+    /// 调用方负责包起。
     static func muxBackgroundMusic(editedURL: URL, musicURL: URL, volume: Float,
                                    outputURL: URL) async throws {
+        try await muxAudioTracks(
+            editedURL: editedURL,
+            tracks: [(url: musicURL, volume: volume, loop: true)],
+            outputURL: outputURL)
+    }
+
+    /// 通用多轨混音导出（02png Task 8）：成片（已含原声）+ N 条附加音轨 → AVMutableComposition
+    ///（视频轨直插 + 原声轨直插 + 每条 track 一条音轨）+ audioMix（原声 1.0 / 各 track 各自
+    /// volume，每轨一参数）→ AVAssetExportSession 重编码写 outputURL。
+    /// - `loop = true`：循环铺满成片时长（重复插入轨段，每段不超轨自身时长——配乐口径）；
+    /// - `loop = false`：一次直插 min(轨长, 成片时长)（配音口径——超出成片部分不进成品，
+    ///   不依赖 exportSession 裁切）。
+    /// 轨无音轨/时长 ≤ 0.05s → 抛 `cannotAddAudioInput`（整次混音失败，调用方保留未混音成片）。
+    /// 沙盒书签访问由调用方负责包起。
+    static func muxAudioTracks(editedURL: URL, tracks: [(url: URL, volume: Float, loop: Bool)],
+                               outputURL: URL) async throws {
         let editedAsset = AVURLAsset(url: editedURL)
-        let musicAsset = AVURLAsset(url: musicURL)
         let composition = AVMutableComposition()
         // 视频轨直插
         guard let editedVideo = try await editedAsset.loadTracks(withMediaType: .video).first,
@@ -408,6 +436,7 @@ enum OfflineZoomRenderer {
         let editedDuration = try await editedAsset.load(.duration)
         try compositionVideo.insertTimeRange(
             CMTimeRange(start: .zero, duration: editedDuration), of: editedVideo, at: .zero)
+        let totalSeconds = CMTimeGetSeconds(editedDuration)
         // 原声轨直插（compositionAudio 提出外层——音量参数段引用）
         var compositionAudio: AVMutableCompositionTrack?
         if let editedAudio = try await editedAsset.loadTracks(withMediaType: .audio).first {
@@ -415,25 +444,7 @@ enum OfflineZoomRenderer {
             try compositionAudio?.insertTimeRange(
                 CMTimeRange(start: .zero, duration: editedDuration), of: editedAudio, at: .zero)
         }
-        // 配乐轨：循环铺满成片时长（每段不超配乐自身时长）
-        let musicTracks = try await musicAsset.loadTracks(withMediaType: .audio)
-        guard let musicTrack = musicTracks.first,
-              let compositionMusic = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-        else { throw RenderError.cannotAddAudioInput }
-        let musicDuration = try await musicAsset.load(.duration)
-        let musicSeconds = CMTimeGetSeconds(musicDuration)
-        let totalSeconds = CMTimeGetSeconds(editedDuration)
-        guard musicSeconds > 0.05 else { throw RenderError.cannotAddAudioInput }
-        var cursor: TimeInterval = 0
-        while cursor < totalSeconds - 0.05 {
-            let remaining = totalSeconds - cursor
-            let segment = CMTimeRange(
-                start: .zero,
-                duration: CMTime(seconds: min(musicSeconds, remaining), preferredTimescale: 600))
-            try compositionMusic.insertTimeRange(segment, of: musicTrack, at: CMTime(seconds: cursor, preferredTimescale: 600))
-            cursor += min(musicSeconds, remaining)
-        }
-        // 音量：原声 1.0 / 配乐 volume（audioMix 双参数）
+        // 音量：原声 1.0 / 各 track 各自 volume（audioMix 每轨一参数）
         let mix = AVMutableAudioMix()
         var parameters: [AVMutableAudioMixInputParameters] = []
         if let compositionAudio {
@@ -442,10 +453,30 @@ enum OfflineZoomRenderer {
             p.setVolume(1.0, at: .zero)
             parameters.append(p)
         }
-        let musicP = AVMutableAudioMixInputParameters(track: compositionMusic)
-        musicP.trackID = compositionMusic.trackID
-        musicP.setVolume(volume, at: .zero)
-        parameters.append(musicP)
+        // 附加音轨：每条 track 一条 composition 音轨。铺满目标 fillSeconds——loop 取成片时长
+        //（循环铺满，每段不超轨自身时长）；非 loop 取 min(轨长, 成片时长)（恰一段直插）。
+        for track in tracks {
+            let trackAsset = AVURLAsset(url: track.url)
+            guard let sourceTrack = try await trackAsset.loadTracks(withMediaType: .audio).first,
+                  let compositionTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+            else { throw RenderError.cannotAddAudioInput }
+            let trackSeconds = CMTimeGetSeconds(try await trackAsset.load(.duration))
+            guard trackSeconds > 0.05 else { throw RenderError.cannotAddAudioInput }
+            let fillSeconds = track.loop ? totalSeconds : min(trackSeconds, totalSeconds)
+            var cursor: TimeInterval = 0
+            while cursor < fillSeconds - 0.05 {
+                let remaining = fillSeconds - cursor
+                let segment = CMTimeRange(
+                    start: .zero,
+                    duration: CMTime(seconds: min(trackSeconds, remaining), preferredTimescale: 600))
+                try compositionTrack.insertTimeRange(segment, of: sourceTrack, at: CMTime(seconds: cursor, preferredTimescale: 600))
+                cursor += min(trackSeconds, remaining)
+            }
+            let p = AVMutableAudioMixInputParameters(track: compositionTrack)
+            p.trackID = compositionTrack.trackID
+            p.setVolume(track.volume, at: .zero)
+            parameters.append(p)
+        }
         mix.inputParameters = parameters
         guard let exportSession = AVAssetExportSession(
             asset: composition,
@@ -851,7 +882,8 @@ enum OfflineZoomRenderer {
     /// 与 reader 耗尽后 `flushSynthFrames` 穿插写入（generator 取源帧 → 同一 CI 变换/混合/
     /// 调整链 → adaptor）；倒放段的 reader 样本由 `isSynthesizedSourceTime` 丢弃闸拦下
     ///（否则降序 PTS 喂 writer 会失败/花屏——本任务正确性核心）。含定格/倒放的文档音轨
-    /// 整条走离线渲染器（静音窗口口径归下一任务）；无定格/倒放时计划为空、渲染路径零变化。
+    /// 整条走离线渲染器（定格/倒放段静音窗口由 `renderPitchPreservedAudio` 内落地，Task 8）；
+    /// 无定格/倒放时计划为空、渲染路径零变化。
     /// `context` 供 headless 测试注入软件渲染上下文。
     static func render(sourceURL: URL, segments: [ZoomSegment], clips: [EditClip]? = nil,
                        keyframes: [EditKeyframe] = [], transitions: [Int: EditTransition] = [:],
@@ -909,8 +941,8 @@ enum OfflineZoomRenderer {
         // 音轨路径裁决（批次 4c）：任一 clip 速度 ≠ 1 → 整条音轨走变调不变声离线渲染
         //（AVAudioUnitTimePitch，音高保持）；否则沿用 reader PCM 包路径（原速透传）。
         // 含定格/倒放的文档同样整条走离线渲染器（Task 7）：reader 包路径按源 PTS 线性
-        // 透传，无法表达倒放段的输出镜像；静音窗口口径（mutedOutputWindows）由下一任务
-        // 在离线渲染器内落地。
+        // 透传，无法表达倒放段的输出镜像；定格/倒放段静音窗口在离线渲染器内落地
+        //（renderPitchPreservedAudio 追加零帧，Task 8——与 mutedOutputWindows 同口径）。
         let needsPitchPreservedAudio = editDocument.clips.contains {
             abs($0.speed - 1) > 1e-6 || $0.frozenDuration != nil || $0.reversed
         }

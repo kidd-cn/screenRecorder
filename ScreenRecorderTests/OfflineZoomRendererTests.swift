@@ -478,11 +478,13 @@ final class OfflineZoomRendererTests: XCTestCase {
     ///     视频后移 0.5s 量级的外部文件形态）。平台注记：AVAssetWriter 会把该头部
     ///     空档结构化进容器（AAC 档转写为 elst 空编辑——结构在容器里，解码层从 0
     ///     静音填充），音轨 timeRange 仍自容器起点起算（空档含在内）。
-    private func makeFixtureVideo(at url: URL, audioStartOffset: TimeInterval = 0) async throws {
+    private func makeFixtureVideo(at url: URL, audioStartOffset: TimeInterval = 0,
+                                  toneAmplitude: Float = 0) async throws {
         let width = 320
         let height = 180
         let fps = 30
         // 60 帧 = 20 音频段 × 3 帧（3 帧 @30fps = 0.1s = 每段 4410 帧 @44.1kHz）
+        // toneAmplitude > 0 → 音轨改铺 440Hz 正弦（Task 8 静音窗钉测需有声源；默认仍全零静音）
 
         let writer = try AVAssetWriter(url: url, fileType: .mp4)
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -566,8 +568,12 @@ final class OfflineZoomRendererTests: XCTestCase {
                 "夹具 PCM 缓冲创建失败")
             pcm.frameLength = AVAudioFrameCount(framesPerChunk)
             for index in 0..<framesPerChunk {
-                pcm.floatChannelData![0][index] = 0
-                pcm.floatChannelData![1][index] = 0
+                // 相位按全局样本序连续（跨段不跳变）；双声道同相
+                let value = toneAmplitude > 0
+                    ? toneAmplitude * Float(sin(2 * Double.pi * 440 * Double(chunk * framesPerChunk + index) / sampleRate))
+                    : 0
+                pcm.floatChannelData![0][index] = value
+                pcm.floatChannelData![1][index] = value
             }
             let pts = CMTime(value: CMTimeValue(audioStartOffset * sampleRate) + CMTimeValue(chunk * framesPerChunk),
                              timescale: CMTimeScale(sampleRate))
@@ -1041,6 +1047,155 @@ final class OfflineZoomRendererTests: XCTestCase {
             let blended = try render(OfflineZoomRenderer.applyingFrameTransform(
                 leftWhite, transform: .identity, blend: mode))
             try assertPixel(blended, x: 16, y: 32, near: (0, 0, 0), "\(mode)：对黑底折黑（≠ normal）")
+        }
+    }
+
+    // MARK: - 导出音频静音窗口 + 多轨混音（剪映 02png Task 8）
+
+    /// 取交错样本中输出时刻 t ± halfWidth 内的全部样本（越界钳到有效范围——帧数不足时
+    /// 以空窗/截断窗表现为断言失败而非越界崩溃）。
+    private func samples(near t: TimeInterval, halfWidth: TimeInterval = 0.05,
+                         of audio: OfflineZoomRenderer.PitchPreservedAudio) -> ArraySlice<Float> {
+        let lower = max(0, Int(((t - halfWidth) * audio.sampleRate).rounded(.up)) * audio.channelCount)
+        let upper = min(audio.samples.count,
+                        Int(((t + halfWidth) * audio.sampleRate).rounded(.down)) * audio.channelCount)
+        guard lower < upper else { return [] }
+        return audio.samples[lower..<upper]
+    }
+
+    /// 定格/倒放段音频静音钉测：frozen 段（源长 0）不得被 `clipSourceFrames > 0.05` 早退
+    /// 整段跳过（否则音轨塌缩——帧数少于成片时长），reversed 段同样置零（音频倒放静音，
+    /// 设计既定）。夹具 2s 含 440Hz 音轨：`[normal [0,1), frozen@1 (0.5s), reversed [1,2)]`
+    /// → 成片 2.5s；逐段向上取整口径：48000 + 24000 + 48000 = 120000 帧。
+    func testPitchAudioSilenceWindowsPreserveOutputDuration() async throws {
+        let sourceURL = directory.appendingPathComponent("静音窗夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL, toneAmplitude: 0.5)
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5),
+                     EditClip(sourceStart: 1, sourceEnd: 2, reversed: true)]
+        let result = try await OfflineZoomRenderer.renderPitchPreservedAudio(
+            sourceURL: sourceURL, clips: clips, sourceVolume: 1, fadeIn: 0, fadeOut: 0)
+
+        // 总帧数恰等于成片时长（空洞不塌缩；容差 2 帧）
+        XCTAssertEqual(Double(result.frameCount) / result.sampleRate, 2.5,
+                       accuracy: 2.0 / result.sampleRate, "总帧数 == outputDuration × targetRate")
+        XCTAssertEqual(result.samples.count, result.frameCount * result.channelCount,
+                       "交错样本数 = 帧数 × 声道数")
+
+        // frozen 窗中点（输出 1.25s）±0.05s 全零
+        let frozenWindow = samples(near: 1.25, of: result)
+        XCTAssertFalse(frozenWindow.isEmpty, "定格窗探针非空（帧数不足）")
+        XCTAssertTrue(frozenWindow.allSatisfy { abs($0) < 1e-4 }, "定格窗 [1.0,1.5) 静音")
+        // reversed 窗中点（输出 2.0s）±0.05s 全零
+        let reversedWindow = samples(near: 2.0, of: result)
+        XCTAssertFalse(reversedWindow.isEmpty, "倒放窗探针非空（帧数不足）")
+        XCTAssertTrue(reversedWindow.allSatisfy { abs($0) < 1e-4 }, "倒放窗 [1.5,2.5) 静音")
+        // normal 窗中点（输出 0.5s）±0.05s 非全零（证明不是整轨静音）
+        let normalWindow = samples(near: 0.5, of: result)
+        XCTAssertFalse(normalWindow.isEmpty, "普通窗探针非空")
+        XCTAssertGreaterThan(normalWindow.map { abs($0) }.max() ?? 0, 0.1,
+                             "普通窗 [0,1.0) 有声（夹具 440Hz × 0.5）——非整轨静音")
+    }
+
+    /// 音频夹具（Task 8 混音钉测）：`duration` 秒 440Hz 单声道正弦 → AAC .m4a（配音/配乐替身；
+    /// 单声道模拟麦克风配音——混音时映射到双声道）。
+    private func makeToneAudioFile(at url: URL, duration: TimeInterval, amplitude: Float) throws {
+        let sampleRate = 44100.0
+        let format = try XCTUnwrap(
+            AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
+            "音频夹具格式创建失败")
+        let file = try AVAudioFile(forWriting: url, settings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+        ], commonFormat: .pcmFormatFloat32, interleaved: false)
+        let frames = AVAudioFrameCount(duration * sampleRate)
+        let pcm = try XCTUnwrap(
+            AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+            "音频夹具 PCM 缓冲创建失败")
+        pcm.frameLength = frames
+        let channel = pcm.floatChannelData![0]
+        for index in 0..<Int(frames) {
+            channel[index] = amplitude * Float(sin(2 * Double.pi * 440 * Double(index) / sampleRate))
+        }
+        try file.write(from: pcm)
+    }
+
+    /// 波形峰值探针（`sampleWaveform` 真源，桶宽 0.05s，首声道）：桶下标 = t / 0.05。
+    /// 越界返回 NaN——与任何阈值比较均为假，静音/有声两类断言都响亮失败（-1 会让「< 阈值」误过）。
+    private func peak(at t: TimeInterval, in waveform: [OfflineZoomRenderer.WaveformBucket]) -> Float {
+        let index = Int(t / 0.05)
+        guard waveform.indices.contains(index) else { return .nan }
+        return waveform[index].maximum
+    }
+
+    /// 多轨混音钉测（Task 8）：loop=false 一次直插——比成片短的配音轨只铺一次、不循环；
+    /// 输出时长 == 成片时长、视频轨时长不变、输出音轨（多轨经 audioMix 混成单轨）时长 ==
+    /// 成片时长。内容探针：配音窗 [0,0.5) 有声、成片中段/尾部静音（若误按循环铺满，
+    /// 1.25s / 1.85s 处会重现配音——once-through 的硬证明）。
+    func testMuxAudioTracksVoiceoverOnceThrough() async throws {
+        let editedURL = directory.appendingPathComponent("配音混音成片.mp4")
+        try await makeFixtureVideo(at: editedURL)
+        let editedDuration = try await AVURLAsset(url: editedURL).load(.duration).seconds
+        XCTAssertEqual(editedDuration, 2.0, accuracy: 0.05, "夹具成片 2s")
+        let voiceoverURL = directory.appendingPathComponent("配音.m4a")
+        try makeToneAudioFile(at: voiceoverURL, duration: 0.5, amplitude: 0.8)
+
+        let outputURL = directory.appendingPathComponent("配音混音输出.mp4")
+        try await OfflineZoomRenderer.muxAudioTracks(
+            editedURL: editedURL,
+            tracks: [(url: voiceoverURL, volume: 1.0, loop: false)],
+            outputURL: outputURL)
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, editedDuration, accuracy: 0.05, "输出时长 == 成片时长")
+        let videoTracks = try await output.loadTracks(withMediaType: .video)
+        let videoTrack = try XCTUnwrap(videoTracks.first, "输出应有视频轨")
+        let videoDuration = try await videoTrack.load(.timeRange).duration.seconds
+        XCTAssertEqual(videoDuration, editedDuration, accuracy: 0.05, "视频轨时长不变")
+        let audioTracks = try await output.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(audioTracks.count, 1, "多轨经 audioMix 混成单轨")
+        let audioTrack = try XCTUnwrap(audioTracks.first, "输出应有音轨")
+        let audioDuration = try await audioTrack.load(.timeRange).duration.seconds
+        XCTAssertEqual(audioDuration, editedDuration, accuracy: 0.05, "输出音轨时长 == 成片时长")
+
+        let waveform = await OfflineZoomRenderer.sampleWaveform(sourceURL: outputURL, bucketSeconds: 0.05)
+        XCTAssertGreaterThanOrEqual(waveform.count, 40, "波形覆盖整条成片")
+        XCTAssertGreaterThan(peak(at: 0.25, in: waveform), 0.1, "配音窗 [0,0.5) 有声（混入成功）")
+        XCTAssertLessThan(peak(at: 1.25, in: waveform), 0.02, "成片中段静音（配音不循环）")
+        XCTAssertLessThan(peak(at: 1.85, in: waveform), 0.02, "成片尾部静音（配音不循环）")
+    }
+
+    /// 薄壳行为不变钉测：`muxBackgroundMusic` = `muxAudioTracks(tracks: [(music, volume, loop: true)])`
+    /// ——配乐（0.5s，比成片短）循环铺满成片时长：输出时长 == 成片时长、音轨铺满、
+    /// 中段/尾部均重现配乐（与 once-through 钉测互为反证：同一条 0.5s 音轨、不同 loop）。
+    func testMuxBackgroundMusicLoopsToFillDuration() async throws {
+        let editedURL = directory.appendingPathComponent("配乐混音成片.mp4")
+        try await makeFixtureVideo(at: editedURL)
+        let editedDuration = try await AVURLAsset(url: editedURL).load(.duration).seconds
+        XCTAssertEqual(editedDuration, 2.0, accuracy: 0.05, "夹具成片 2s")
+        let musicURL = directory.appendingPathComponent("配乐.m4a")
+        try makeToneAudioFile(at: musicURL, duration: 0.5, amplitude: 0.8)
+
+        let outputURL = directory.appendingPathComponent("配乐混音输出.mp4")
+        try await OfflineZoomRenderer.muxBackgroundMusic(
+            editedURL: editedURL, musicURL: musicURL, volume: 1.0, outputURL: outputURL)
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, editedDuration, accuracy: 0.05, "输出时长 == 成片时长")
+        let audioTracks = try await output.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(audioTracks.count, 1, "多轨经 audioMix 混成单轨")
+        let audioTrack = try XCTUnwrap(audioTracks.first, "输出应有音轨")
+        let audioDuration = try await audioTrack.load(.timeRange).duration.seconds
+        XCTAssertEqual(audioDuration, editedDuration, accuracy: 0.05, "输出音轨铺满成片时长")
+
+        let waveform = await OfflineZoomRenderer.sampleWaveform(sourceURL: outputURL, bucketSeconds: 0.05)
+        XCTAssertGreaterThanOrEqual(waveform.count, 40, "波形覆盖整条成片")
+        for probe in [0.25, 0.75, 1.25, 1.85] {
+            XCTAssertGreaterThan(peak(at: probe, in: waveform), 0.1, "循环铺满：\(probe)s 处重现配乐")
         }
     }
 }
