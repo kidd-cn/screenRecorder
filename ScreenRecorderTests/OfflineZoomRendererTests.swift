@@ -810,4 +810,142 @@ final class OfflineZoomRendererTests: XCTestCase {
         XCTAssertEqual(midpoint.width, 320, "中点帧尺寸保持")
         XCTAssertGreaterThan(midpoint.height, 0)
     }
+
+    // MARK: - 定格/倒放（剪映 02png Task 7）：合成帧计划纯函数 + 渲染循环接入
+
+    func testSynthesizedFramePlanFrozenAndReversed() {
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 1),
+                     EditClip(sourceStart: 1, sourceEnd: 2, reversed: true)]
+        let plan = OfflineZoomRenderer.synthesizedFramePlan(clips: clips, framesPerSecond: 10)
+        // frozen：输出 [1,2) 10 帧，源恒 1；reversed：输出 [2,3) 10 帧，源 2→1 递减
+        XCTAssertEqual(plan.count, 20)
+        XCTAssertEqual(plan[0].outputTime, 1, accuracy: 1e-9)
+        XCTAssertEqual(plan[0].sourceTime, 1, accuracy: 1e-9)
+        XCTAssertEqual(plan[10].outputTime, 2, accuracy: 1e-9)
+        XCTAssertEqual(plan[10].sourceTime, 2, accuracy: 1e-9)          // reversed 首帧
+        XCTAssertLessThan(plan[19].sourceTime, 2)                        // reversed 末帧 < 2
+        // 纯正常 clips → 空计划
+        let plain = OfflineZoomRenderer.synthesizedFramePlan(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 5)], framesPerSecond: 10)
+        XCTAssertTrue(plain.isEmpty)
+    }
+
+    /// 倒放丢弃闸（本任务正确性核心）：reader 顺序样本落进 reversed 段 → 不写（否则
+    /// 降序 PTS 喂 writer 会失败/花屏）；frozen 段退化区间不认领源 → false；普通段 → false。
+    /// 源 1.0 是 [0,1) 的半开出点（不认领）同时是 reversed [1,2) 的入点（认领）→ true。
+    func testIsSynthesizedSourceTimeGate() {
+        let document = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5),
+                    EditClip(sourceStart: 1, sourceEnd: 2, reversed: true)],
+            zoomSegments: []))
+        XCTAssertFalse(document.isSynthesizedSourceTime(0.5), "普通段样本照写")
+        XCTAssertTrue(document.isSynthesizedSourceTime(1.0), "源 1.0 归 reversed 段（半开入点）→ 丢弃")
+        XCTAssertTrue(document.isSynthesizedSourceTime(1.2), "reversed 段样本丢弃")
+        XCTAssertTrue(document.isSynthesizedSourceTime(1.999), "reversed 段样本丢弃（近尾）")
+        XCTAssertFalse(document.isSynthesizedSourceTime(2.5), "任何 clip 之外 → false")
+        // frozen 段退化区间 [s, s) 不认领任何源——单独文档验证（不被相邻 clip 认领混淆）
+        let frozenOnly = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 3, sourceEnd: 3, frozenDuration: 1)], zoomSegments: []))
+        XCTAssertFalse(frozenOnly.isSynthesizedSourceTime(3), "frozen 段不认领源 → 不在此列")
+        XCTAssertFalse(frozenOnly.isSynthesizedSourceTime(2.999))
+        XCTAssertFalse(frozenOnly.isSynthesizedSourceTime(3.001))
+        // 纯普通文档恒 false（渲染路径零变化的闸基座）
+        let plain = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 5)], zoomSegments: []))
+        XCTAssertFalse(plain.isSynthesizedSourceTime(2.5))
+    }
+
+    /// 渲染循环接入钉测：含 frozen + reversed 的文档渲染完成、输出时长 == outputDuration
+    ///（定格铺帧 + 倒放镜像帧经合成计划写入；reversed 段 reader 样本被丢弃闸拦下）。
+    /// 夹具 2s：[0,0.5) 原速 + frozen@0.5 (0.5s) + [0.5,1.5) 倒放 (1s) → 成片 2.0s。
+    func testRenderFrozenAndReversedClipsKeepsOutputDuration() async throws {
+        let sourceURL = directory.appendingPathComponent("定格倒放夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 0.5),
+                     EditClip(sourceStart: 0.5, sourceEnd: 0.5, frozenDuration: 0.5),
+                     EditClip(sourceStart: 0.5, sourceEnd: 1.5, reversed: true)]
+        let document = EditDocument.validate(EditDocument(clips: clips, zoomSegments: []))
+        XCTAssertEqual(document.outputDuration, 2.0, accuracy: 1e-9, "夹具文档成片时长")
+
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL,
+            segments: [],
+            clips: clips,
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        XCTAssertEqual(outputURL.lastPathComponent, "定格倒放夹具源_剪辑.mp4", "定格/倒放 → `_剪辑` 命名")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outputURL.path), "输出成片在盘")
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, document.outputDuration, accuracy: 0.05,
+                       "输出时长 == outputDuration（定格铺帧 + 倒放镜像帧齐全）")
+        let outputVideoTracks = try await output.loadTracks(withMediaType: .video)
+        let outputVideo = try XCTUnwrap(outputVideoTracks.first, "输出应有视频轨")
+        let videoDuration = try await outputVideo.load(.timeRange).duration.seconds
+        XCTAssertEqual(videoDuration, document.outputDuration, accuracy: 0.05, "视频轨时长覆盖整条成片")
+
+        // 像素证明（夹具标记中心 x = (0.25 + 0.04·sin(2π·帧/60))·320，半宽 9.6px）：
+        // - 定格段 [0.5,1.0)：静帧 = 冻结源 0.5s（frame 15，中心 92.8px → 探针 x 92 标记内；
+        //   x 80 为 frame 0 标记中心、在 frame 15 标记外 → 两处探针区分冻结时刻是否正确）。
+        // - 倒放段 [1.0,2.0)：源 = 1.5 − (输出 − 1.0)。输出 1.05s → 源 1.45s（frame 44，
+        //   中心 67px）；输出 1.25s → 源 1.25s（frame 38，中心 70px，探针取中心 x 70——
+        //   标记右缘 80.1px 恰在 x 80 边界上会被 H.264 色度抽样混成中间值）；输出 1.5s
+        //   （段中点）→ 源 1.0s（frame 30，中心 80px）。若倒放被误按正序渲染，输出 1.05s
+        //   会取源 0.55s（frame 16，中心 93px → x 92 标记、x 64 背景）——x 92 背景即镜像硬证明。
+        let generator = AVAssetImageGenerator(asset: output)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let frozenA = try await generator.image(at: CMTime(seconds: 0.55, preferredTimescale: 600)).image
+        let frozenB = try await generator.image(at: CMTime(seconds: 0.95, preferredTimescale: 600)).image
+        try assertPixel(frozenA, x: 92, y: 90, near: marker, "定格窗前段：冻结源 0.5s（frame 15）的标记")
+        try assertPixel(frozenB, x: 92, y: 90, near: marker, "定格窗后段：同一静帧")
+        try assertPixel(frozenA, x: 80, y: 90, near: background, "定格窗：frame 0 标记位在 frame 15 标记外 → 背景（冻结时刻正确，非段起点误取）")
+        try assertPixel(frozenA, x: 300, y: 90, near: background, "定格窗：右缘背景")
+
+        // 倒放镜像：输出 t → 源 1.5 − (t − 1.0)
+        let reversedA = try await generator.image(at: CMTime(seconds: 1.05, preferredTimescale: 600)).image
+        let reversedB = try await generator.image(at: CMTime(seconds: 1.25, preferredTimescale: 600)).image
+        let reversedC = try await generator.image(at: CMTime(seconds: 1.5, preferredTimescale: 600)).image
+        try assertPixel(reversedA, x: 64, y: 90, near: marker, "倒放输出 1.05s ↔ 源 1.45s（frame 44，中心 67px）标记")
+        try assertPixel(reversedA, x: 92, y: 90, near: background, "倒放输出 1.05s：frame 16 标记位（正序会误取）为背景 → 确为镜像")
+        try assertPixel(reversedB, x: 70, y: 90, near: marker, "倒放输出 1.25s ↔ 源 1.25s（frame 38，中心 70px）标记")
+        try assertPixel(reversedB, x: 92, y: 90, near: background, "倒放输出 1.25s：x 92 仍为背景")
+        try assertPixel(reversedC, x: 80, y: 90, near: marker, "倒放输出 1.5s（段中点）↔ 源 1.0s（frame 30，中心 80px）标记")
+        try assertPixel(reversedC, x: 64, y: 90, near: background, "倒放输出 1.5s：x 64 离开标记（frame 30 不含）→ 与 1.25s 帧不同")
+    }
+
+    /// blend 四模式防拼错钉测（CIFilter 字符串 API 拼错 → outputImage nil → 渲染响亮失败）。
+    /// 口径（实测）：黑底是 screen/lighten 的恒等元 → 输出与 normal 同位一致（内容保留）；
+    /// overlay/darken 对黑底把内容折成黑 → ≠ normal。
+    func testBlendModesAgainstBlackCanvas() throws {
+        let canvas = CGRect(x: 0, y: 0, width: 64, height: 64)
+        let leftWhite = CIImage(color: .white)
+            .cropped(to: CGRect(x: 0, y: 0, width: 32, height: 64))
+            .composited(over: CIImage(color: .black).cropped(to: canvas))
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        func render(_ image: CIImage) throws -> CGImage {
+            try XCTUnwrap(context.createCGImage(image, from: canvas), "软件 CI 渲染失败（滤镜名拼错 → outputImage nil）")
+        }
+        let normal = try render(OfflineZoomRenderer.applyingFrameTransform(leftWhite, transform: .identity))
+        try assertPixel(normal, x: 16, y: 32, near: (1, 1, 1), "normal：内容原样")
+
+        // screen / lighten：黑恒等元 → 内容保留（与 normal 同位一致）
+        for mode in [EditBlendMode.screen, .lighten] {
+            let blended = try render(OfflineZoomRenderer.applyingFrameTransform(
+                leftWhite, transform: .identity, blend: mode))
+            try assertPixel(blended, x: 16, y: 32, near: (1, 1, 1), "\(mode)：黑底恒等元，内容保留")
+            try assertPixel(blended, x: 48, y: 32, near: (0, 0, 0), "\(mode)：右半仍黑")
+        }
+        // overlay / darken：对黑底内容折黑 → ≠ normal
+        for mode in [EditBlendMode.overlay, .darken] {
+            let blended = try render(OfflineZoomRenderer.applyingFrameTransform(
+                leftWhite, transform: .identity, blend: mode))
+            try assertPixel(blended, x: 16, y: 32, near: (0, 0, 0), "\(mode)：对黑底折黑（≠ normal）")
+        }
+    }
 }

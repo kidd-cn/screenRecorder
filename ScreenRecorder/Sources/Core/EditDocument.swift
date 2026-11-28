@@ -563,6 +563,14 @@ struct EditDocument: Codable, Equatable {
         return nil
     }
 
+    /// 源时间 s 是否由**倒放段**认领（合成源时间——渲染循环的丢弃闸：reader 顺序样本
+    /// 落进 reversed 段不得直写，否则降序 PTS 喂 writer 会失败/花屏；倒放帧改由合成帧
+    /// 计划按镜像源时间经 generator 取帧写入）。定格段退化区间不认领源时间，不在此列
+    ///（定格段的 reader 样本本就不存在）。纯函数。
+    func isSynthesizedSourceTime(_ s: TimeInterval) -> Bool {
+        sourceOwner(s)?.reversed == true
+    }
+
     /// 原声增益（批次 4c-2）：有关键帧 → 插值；无 → 自动首尾 0.5s 淡入淡出曲线。
     /// `sourceVolume`（全局音量）由调用方另行乘积。
     func sourceGain(atOutputTime t: TimeInterval, fadeSeconds: TimeInterval) -> Double {

@@ -507,6 +507,48 @@ enum OfflineZoomRenderer {
         return min(max(source, left.sourceStart), left.sourceEnd)
     }
 
+    // MARK: - 合成帧计划（剪映 02png Task 7：定格/倒放的导出铺帧真源）
+
+    /// 合成帧计划的一帧：成品输出时刻 + 取帧用的源时刻。
+    struct SynthFramePlanFrame: Equatable {
+        /// 成品时间轴上的输出时刻（秒）。
+        let outputTime: TimeInterval
+        /// 取帧源时刻（秒；frozen 恒 sourceStart，reversed 为镜像源时间）。
+        let sourceTime: TimeInterval
+    }
+
+    /// 合成帧计划（纯函数）：定格段（源恒 sourceStart）与倒放段（镜像
+    /// sourceEnd − (t − 段起点) × speed）的输出区间按 framesPerSecond 节拍铺帧——
+    /// `outputTime` 从段起点步进 1/fps 至段尾（含首不含尾），与 `sourceTime(forOutputTime:)`
+    /// 映射同口径；按 clips 顺序（= 成品升序）返回。无 frozen/reversed → 空。
+    /// 渲染循环据此在 reader 样本间按输出时刻穿插写入合成帧（reader 顺序读不到
+    /// 逆序帧、也读不到定格段——两者的像素均经 generator 按源时刻取）。
+    /// framesPerSecond 非有限/≤ 0 → 空（调用方回退 30 的闸在此兜底）。
+    static func synthesizedFramePlan(clips: [EditClip],
+                                     framesPerSecond: Double) -> [SynthFramePlanFrame] {
+        guard framesPerSecond.isFinite, framesPerSecond > 0 else { return [] }
+        let step = 1 / framesPerSecond
+        var plan: [SynthFramePlanFrame] = []
+        var outputCursor: TimeInterval = 0
+        for clip in clips {
+            let span = clip.displayDuration
+            defer { outputCursor += span }
+            guard clip.frozenDuration != nil || clip.reversed else { continue }
+            // 含首不含尾：offset = index/fps < span（步进用乘法不累加——免浮点漂移；
+            // 边界 ε 容 1/30 这类非精确二进制步长在整倍处差 1 ulp 误判）
+            var index = 0
+            while Double(index) * step < span - 1e-9 {
+                let offset = Double(index) * step
+                let source = clip.frozenDuration != nil
+                    ? clip.sourceStart
+                    : clip.sourceEnd - offset * clip.speed // 镜像（sourceTime(forOutputTime:) 同式）
+                plan.append(SynthFramePlanFrame(outputTime: outputCursor + offset, sourceTime: source))
+                index += 1
+            }
+        }
+        return plan
+    }
+
     /// 画面调整（剪映 02.png「调整」面板）：亮度/对比度/饱和度 → CIColorControls。
     static func applyingAdjust(_ image: CIImage, adjust: EditAdjust) -> CIImage {
         let clean = adjust.validated
@@ -804,6 +846,12 @@ enum OfflineZoomRenderer {
     /// `_剪辑.mp4`，否则 `_缩放.mp4`。画面变换逐帧取 `effectiveTransform(atOutputTime:)`
     ///（变换关键帧插值覆盖，无关键帧 = 静态原样）；`blendMode`（02.png 混合）走
     /// applyingFrameTransform 尾部分派（normal = 既有填黑合成不变）。
+    /// 定格/倒放（02.png Task 7）：reader 顺序读不到逆序帧、也读不到定格段——两者经
+    /// `synthesizedFramePlan` 按源帧率铺成合成帧计划，渲染循环在每个将写入的 reader 帧前
+    /// 与 reader 耗尽后 `flushSynthFrames` 穿插写入（generator 取源帧 → 同一 CI 变换/混合/
+    /// 调整链 → adaptor）；倒放段的 reader 样本由 `isSynthesizedSourceTime` 丢弃闸拦下
+    ///（否则降序 PTS 喂 writer 会失败/花屏——本任务正确性核心）。含定格/倒放的文档音轨
+    /// 整条走离线渲染器（静音窗口口径归下一任务）；无定格/倒放时计划为空、渲染路径零变化。
     /// `context` 供 headless 测试注入软件渲染上下文。
     static func render(sourceURL: URL, segments: [ZoomSegment], clips: [EditClip]? = nil,
                        keyframes: [EditKeyframe] = [], transitions: [Int: EditTransition] = [:],
@@ -819,7 +867,7 @@ enum OfflineZoomRenderer {
         let validatedDocument = clips.map { request in
             EditDocument.validate(EditDocument(clips: request, zoomSegments: [], keyframes: keyframes,
                                                transitions: transitions, transform: transform,
-                                               adjust: adjust))
+                                               adjust: adjust, blendMode: blendMode))
         }
         let validatedClips = validatedDocument?.clips
         let validatedTransitions = validatedDocument?.transitions ?? [:]
@@ -860,7 +908,12 @@ enum OfflineZoomRenderer {
 
         // 音轨路径裁决（批次 4c）：任一 clip 速度 ≠ 1 → 整条音轨走变调不变声离线渲染
         //（AVAudioUnitTimePitch，音高保持）；否则沿用 reader PCM 包路径（原速透传）。
-        let needsPitchPreservedAudio = editDocument.clips.contains { abs($0.speed - 1) > 1e-6 }
+        // 含定格/倒放的文档同样整条走离线渲染器（Task 7）：reader 包路径按源 PTS 线性
+        // 透传，无法表达倒放段的输出镜像；静音窗口口径（mutedOutputWindows）由下一任务
+        // 在离线渲染器内落地。
+        let needsPitchPreservedAudio = editDocument.clips.contains {
+            abs($0.speed - 1) > 1e-6 || $0.frozenDuration != nil || $0.reversed
+        }
         let fadeSeconds: TimeInterval = 0.5
 
         // reader：视频 BGRA 像素缓冲；音轨 PCM 解码（AAC 重编码的源口径）
@@ -933,10 +986,14 @@ enum OfflineZoomRenderer {
             }
         }
         /// 装配期拉取首个**存活**样本（裁掉区间样本逐个跳过；轨耗尽 → nil）。
+        /// 倒放段样本同样视为不存活（Task 7）：其输出 PTS 是镜像值，若被取作会话锚点
+        /// 会把锚点抬到段中段，令早于它的合成帧被「早于锚点兜底」误跳——闸与
+        /// appendVideo 的丢弃口径一致。
         func firstKeptSample(from output: AVAssetReaderOutput) -> CMSampleBuffer? {
             while let sample = output.copyNextSampleBuffer() {
                 let t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
-                guard t.isFinite, editDocument.outputTime(forSourceTime: t) != nil else { continue }
+                guard t.isFinite, editDocument.outputTime(forSourceTime: t) != nil,
+                      !editDocument.isSynthesizedSourceTime(t) else { continue }
                 return sample
             }
             return nil
@@ -978,6 +1035,78 @@ enum OfflineZoomRenderer {
                 return generator
             }()
             : nil
+
+        // 合成帧计划（Task 7 定格/倒放）：帧率取源视频轨 nominalFrameRate（回退 30——
+        // 无帧率元数据/非有限/≤0 的外部文件）；计划为空 = 无定格/倒放，渲染路径零变化。
+        let nominalFrameRate = try await videoTrack.load(.nominalFrameRate)
+        let synthesizedFPS = nominalFrameRate.isFinite && nominalFrameRate > 0 ? Double(nominalFrameRate) : 30
+        let synthPlan = OfflineZoomRenderer.synthesizedFramePlan(
+            clips: editDocument.clips, framesPerSecond: synthesizedFPS)
+        /// 合成帧取帧器（定格/倒放帧经独立 generator 按源时刻取；容差 1/60 同 crossfadeGenerator）
+        let synthGenerator: AVAssetImageGenerator? = synthPlan.isEmpty ? nil : {
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: orientedSize.width, height: orientedSize.height)
+            generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 60)
+            generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 60)
+            return generator
+        }()
+        /// 合成帧计划游标（已写入的 plan 帧数——plan 按输出时刻升序，flush 只前进）
+        var synthCursor = 0
+
+        /// 冲刷合成帧（Task 7）：把计划中 `outputTime < beforeOutput` 的尚未写入帧按序经
+        /// generator 取源帧 → 输出像素缓冲（CI：画面变换 + 混合 + 调整，与 reader 帧同
+        /// 路径）→ adaptor 追加。调用时机：每个**将写入**的 reader 样本前（保证成品 PTS
+        /// 单调递增——合成帧先于其后继的 reader 帧）、reader 耗尽后（尾段剩余）。
+        /// 合成帧恒走渲染路径（generator 出 CGImage 须转像素缓冲，无直通可言）；取帧
+        /// 失败 → 跳过该帧（不中断整片导出——定格/倒放为锦上添花，缺一帧不致花屏，
+        /// PTS 仍单调）。
+        func flushSynthFrames(before beforeOutput: TimeInterval) async throws {
+            guard let generator = synthGenerator else { return }
+            while synthCursor < synthPlan.count, synthPlan[synthCursor].outputTime < beforeOutput {
+                let frame = synthPlan[synthCursor]
+                synthCursor += 1
+                guard let cgImage = try? await generator.image(
+                    at: CMTime(seconds: frame.sourceTime, preferredTimescale: 600)).image else { continue }
+                var image = CIImage(cgImage: cgImage)
+                // 归位到源可视尺寸：generator（appliesPreferredTrackTransform）已施加
+                // preferredTransform 旋转——此处只做 reader 侧 orientedTransform 的**min 补偿**
+                // 对应物（平移到原点），不再叠 orientedTransform（否则双重变换）；maximumSize
+                // 对奇数宽会向下取整 → 等比放大到 ≥ orientedSize 后裁到画布（放大后覆盖
+                // 全画布，无需补边）。随后与 reader 帧同样过 canvasScale 到输出尺寸——合成帧
+                // 与 reader 帧同一几何口径（本应用成片恒 identity，两路径等价）。
+                let width = image.extent.width
+                let height = image.extent.height
+                if width > 0, height > 0, width < orientedSize.width || height < orientedSize.height {
+                    let fit = max(orientedSize.width / width, orientedSize.height / height)
+                    image = image.transformed(by: CGAffineTransform(scaleX: fit, y: fit))
+                }
+                if image.extent.origin != .zero {
+                    image = image.transformed(by: CGAffineTransform(
+                        translationX: -image.extent.origin.x, y: -image.extent.origin.y))
+                }
+                image = image.cropped(to: CGRect(origin: .zero, size: orientedSize))
+                    .transformed(by: canvasScale)
+                let frameTransform = editDocument.effectiveTransform(atOutputTime: frame.outputTime)
+                if !frameTransform.isIdentity || blendMode != .normal {
+                    image = OfflineZoomRenderer.applyingFrameTransform(
+                        image, transform: frameTransform, blend: blendMode)
+                }
+                if !editDocument.adjust.isIdentity {
+                    image = OfflineZoomRenderer.applyingAdjust(image, adjust: editDocument.adjust)
+                }
+                let rendered = try makeOutputBuffer()
+                context.render(image, to: rendered)
+                let outPTS = CMTime(seconds: frame.outputTime, preferredTimescale: 60000)
+                guard CMTimeCompare(outPTS, sessionAnchor) >= 0 else { continue } // 同 reader 帧兜底
+                try await waitForReady(videoInput, mediaType: "视频")
+                guard adaptor.append(rendered, withPresentationTime: outPTS) else {
+                    throw RenderError.appendFailedVideo(underlying: writer.error)
+                }
+                appendedVideoFrames += 1
+                pushFrameProgress(frame.outputTime)
+            }
+        }
 
         var lastKeptTick: Int?
         var videoDone = false
@@ -1121,6 +1250,9 @@ enum OfflineZoomRenderer {
                     }
                 }
             }
+            // reader 耗尽：冲刷计划尾部剩余合成帧（定格/倒放段收尾——其后已无 reader 帧
+            // 触发插入点；before = +∞ 即全部写入，仍按输出时刻升序）
+            try await flushSynthFrames(before: .infinity)
             // 变调不变声音轨分包追加（视频流结束后统一写；锚点 0 起PTS 连续递进）
             if let appender = stretchAudioAppender, let audioInput {
                 let chunkFrames = 4096
@@ -1183,6 +1315,13 @@ enum OfflineZoomRenderer {
             // 最小；不给「早于会话起点的追加」留门。正常源零行为变化）
             let outPTS = CMTime(seconds: outSeconds, preferredTimescale: 60000)
             guard CMTimeCompare(outPTS, sessionAnchor) >= 0 else { return }
+            // 倒放段丢弃闸（Task 7 正确性核心）：reader 顺序样本落进 reversed 段 → 不写
+            //（其输出 PTS 为镜像降序，直写会让 writer 收到降序时间戳而失败/花屏）；
+            // 倒放帧改由合成帧计划按镜像源时间经 generator 取帧写入。
+            guard !editDocument.isSynthesizedSourceTime(t) else {
+                pushFrameProgress(nil)
+                return
+            }
             guard let sourceBuffer = CMSampleBufferGetImageBuffer(sample) else { return } // 无像素载荷：跳过
 
             // fps 档（nil/≤0 = 沿用源全帧）：按**源时间轴**等隔丢帧——同一 tick 只保留
@@ -1277,6 +1416,9 @@ enum OfflineZoomRenderer {
                 }
             }
 
+            // 写入本 reader 帧前先冲刷早于它的合成帧（Task 7：定格/倒放帧按输出时刻穿插，
+            // 保证成品 PTS 单调递增；无合成计划时为空操作）
+            try await flushSynthFrames(before: outSeconds)
             try await waitForReady(videoInput, mediaType: "视频")
             guard adaptor.append(outputBuffer, withPresentationTime: outPTS) else {
                 throw RenderError.appendFailedVideo(underlying: writer.error)
