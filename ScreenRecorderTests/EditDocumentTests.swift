@@ -698,10 +698,12 @@ final class ClipEditModelTests: XCTestCase {
     }
 }
 
-/// 真实 mp4 夹具工厂（编辑器模型级钉测共用）：1s@30fps 320×180 纯色视频。
+/// 真实 mp4 夹具工厂（编辑器模型级钉测共用）：30fps 320×180 纯色视频，缺省 1s；
+/// `seconds` 可延长（变换关键帧钉测的 1/2/3s 播放头落点需在成片时长内——seek 越界会
+/// 被钳到片尾，1s 夹具下 @1 与 @3 撞成同一落点）。
 @MainActor
 enum EditorMovieFixture {
-    static func makeMovie(at url: URL) async throws {
+    static func makeMovie(at url: URL, seconds: TimeInterval = 1) async throws {
         let writer = try AVAssetWriter(url: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -719,7 +721,8 @@ enum EditorMovieFixture {
             ])
         XCTAssertTrue(writer.startWriting())
         writer.startSession(atSourceTime: .zero)
-        for frame in 0..<30 {
+        let frameCount = Int((seconds * 30).rounded())
+        for frame in 0..<frameCount {
             while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
             var pixelBuffer: CVPixelBuffer?
             XCTAssertEqual(CVPixelBufferCreate(
@@ -1341,5 +1344,142 @@ final class TransformCarryTests: XCTestCase {
         let draft = vm.loadDraft(for: item, sourceDuration: 1.0)
         XCTAssertEqual(draft.transform.scale, 1.5, accuracy: 1e-9, "草稿携带变换")
         XCTAssertEqual(draft.adjust.brightness, 0.2, accuracy: 1e-9, "草稿携带调整")
+    }
+}
+
+/// 变换关键帧模型链路钉测（02.png 复刻 Task 9）：自动落帧手感（同播放头连改不动帧数）、
+/// toggle/前后导航、旋转 90° 归一 + 翻转、混合模式携带；裁定钉测——落帧并入同刻既有帧
+///（volume-only 帧）、等比状态 toggle scaleY 回落 transform.scale。装配沿用
+/// `testRippleDeleteKeepsTransformAndAdjust` 的 model 模式（4s 夹具）。
+@MainActor
+final class TransformKeyframeModelTests: XCTestCase {
+    /// 4s 夹具模型：brief 的 1/2/3s 播放头落点需在成片时长内（seek 越界会被钳到片尾）。
+    /// 目录清理挂 teardown（模型存续期间 mp4 须在）。
+    private func makeModel() async throws -> ZoomEditorModel {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TransformKeyframe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("变换关键帧夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        return model
+    }
+
+    func testAutoKeyframeUpsertsSameFrameAtSamePlayhead() async throws {
+        let model = try await makeModel()
+        // 无帧时改值 → 静态字段变、keyframes 仍空
+        model.setTransformValue(.scale, 1.5)
+        XCTAssertTrue(model.keyframes.isEmpty)
+        XCTAssertEqual(model.transform.scale, 1.5, accuracy: 1e-9)
+        // 打一帧后同一播放头连改三次 → 帧数仍 1、值取最后
+        model.toggleTransformKeyframe(.scale)
+        model.setTransformValue(.scale, 2.0)
+        model.setTransformValue(.scale, 2.5)
+        model.setTransformValue(.scale, 3.0)
+        XCTAssertEqual(model.keyframes.count, 1)
+        XCTAssertEqual(model.keyframes[0].scale ?? 0, 3.0, accuracy: 1e-9)
+        XCTAssertEqual(model.transform.scale, 1.5, accuracy: 1e-9, "有关键帧后改值不再碰静态字段")
+        XCTAssertEqual(model.keyframes[0].outputTime, 0, accuracy: 1e-9, "帧落在播放头")
+    }
+
+    func testToggleAndNavigateTransformKeyframes() async throws {
+        let model = try await makeModel()
+        model.seek(to: 1); model.toggleTransformKeyframe(.offsetX)
+        model.seek(to: 3); model.toggleTransformKeyframe(.offsetX)
+        XCTAssertEqual(model.transformKeyframeTimes(.offsetX), [1, 3])
+        model.seek(to: 2)
+        XCTAssertFalse(model.hasTransformKeyframe(atPlayhead: .offsetX), "帧间无该属性帧")
+        model.jumpTransformKeyframe(.offsetX, direction: 1)
+        XCTAssertEqual(model.playhead, 3, accuracy: 1e-6)
+        XCTAssertTrue(model.hasTransformKeyframe(atPlayhead: .offsetX), "播放头落在帧上")
+        model.toggleTransformKeyframe(.offsetX) // 播放头 @3 有帧 → 摘除
+        XCTAssertEqual(model.transformKeyframeTimes(.offsetX), [1])
+        XCTAssertEqual(model.keyframes.count, 1, "摘除后整帧全 nil → 整帧删除")
+        // 后向导航严格小于播放头；该方向无帧 → 不操作
+        model.jumpTransformKeyframe(.offsetX, direction: -1)
+        XCTAssertEqual(model.playhead, 1, accuracy: 1e-6)
+        model.jumpTransformKeyframe(.offsetX, direction: -1)
+        XCTAssertEqual(model.playhead, 1, accuracy: 1e-6, "已是最前帧 → 不动")
+        model.jumpTransformKeyframe(.offsetX, direction: 1)
+        XCTAssertEqual(model.playhead, 1, accuracy: 1e-6, "后方无帧（@3 已摘）→ 不动")
+    }
+
+    func testRotate90WrapsAndFlipToggles() async throws {
+        let model = try await makeModel()
+        model.rotate90Clockwise()
+        XCTAssertEqual(model.transform.rotationDegrees, 90, accuracy: 1e-9)
+        XCTAssertTrue(model.keyframes.isEmpty, "无旋转关键帧 → 90° 走静态字段")
+        model.rotate90Clockwise(); model.rotate90Clockwise()
+        XCTAssertEqual(model.transform.rotationDegrees, -90, accuracy: 1e-9) // 270 归一
+        model.toggleFlipH(); XCTAssertTrue(model.transform.flipH)
+        model.toggleFlipH(); XCTAssertFalse(model.transform.flipH)
+        // 已有旋转关键帧 → 90° 经同一条自动落帧路径（帧间 → 落新帧，静态字段不动）
+        model.seek(to: 2); model.toggleTransformKeyframe(.rotationDegrees) // 帧 @2 = −90
+        model.seek(to: 1); model.rotate90Clockwise() // 帧间：effective @1 = −90 → 落帧 @1 = 0
+        XCTAssertEqual(model.transformKeyframeTimes(.rotationDegrees), [1, 2])
+        XCTAssertEqual(model.keyframes[0].rotationDegrees ?? 999, 0, accuracy: 1e-9)
+        XCTAssertEqual(model.transform.rotationDegrees, -90, accuracy: 1e-9, "静态字段不被 90° 改写")
+        model.rotate90Clockwise() // 播放头 @1 恰在帧上 → 改该帧
+        XCTAssertEqual(model.transformKeyframeTimes(.rotationDegrees), [1, 2], "同播放头 90° 不增帧")
+        XCTAssertEqual(model.keyframes[0].rotationDegrees ?? 999, 90, accuracy: 1e-9)
+    }
+
+    func testBlendModeSetResetCarriesThroughEdits() async throws {
+        let model = try await makeModel()
+        model.setBlendMode(.screen)
+        model.addSegment(at: 1) // 无关编辑
+        XCTAssertEqual(model.blendMode, .screen)
+        model.resetBlendMode()
+        XCTAssertEqual(model.blendMode, .normal)
+    }
+
+    /// 裁定 2 钉测：落帧必须**并入同刻既有帧**——validate 对 1e-6 内的帧去重保留先者，
+    /// 另起一帧会被静默丢弃（值看似没生效）或反噬既有 volume 帧。
+    func testTransformKeyframeMergesIntoExistingVolumeFrame() async throws {
+        let model = try await makeModel()
+        model.addKeyframe(at: 2, volume: 0.5)
+        // 裁定 1：只有 volume 的帧不算 scale 关键帧 → 改值走静态字段，不往帧上写
+        model.setTransformValue(.scale, 1.5)
+        XCTAssertEqual(model.transform.scale, 1.5, accuracy: 1e-9, "volume-only 帧 → 仍走静态")
+        XCTAssertEqual(model.keyframes.count, 1)
+        XCTAssertNil(model.keyframes[0].scale, "volume 帧未被改写")
+        model.seek(to: 2)
+        model.toggleTransformKeyframe(.scale)
+        XCTAssertEqual(model.keyframes.count, 1, "并入同刻 volume 帧，不另起一帧")
+        XCTAssertEqual(model.keyframes[0].outputTime, 2, accuracy: 1e-9)
+        XCTAssertEqual(model.keyframes[0].volume ?? 0, 0.5, accuracy: 1e-9, "原 volume 保留")
+        XCTAssertEqual(model.keyframes[0].scale ?? 0, 1.5, accuracy: 1e-9, "scale 落进同一帧")
+        XCTAssertTrue(model.hasTransformKeyframe(atPlayhead: .scale))
+        // setTransformValue 的落帧分支同样并入（帧间改值的手感）
+        model.addKeyframe(at: 1, volume: 0.3)
+        model.seek(to: 1)
+        model.setTransformValue(.scale, 1.25)
+        XCTAssertEqual(model.keyframes.count, 2, "@1 并入 volume 帧")
+        XCTAssertEqual(model.keyframes[0].volume ?? 0, 0.3, accuracy: 1e-9)
+        XCTAssertEqual(model.keyframes[0].scale ?? 0, 1.25, accuracy: 1e-9)
+    }
+
+    /// 裁定 3 钉测：等比状态（scaleY 静态 nil、无 scaleY 帧）toggle scaleY → 落帧值取
+    /// `transform.scale`（属性不能落 nil）；静态字段仍等比。
+    func testToggleScaleYKeyframeInProportionalStateFallsBackToScale() async throws {
+        let model = try await makeModel()
+        model.setTransformValue(.scale, 1.5)
+        model.seek(to: 2)
+        model.toggleTransformKeyframe(.scaleY)
+        XCTAssertEqual(model.transformKeyframeTimes(.scaleY), [2])
+        XCTAssertEqual(model.keyframes[0].scaleY ?? 0, model.transform.scale, accuracy: 1e-9,
+                       "等比回落 transform.scale")
+        XCTAssertEqual(model.keyframes[0].scaleY ?? 0, 1.5, accuracy: 1e-9)
+        XCTAssertNil(model.transform.scaleY, "静态字段仍等比（只落帧）")
+        // 显式非等比后 toggle 摘除 → 回落等比
+        model.toggleTransformKeyframe(.scaleY)
+        XCTAssertTrue(model.transformKeyframeTimes(.scaleY).isEmpty)
+        XCTAssertTrue(model.keyframes.isEmpty, "全 nil 帧删除")
     }
 }

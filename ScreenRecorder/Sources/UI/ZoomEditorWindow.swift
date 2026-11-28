@@ -594,6 +594,188 @@ final class ZoomEditorModel: ObservableObject {
         setTransform(next)
     }
 
+    // MARK: 变换关键帧（剪映自动落帧手感）+ 混合 / 旋转 90° / 翻转（02.png 复刻 Task 9）
+    // 本组接口面向六个变换属性；`.volume` 是音量属性——写接口不操作（音量走
+    // addKeyframe/moveKeyframe/removeKeyframe/setSourceVolume），读接口按属性泛化天然可用。
+
+    /// 属性 ↔ `EditKeyframe` 字段（七属性皆 `Double?`，单表统一读写）。
+    private static let keyframeKeyPaths: [EditKeyframe.Property: WritableKeyPath<EditKeyframe, Double?>] = [
+        .volume: \.volume, .scale: \.scale, .scaleY: \.scaleY, .offsetX: \.offsetX,
+        .offsetY: \.offsetY, .rotationDegrees: \.rotationDegrees, .cornerRadius: \.cornerRadius,
+    ]
+
+    /// 该属性是否已有任何关键帧（「已有关键帧」口径：存在该属性非 nil 的帧；只有 volume
+    /// 的帧不算任何变换属性的关键帧）。
+    private func hasAnyKeyframe(_ property: EditKeyframe.Property) -> Bool {
+        keyframes.contains { $0.value(of: property) != nil }
+    }
+
+    /// 播放头 ±1e-6 内是否恰有带该属性的帧（检查器菱形按钮高亮用）。
+    func hasTransformKeyframe(atPlayhead property: EditKeyframe.Property) -> Bool {
+        keyframes.contains { abs($0.outputTime - playhead) < 1e-6 && $0.value(of: property) != nil }
+    }
+
+    /// 该属性的全部关键帧时间（升序）。
+    func transformKeyframeTimes(_ property: EditKeyframe.Property) -> [TimeInterval] {
+        keyframes.filter { $0.value(of: property) != nil }.map(\.outputTime).sorted()
+    }
+
+    /// 自动落帧写值（剪映手感）：该属性**无任何关键帧** → 改 `transform` 静态字段（scaleY
+    /// 写 `Double?` 字段 = 显式脱离等比）；**已有关键帧** → 播放头 ±1e-6 内有带该属性的帧
+    /// 则改该帧，否则落帧（并入同刻既有帧）。经 `applyClipEdit`（撤销栈/草稿）。
+    /// `.volume` 非变换属性 → 不操作（音量走 addKeyframe/moveKeyframe/setSourceVolume）。
+    func setTransformValue(_ property: EditKeyframe.Property, _ value: Double) {
+        guard property != .volume else { return }
+        guard hasAnyKeyframe(property) else {
+            applyClipEdit { document in
+                Self.writeStatic(value, of: property, to: &document.transform)
+            }
+            return
+        }
+        let time = playhead
+        applyClipEdit { document in
+            document.keyframes = Self.upsertingKeyframe(
+                property, value: value, at: time, in: document.keyframes)
+        }
+    }
+
+    /// 关键帧开关（检查器菱形按钮）：播放头 ±1e-6 内有带该属性的帧 → 摘除该属性（帧因此
+    /// 全 nil → validate 整帧丢）；无 → 落帧，值取 `effectiveTransform(atOutputTime: playhead)`
+    /// 的对应属性（scaleY 等比 nil → 回落 `transform.scale`，属性不能落 nil）。
+    func toggleTransformKeyframe(_ property: EditKeyframe.Property) {
+        guard property != .volume else { return }
+        let time = playhead
+        if hasTransformKeyframe(atPlayhead: property) {
+            applyClipEdit { document in
+                document.keyframes = Self.removingKeyframe(property, at: time, from: document.keyframes)
+            }
+            return
+        }
+        let effective = clipsDocument.effectiveTransform(atOutputTime: time)
+        guard let value = currentValue(of: property, in: effective) else { return }
+        applyClipEdit { document in
+            document.keyframes = Self.upsertingKeyframe(
+                property, value: value, at: time, in: document.keyframes)
+        }
+    }
+
+    /// 前后跳到该属性最近的关键帧（`direction` > 0 → 严格大于播放头的最近帧；< 0 → 严格
+    /// 小于；该方向无帧或 direction == 0 → 不操作）。命中 → `seek(to:)`。
+    func jumpTransformKeyframe(_ property: EditKeyframe.Property, direction: Int) {
+        let times = transformKeyframeTimes(property)
+        let target: TimeInterval?
+        if direction > 0 {
+            target = times.first { $0 > playhead }
+        } else if direction < 0 {
+            target = times.last { $0 < playhead }
+        } else {
+            target = nil
+        }
+        guard let target else { return }
+        seek(to: target)
+    }
+
+    /// 渲染帧生效变换（透传 document；检查器读当前值用）。
+    func effectiveTransform(atOutputTime t: TimeInterval) -> EditTransform {
+        clipsDocument.effectiveTransform(atOutputTime: t)
+    }
+
+    /// 设混合模式（经统一闸）。
+    func setBlendMode(_ mode: EditBlendMode) {
+        applyClipEdit { $0.blendMode = mode }
+    }
+
+    /// 混合模式复位为 normal。
+    func resetBlendMode() {
+        setBlendMode(.normal)
+    }
+
+    /// 顺时针 90°：`(当前生效旋转 + 90)` 归一到 (−180, 180]（0→90→180→270→−90），经
+    /// `setTransformValue` 同一条自动落帧路径写入——已有关键帧时与滑杆改值手感一致。
+    func rotate90Clockwise() {
+        let current = clipsDocument.effectiveTransform(atOutputTime: playhead).rotationDegrees
+        setTransformValue(.rotationDegrees, Self.normalizedDegrees(current + 90))
+    }
+
+    /// 水平翻转开关（flipH 无关键帧属性——不可插值，恒静态）。
+    func toggleFlipH() {
+        applyClipEdit { $0.transform.flipH.toggle() }
+    }
+
+    /// 落帧核心：播放头 ±1e-6 内**带该属性**的帧 → 改该帧该属性；否则**并入同刻既有帧**
+    ///（如 volume-only 帧——`EditKeyframe.validate` 对 1e-6 内的帧去重保留先者，另起一帧
+    /// 会被静默丢弃，值看似没生效）；同刻无帧才追加新帧。末了过 validate（钳制/排序/去重）。
+    private static func upsertingKeyframe(_ property: EditKeyframe.Property, value: Double,
+                                          at time: TimeInterval,
+                                          in keyframes: [EditKeyframe]) -> [EditKeyframe] {
+        guard let keyPath = keyframeKeyPaths[property] else { return keyframes }
+        var result = keyframes
+        let nearPlayhead = result.indices.filter { abs(result[$0].outputTime - time) < 1e-6 }
+        // 同刻帧优先选带该属性的（改值）；否则并入第一帧（保全 volume 等其它属性）
+        let target = nearPlayhead.first(where: { result[$0].value(of: property) != nil })
+            ?? nearPlayhead.first
+        if let index = target {
+            result[index][keyPath: keyPath] = value
+        } else {
+            var frame = EditKeyframe(outputTime: time)
+            frame[keyPath: keyPath] = value
+            result.append(frame)
+        }
+        return EditKeyframe.validate(result)
+    }
+
+    /// 摘除核心：播放头 ±1e-6 内带该属性的帧 → 该属性置 nil；帧因此全 nil → validate 整帧
+    /// 丢弃（「至少一属性非 nil」契约）；无此帧 → 原样返回。
+    private static func removingKeyframe(_ property: EditKeyframe.Property, at time: TimeInterval,
+                                         from keyframes: [EditKeyframe]) -> [EditKeyframe] {
+        guard let keyPath = keyframeKeyPaths[property],
+              let index = keyframes.firstIndex(where: {
+                  abs($0.outputTime - time) < 1e-6 && $0.value(of: property) != nil
+              }) else { return keyframes }
+        var result = keyframes
+        result[index][keyPath: keyPath] = nil
+        return EditKeyframe.validate(result)
+    }
+
+    /// 写静态字段（该属性无关键帧分支）。scaleY 是 `Double?`（nil = 等比），与其余 `Double`
+    /// 字段类型不同——brief 拟的 `WritableKeyPath<EditTransform, Double?>` 单表不可统一，
+    /// 改按属性 switch（调用方已排除 `.volume`）。
+    private static func writeStatic(_ value: Double, of property: EditKeyframe.Property,
+                                    to transform: inout EditTransform) {
+        switch property {
+        case .scale: transform.scale = value
+        case .scaleY: transform.scaleY = value // 显式脱离等比
+        case .offsetX: transform.offsetX = value
+        case .offsetY: transform.offsetY = value
+        case .rotationDegrees: transform.rotationDegrees = value
+        case .cornerRadius: transform.cornerRadius = value
+        case .volume: break // 非变换属性（入口已排除）
+        }
+    }
+
+    /// 属性在生效变换中的当前值（toggle 落帧取值）：scaleY 等比（nil）→ 回落 `transform.scale`
+    ///（属性不能落 nil）。
+    private func currentValue(of property: EditKeyframe.Property, in effective: EditTransform) -> Double? {
+        switch property {
+        case .scale: return effective.scale
+        case .scaleY: return effective.scaleY ?? transform.scale
+        case .offsetX: return effective.offsetX
+        case .offsetY: return effective.offsetY
+        case .rotationDegrees: return effective.rotationDegrees
+        case .cornerRadius: return effective.cornerRadius
+        case .volume: return nil // 非变换属性（入口已排除）
+        }
+    }
+
+    /// 角度归一到 (−180, 180]（270 → −90，−180 → 180；与 EditTransform.validated /
+    /// EditKeyframe.clamp 的 ±180 区间同口径）。
+    private static func normalizedDegrees(_ degrees: Double) -> Double {
+        var value = degrees.truncatingRemainder(dividingBy: 360)
+        if value > 180 { value -= 360 }
+        if value <= -180 { value += 360 }
+        return value
+    }
+
     // MARK: 画面调整（亮度/对比度/饱和度）
 
     func setAdjust(_ newAdjust: EditAdjust) {
