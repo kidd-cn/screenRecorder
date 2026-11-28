@@ -1198,4 +1198,71 @@ final class OfflineZoomRendererTests: XCTestCase {
             XCTAssertGreaterThan(peak(at: probe, in: waveform), 0.1, "循环铺满：\(probe)s 处重现配乐")
         }
     }
+
+    /// 评审修复 round 1：不可用附加轨（存在但 ≤0.05s——录制未收尾/录完立刻停等日常形态）
+    /// 跳过而非整次失败——好轨保全：坏配音不连带吞掉配乐。坏轨排在**前**（跳过后 continue
+    /// 须能续装后继轨）。坏轨（0.02s 音频）+ 好轨（0.5s 配乐，循环）→ 导出成功不抛；
+    /// 配乐循环探针 0.25 / 1.25 / 1.85s 处均应有声。
+    func testMuxAudioTracksSkipsUnusableTrackKeepsGoodOnes() async throws {
+        let editedURL = directory.appendingPathComponent("坏轨混音成片.mp4")
+        try await makeFixtureVideo(at: editedURL)
+        let musicURL = directory.appendingPathComponent("好轨.m4a")
+        try makeToneAudioFile(at: musicURL, duration: 0.5, amplitude: 0.8)
+        let brokenURL = directory.appendingPathComponent("坏轨.m4a")
+        try makeToneAudioFile(at: brokenURL, duration: 0.02, amplitude: 0.8)
+        // 坏轨夹具前置自检：时长须落在跳过闸内（AAC 编码器 priming 不应把 0.02s 抬过 0.05s）
+        let brokenDuration = try await AVURLAsset(url: brokenURL).load(.duration).seconds
+        XCTAssertLessThanOrEqual(brokenDuration, 0.05, "坏轨夹具时长 ≤ 0.05s（实测 \(brokenDuration)s）")
+
+        let outputURL = directory.appendingPathComponent("坏轨混音输出.mp4")
+        // 不抛即「坏轨跳过、导出成功」
+        try await OfflineZoomRenderer.muxAudioTracks(
+            editedURL: editedURL,
+            tracks: [(url: brokenURL, volume: 1.0, loop: false), (url: musicURL, volume: 1.0, loop: true)],
+            outputURL: outputURL)
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, 2.0, accuracy: 0.05, "输出时长 == 成片时长")
+        let audioTracks = try await output.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(audioTracks.count, 1, "原声 + 好轨混成单轨")
+        let waveform = await OfflineZoomRenderer.sampleWaveform(sourceURL: outputURL, bucketSeconds: 0.05)
+        XCTAssertGreaterThanOrEqual(waveform.count, 40, "波形覆盖整条成片")
+        for probe in [0.25, 1.25, 1.85] {
+            XCTAssertGreaterThan(peak(at: probe, in: waveform), 0.1, "好轨保全：\(probe)s 处配乐循环有声")
+        }
+    }
+
+    /// 评审修复 round 1：全部附加轨不可用 → 导出仍成功（不抛），按无附加轨正常导出
+    ///（视频 + 原声直插）：时长 == 成片、原声轨保全、无任何附加内容。坏轨两种形态并测：
+    /// ≤0.05s 音频（时长闸）+ 不可读文件（loadTracks 抛 → 同走跳过）。
+    func testMuxAudioTracksAllTracksUnusableExportsPlain() async throws {
+        let editedURL = directory.appendingPathComponent("全坏轨成片.mp4")
+        try await makeFixtureVideo(at: editedURL)
+        let shortURL = directory.appendingPathComponent("短轨.m4a")
+        try makeToneAudioFile(at: shortURL, duration: 0.02, amplitude: 0.8)
+        let unreadableURL = directory.appendingPathComponent("不可读.m4a")
+        try "not audio".write(to: unreadableURL, atomically: true, encoding: .utf8)
+
+        let outputURL = directory.appendingPathComponent("全坏轨输出.mp4")
+        // 不抛即「全部跳过、按无附加轨导出」
+        try await OfflineZoomRenderer.muxAudioTracks(
+            editedURL: editedURL,
+            tracks: [(url: shortURL, volume: 1.0, loop: false), (url: unreadableURL, volume: 1.0, loop: true)],
+            outputURL: outputURL)
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, 2.0, accuracy: 0.05, "输出时长 == 成片时长")
+        let audioTracks = try await output.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(audioTracks.count, 1, "原声轨保全")
+        let audioTrack = try XCTUnwrap(audioTracks.first, "输出应有音轨")
+        let audioDuration = try await audioTrack.load(.timeRange).duration.seconds
+        XCTAssertEqual(audioDuration, 2.0, accuracy: 0.05, "原声轨覆盖整条成片")
+        let waveform = await OfflineZoomRenderer.sampleWaveform(sourceURL: outputURL, bucketSeconds: 0.05)
+        XCTAssertGreaterThanOrEqual(waveform.count, 40, "波形覆盖整条成片")
+        for probe in [0.25, 0.75, 1.25, 1.85] {
+            XCTAssertLessThan(peak(at: probe, in: waveform), 0.02, "无附加内容：\(probe)s 处静音")
+        }
+    }
 }

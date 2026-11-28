@@ -423,7 +423,10 @@ enum OfflineZoomRenderer {
     /// - `loop = true`：循环铺满成片时长（重复插入轨段，每段不超轨自身时长——配乐口径）；
     /// - `loop = false`：一次直插 min(轨长, 成片时长)（配音口径——超出成片部分不进成品，
     ///   不依赖 exportSession 裁切）。
-    /// 轨无音轨/时长 ≤ 0.05s → 抛 `cannotAddAudioInput`（整次混音失败，调用方保留未混音成片）。
+    /// 附加轨**预检跳过**（评审修复 round 1）：装配前取首音轨 + 时长，不可用（无法读取 /
+    /// 无音轨 / 时长 ≤ 0.05s——「存在但不可用」：录制未收尾、录完立刻停、空文件等）→ NSLog
+    /// 注明跳过哪条轨及原因，**跳过该轨继续**其余轨（好轨保全：坏配音不连带吞掉配乐）；
+    /// 全部跳过 → 不抛，按无附加轨正常导出（视频 + 原声直插）。原声轨逻辑不变。
     /// 沙盒书签访问由调用方负责包起。
     static func muxAudioTracks(editedURL: URL, tracks: [(url: URL, volume: Float, loop: Bool)],
                                outputURL: URL) async throws {
@@ -453,15 +456,25 @@ enum OfflineZoomRenderer {
             p.setVolume(1.0, at: .zero)
             parameters.append(p)
         }
-        // 附加音轨：每条 track 一条 composition 音轨。铺满目标 fillSeconds——loop 取成片时长
-        //（循环铺满，每段不超轨自身时长）；非 loop 取 min(轨长, 成片时长)（恰一段直插）。
+        // 附加音轨：每条 track 一条 composition 音轨。装配前预检——无法读取/无音轨/时长
+        // ≤ 0.05s → 跳过该轨（NSLog 注明轨与原因）继续其余轨；不抛、不中断整次混音。
         for track in tracks {
             let trackAsset = AVURLAsset(url: track.url)
-            guard let sourceTrack = try await trackAsset.loadTracks(withMediaType: .audio).first,
-                  let compositionTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+            let sourceTracks = try? await trackAsset.loadTracks(withMediaType: .audio)
+            guard let sourceTrack = sourceTracks?.first else {
+                NSLog("OfflineZoomRenderer: 混音轨无法读取或无音轨，跳过（%@）", track.url.lastPathComponent)
+                continue
+            }
+            let trackSeconds = CMTimeGetSeconds((try? await trackAsset.load(.duration)) ?? .zero)
+            guard trackSeconds > 0.05 else {
+                NSLog("OfflineZoomRenderer: 混音轨时长 %.3fs ≤ 0.05s，跳过（%@）",
+                      trackSeconds, track.url.lastPathComponent)
+                continue
+            }
+            guard let compositionTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
             else { throw RenderError.cannotAddAudioInput }
-            let trackSeconds = CMTimeGetSeconds(try await trackAsset.load(.duration))
-            guard trackSeconds > 0.05 else { throw RenderError.cannotAddAudioInput }
+            // 铺满目标 fillSeconds——loop 取成片时长（循环铺满，每段不超轨自身时长）；
+            // 非 loop 取 min(轨长, 成片时长)（恰一段直插）。
             let fillSeconds = track.loop ? totalSeconds : min(trackSeconds, totalSeconds)
             var cursor: TimeInterval = 0
             while cursor < fillSeconds - 0.05 {
@@ -483,7 +496,8 @@ enum OfflineZoomRenderer {
             presetName: AVAssetExportPresetHighestQuality) else {
             throw RenderError.cannotAddVideoInput
         }
-        exportSession.audioMix = mix
+        // 全部附加轨被跳过且无原声 → 无任何音轨可混，audioMix 置 nil（空参数混音器无意义）
+        exportSession.audioMix = parameters.isEmpty ? nil : mix
         exportSession.outputURL = outputURL
         exportSession.outputFileType = .mp4
         try? FileManager.default.removeItem(at: outputURL)
