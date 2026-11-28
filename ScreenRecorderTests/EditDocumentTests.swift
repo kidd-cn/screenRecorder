@@ -349,6 +349,56 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(document.clips.last?.sourceEnd ?? 0, 5, accuracy: 1e-9, "普通段跟随其后")
     }
 
+    /// validate 剔除与定格/倒放相邻的转场（Task 7 评审裁定）：合成帧不参与黑场/溶解
+    /// 窗口合成，窗口若与合成段重叠会产出错误帧——相邻接缝的转场在 validate 丢弃，
+    /// 不相邻的保留。
+    func testValidateDropsTransitionsAdjacentToFrozenOrReversed() {
+        // clips: [0,1) 普通 | frozen@1 | [1,2) 普通 | [2,3) 倒放 | [3,4) 普通
+        // seam 1（frozen 左）、seam 2（frozen 右）、seam 3（reversed 左）、seam 4（reversed 右）
+        // → 四条全与合成段相邻，全部剔除。
+        let allAdjacent = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5),
+                    EditClip(sourceStart: 1, sourceEnd: 2),
+                    EditClip(sourceStart: 2, sourceEnd: 3, reversed: true),
+                    EditClip(sourceStart: 3, sourceEnd: 4)],
+            zoomSegments: [],
+            transitions: [1: EditTransition(kind: .black), 2: EditTransition(kind: .crossfade),
+                           3: EditTransition(kind: .black), 4: EditTransition(kind: .crossfade)]))
+        XCTAssertTrue(allAdjacent.transitions.isEmpty, "与 frozen/reversed 相邻的 seam 转场全部剔除")
+
+        // 不相邻的 seam 保留：[0,1) | [1,2) | frozen@2 | [2,3)
+        // seam 1（两侧皆普通）保留；seam 2（frozen 左）、seam 3（frozen 右）剔除。
+        let mixed = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 1, sourceEnd: 2),
+                    EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 0.5),
+                    EditClip(sourceStart: 2, sourceEnd: 3)],
+            zoomSegments: [],
+            transitions: [1: EditTransition(kind: .black), 2: EditTransition(kind: .black),
+                           3: EditTransition(kind: .crossfade)]))
+        XCTAssertEqual(mixed.transitions.count, 1, "仅不相邻的 seam 1 保留")
+        XCTAssertEqual(mixed.transitions[1]?.kind, .black, "seam 1 转场原样保留")
+        XCTAssertNil(mixed.transitions[2], "seam 2（frozen 左）剔除")
+        XCTAssertNil(mixed.transitions[3], "seam 3（frozen 右）剔除")
+
+        // 纯普通文档：转场不受影响（零行为变化基座）
+        let plain = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1), EditClip(sourceStart: 1, sourceEnd: 2)],
+            zoomSegments: [],
+            transitions: [1: EditTransition(kind: .crossfade)]))
+        XCTAssertEqual(plain.transitions.count, 1, "纯普通文档转场不受影响")
+
+        // 纯函数直测：seam 与 reversed 相邻 → true；两侧皆越界/皆普通 → false（seam 界
+        // 检查归 validate 调用方，本函数只判相邻）
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1, reversed: true)]
+        XCTAssertTrue(EditDocument.isSeamAdjacentToSynthesized(1, clips: clips), "seam 1 左侧 reversed")
+        XCTAssertTrue(EditDocument.isSeamAdjacentToSynthesized(0, clips: clips), "seam 0 右侧 clips[0] reversed（界检查归调用方）")
+        let plainClips = [EditClip(sourceStart: 0, sourceEnd: 1), EditClip(sourceStart: 1, sourceEnd: 2)]
+        XCTAssertFalse(EditDocument.isSeamAdjacentToSynthesized(1, clips: plainClips), "两侧皆普通 → false")
+        XCTAssertFalse(EditDocument.isSeamAdjacentToSynthesized(5, clips: plainClips), "越界 → false")
+    }
+
     /// frozen 段 validate 归一（Task 5 派单）：frozen + 非退化区间与 sourceOwner
     /// 口径矛盾（outputTime(forSourceTime:) 会认领源时间）→ validate 归一 sourceEnd。
     func testValidateNormalizesFrozenSourceEnd() {

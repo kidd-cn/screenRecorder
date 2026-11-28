@@ -1207,6 +1207,16 @@ enum OfflineZoomRenderer {
             default:
                 throw RenderError.noRenderableSamples
             }
+            // 锚点纳入合成帧计划首帧（Task 7 评审修复 #1）：firstKeptSample 跳过全部合成
+            // 样本后，首个存活 reader 帧可能属**后继**普通段（前导定格/倒放形态），其折叠
+            // PTS 会让锚点抬到前导段之后——flushSynthFrames 的「早于锚点兜底」会把前导段
+            // 整段静默丢弃。计划首帧即成片最早帧，取 min 把锚点钉回前导段起点。
+            if let firstPlan = synthPlan.first {
+                let planFirst = CMTime(seconds: firstPlan.outputTime, preferredTimescale: 60000)
+                if CMTimeCompare(planFirst, sessionAnchor) < 0 {
+                    sessionAnchor = planFirst
+                }
+            }
             writer.startWriting()
             writer.startSession(atSourceTime: sessionAnchor)
 

@@ -481,10 +481,14 @@ struct EditDocument: Codable, Equatable {
             if let previous = clips.last, clip.sourceStart < previous.sourceEnd { continue } // 重叠保留先者
             clips.append(clip)
         }
-        // 转场过滤：接缝下标须 ∈ 1..<clips.count（首缝之前/末缝之后无转场）；时长钳制
+        // 转场过滤：接缝下标须 ∈ 1..<clips.count（首缝之前/末缝之后无转场）；时长钳制。
+        // 与定格/倒放段相邻的接缝不挂转场（Task 7 评审裁定）：合成帧经独立 generator
+        // 取帧写入，不参与黑场/溶解的窗口合成——窗口若与合成段重叠会产出错误帧（黑场
+        // 硬切出黑、溶解后半段丢失）。渲染侧不补合成，在 validate 收口丢弃该 seam 的
+        // 转场（UI 尚未开放定格/倒放按钮，零迁移成本；日后让定格段参与转场再单独立项）。
         var transitions: [Int: EditTransition] = [:]
         for (seam, transition) in document.transitions
-        where seam >= 1 && seam < clips.count {
+        where seam >= 1 && seam < clips.count && !Self.isSeamAdjacentToSynthesized(seam, clips: clips) {
             transitions[seam] = EditTransition(kind: transition.kind, duration: transition.duration)
         }
         return EditDocument(clips: clips, zoomSegments: ZoomSegment.validate(document.zoomSegments),
@@ -492,6 +496,17 @@ struct EditDocument: Codable, Equatable {
                             keyframes: document.keyframes, transitions: transitions,
                             transform: document.transform.validated, adjust: document.adjust.validated,
                             blendMode: document.blendMode, voiceover: document.voiceover)
+    }
+
+    /// 接缝 seam 是否与定格/倒放段相邻（seam 左侧 clips[seam−1] 或右侧 clips[seam] 任一为
+    /// frozen/reversed → true；越界 seam → false，由调用方的界检查丢弃）。validate 转场
+    /// 过滤用（Task 7 评审裁定：合成帧不参与转场合成，相邻接缝不挂转场）。纯函数。
+    static func isSeamAdjacentToSynthesized(_ seam: Int, clips: [EditClip]) -> Bool {
+        func isSynthesized(_ index: Int) -> Bool {
+            guard clips.indices.contains(index) else { return false }
+            return clips[index].frozenDuration != nil || clips[index].reversed
+        }
+        return isSynthesized(seam - 1) || isSynthesized(seam)
     }
 
     // MARK: 源↔成品双向映射（折叠真源——渲染 PTS、预览 seek、UI 铺排共用）

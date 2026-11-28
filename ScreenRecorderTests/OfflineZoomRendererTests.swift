@@ -891,11 +891,13 @@ final class OfflineZoomRendererTests: XCTestCase {
         // 像素证明（夹具标记中心 x = (0.25 + 0.04·sin(2π·帧/60))·320，半宽 9.6px）：
         // - 定格段 [0.5,1.0)：静帧 = 冻结源 0.5s（frame 15，中心 92.8px → 探针 x 92 标记内；
         //   x 80 为 frame 0 标记中心、在 frame 15 标记外 → 两处探针区分冻结时刻是否正确）。
-        // - 倒放段 [1.0,2.0)：源 = 1.5 − (输出 − 1.0)。输出 1.05s → 源 1.45s（frame 44，
-        //   中心 67px）；输出 1.25s → 源 1.25s（frame 38，中心 70px，探针取中心 x 70——
-        //   标记右缘 80.1px 恰在 x 80 边界上会被 H.264 色度抽样混成中间值）；输出 1.5s
-        //   （段中点）→ 源 1.0s（frame 30，中心 80px）。若倒放被误按正序渲染，输出 1.05s
-        //   会取源 0.55s（frame 16，中心 93px → x 92 标记、x 64 背景）——x 92 背景即镜像硬证明。
+        // - 倒放段 [1.0,2.0)：源 = 1.5 − (输出 − 1.0)，计划按 1/30 网格铺帧。探针 1.05s
+        //   落 k=1/2 帧（输出 1.0333/1.0667 → 源 1.4667/1.4333 = frame 44/43，中心 67px）；
+        //   探针 1.25s 落 k=7/8 帧（源 1.2667/1.2333 = frame 38/37，中心 70/71px，探针取
+        //   x 70 居中——标记右缘 80px 恰在 x 80 边界会被 H.264 色度抽样混成中间值）；探针
+        //   1.5s 恰落 k=15（源 1.0s = frame 30，中心 80px）。若倒放被误按正序渲染，输出
+        //   1.05s 会取源 ≈0.55s（frame 16，中心 93px → x 92 标记、x 64 背景）——x 92 背景
+        //   即镜像硬证明。
         let generator = AVAssetImageGenerator(asset: output)
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = .zero
@@ -911,12 +913,105 @@ final class OfflineZoomRendererTests: XCTestCase {
         let reversedA = try await generator.image(at: CMTime(seconds: 1.05, preferredTimescale: 600)).image
         let reversedB = try await generator.image(at: CMTime(seconds: 1.25, preferredTimescale: 600)).image
         let reversedC = try await generator.image(at: CMTime(seconds: 1.5, preferredTimescale: 600)).image
-        try assertPixel(reversedA, x: 64, y: 90, near: marker, "倒放输出 1.05s ↔ 源 1.45s（frame 44，中心 67px）标记")
+        try assertPixel(reversedA, x: 64, y: 90, near: marker, "倒放输出 1.05s ↔ 源 1.4667s（frame 44，中心 67px）标记")
         try assertPixel(reversedA, x: 92, y: 90, near: background, "倒放输出 1.05s：frame 16 标记位（正序会误取）为背景 → 确为镜像")
-        try assertPixel(reversedB, x: 70, y: 90, near: marker, "倒放输出 1.25s ↔ 源 1.25s（frame 38，中心 70px）标记")
+        try assertPixel(reversedB, x: 70, y: 90, near: marker, "倒放输出 1.25s ↔ 源 1.2667s（frame 38，中心 70px）标记")
         try assertPixel(reversedB, x: 92, y: 90, near: background, "倒放输出 1.25s：x 92 仍为背景")
         try assertPixel(reversedC, x: 80, y: 90, near: marker, "倒放输出 1.5s（段中点）↔ 源 1.0s（frame 30，中心 80px）标记")
         try assertPixel(reversedC, x: 64, y: 90, near: background, "倒放输出 1.5s：x 64 离开标记（frame 30 不含）→ 与 1.25s 帧不同")
+    }
+
+    /// 前导定格钉测（评审修复 #1）：成片以定格段开头 → 首个存活 reader 帧属后继普通段
+    ///（输出 0.5），修复前会话锚点抬到 0.5 令前导段整段被「早于锚点兜底」静默丢弃；
+    /// 修复后锚点纳入计划首帧（0）→ 前导段齐全。顺带覆盖「由后继 reader 帧触发 flush」
+    /// 的中段路径。夹具 `[frozen@0 (0.5s), normal [0,1.5)]` → 成片 2.0s。
+    func testRenderLeadingFrozenClipNotSwallowedByAnchor() async throws {
+        let sourceURL = directory.appendingPathComponent("前导定格夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 0, frozenDuration: 0.5),
+                     EditClip(sourceStart: 0, sourceEnd: 1.5)]
+        let document = EditDocument.validate(EditDocument(clips: clips, zoomSegments: []))
+        XCTAssertEqual(document.outputDuration, 2.0, accuracy: 1e-9, "夹具文档成片时长")
+
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL,
+            segments: [],
+            clips: clips,
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, document.outputDuration, accuracy: 0.05,
+                       "前导定格段不被锚点吞掉：输出时长 == outputDuration")
+        let outputVideoTracks = try await output.loadTracks(withMediaType: .video)
+        let outputVideo = try XCTUnwrap(outputVideoTracks.first)
+        let videoRange = try await outputVideo.load(.timeRange)
+        XCTAssertEqual(videoRange.duration.seconds, document.outputDuration, accuracy: 0.05, "视频轨自 0 起覆盖整条成片")
+        XCTAssertEqual(videoRange.start.seconds, 0, accuracy: 0.02,
+                       "视频轨起点 = 0（前导段首帧即会话首帧）")
+
+        // 像素：前导定格 [0,0.5) = 源 0（frame 0，中心 80px）静帧；x 92 为背景（frame 15
+        // 标记位）。后继普通段输出 1.0s ↔ 源 0.5（frame 15，中心 92.8px）→ x 92 标记、x 80 背景。
+        let generator = AVAssetImageGenerator(asset: output)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let leadingA = try await generator.image(at: CMTime(seconds: 0.05, preferredTimescale: 600)).image
+        let leadingB = try await generator.image(at: CMTime(seconds: 0.45, preferredTimescale: 600)).image
+        try assertPixel(leadingA, x: 80, y: 90, near: marker, "前导定格 0.05s：源 0（frame 0）的标记")
+        try assertPixel(leadingA, x: 92, y: 90, near: background, "前导定格 0.05s：x 92 背景")
+        try assertPixel(leadingB, x: 80, y: 90, near: marker, "前导定格 0.45s：同一静帧（段尾帧未丢）")
+        let following = try await generator.image(at: CMTime(seconds: 1.0, preferredTimescale: 600)).image
+        try assertPixel(following, x: 92, y: 90, near: marker, "后继普通段 1.0s ↔ 源 0.5（frame 15）标记")
+        try assertPixel(following, x: 80, y: 90, near: background, "后继普通段 1.0s：x 80 背景（已离开定格）")
+    }
+
+    /// 前导倒放钉测（评审修复 #1）：`[reversed [0,1), normal [1,2)]`——倒放段 reader 样本
+    /// 全被丢弃闸拦下、首个存活 reader 帧输出 1.0；修复前锚点抬到 1.0 → 倒放段 30 帧全丢。
+    /// 夹具 2s → 成片 2.0s。
+    func testRenderLeadingReversedClipNotSwallowedByAnchor() async throws {
+        let sourceURL = directory.appendingPathComponent("前导倒放夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1, reversed: true),
+                     EditClip(sourceStart: 1, sourceEnd: 2)]
+        let document = EditDocument.validate(EditDocument(clips: clips, zoomSegments: []))
+        XCTAssertEqual(document.outputDuration, 2.0, accuracy: 1e-9, "夹具文档成片时长")
+
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL,
+            segments: [],
+            clips: clips,
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, document.outputDuration, accuracy: 0.05,
+                       "前导倒放段不被锚点吞掉：输出时长 == outputDuration")
+        let outputVideoTracks = try await output.loadTracks(withMediaType: .video)
+        let outputVideo = try XCTUnwrap(outputVideoTracks.first)
+        let videoRange = try await outputVideo.load(.timeRange)
+        XCTAssertEqual(videoRange.duration.seconds, document.outputDuration, accuracy: 0.05, "视频轨覆盖整条成片")
+        XCTAssertEqual(videoRange.start.seconds, 0, accuracy: 0.02, "视频轨起点 = 0")
+
+        // 像素：倒放段输出 0.0s 恰落计划首帧 k=0 ↔ 源 1.0（frame 30，中心 80px）→ x 80 标记、
+        // x 92 背景；输出 0.5s ↔ 源 0.5（frame 15，中心 92.8px）→ x 92 标记、x 80 背景（镜像
+        // 递减）；后继普通段输出 1.5s ↔ 源 1.5（frame 45，中心 67.2px）→ x 67 标记。
+        let generator = AVAssetImageGenerator(asset: output)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let head = try await generator.image(at: CMTime(seconds: 0.0, preferredTimescale: 600)).image
+        let mid = try await generator.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image
+        try assertPixel(head, x: 80, y: 90, near: marker, "前导倒放 0.0s ↔ 源 1.0（frame 30，计划首帧）标记")
+        try assertPixel(head, x: 92, y: 90, near: background, "前导倒放 0.0s：x 92 背景")
+        try assertPixel(mid, x: 92, y: 90, near: marker, "前导倒放 0.5s ↔ 源 0.5（frame 15）标记（镜像递减）")
+        try assertPixel(mid, x: 80, y: 90, near: background, "前导倒放 0.5s：x 80 背景")
+        let following = try await generator.image(at: CMTime(seconds: 1.5, preferredTimescale: 600)).image
+        try assertPixel(following, x: 67, y: 90, near: marker, "后继普通段 1.5s ↔ 源 1.5（frame 45）标记")
     }
 
     /// blend 四模式防拼错钉测（CIFilter 字符串 API 拼错 → outputImage nil → 渲染响亮失败）。
