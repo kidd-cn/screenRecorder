@@ -641,7 +641,8 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 关键帧开关（检查器菱形按钮）：播放头 ±1e-6 内有带该属性的帧 → 摘除该属性（帧因此
     /// 全 nil → validate 整帧丢）；无 → 落帧，值取 `effectiveTransform(atOutputTime: playhead)`
-    /// 的对应属性（scaleY 等比 nil → 回落 `transform.scale`，属性不能落 nil）。
+    /// 的对应属性（scaleY 等比 nil → 回落**生效** `scale`——所见即所落，打帧瞬间画面不变；
+    /// 属性不能落 nil）。
     func toggleTransformKeyframe(_ property: EditKeyframe.Property) {
         guard property != .volume else { return }
         let time = playhead
@@ -753,12 +754,13 @@ final class ZoomEditorModel: ObservableObject {
         }
     }
 
-    /// 属性在生效变换中的当前值（toggle 落帧取值）：scaleY 等比（nil）→ 回落 `transform.scale`
-    ///（属性不能落 nil）。
+    /// 属性在生效变换中的当前值（toggle 落帧取值）：scaleY 等比（nil）→ 回落**生效** `scale`
+    ///（插值；非静态——scale 已有帧且播放头在帧间时两者不同，取静态会让打帧瞬间画面跳变；
+    /// 属性不能落 nil）。
     private func currentValue(of property: EditKeyframe.Property, in effective: EditTransform) -> Double? {
         switch property {
         case .scale: return effective.scale
-        case .scaleY: return effective.scaleY ?? transform.scale
+        case .scaleY: return effective.scaleY ?? effective.scale
         case .offsetX: return effective.offsetX
         case .offsetY: return effective.offsetY
         case .rotationDegrees: return effective.rotationDegrees

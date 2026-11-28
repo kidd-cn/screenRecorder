@@ -1465,8 +1465,8 @@ final class TransformKeyframeModelTests: XCTestCase {
         XCTAssertEqual(model.keyframes[0].scale ?? 0, 1.25, accuracy: 1e-9)
     }
 
-    /// 裁定 3 钉测：等比状态（scaleY 静态 nil、无 scaleY 帧）toggle scaleY → 落帧值取
-    /// `transform.scale`（属性不能落 nil）；静态字段仍等比。
+    /// 裁定 3 钉测：等比状态（scaleY 静态 nil、无 scaleY 帧）toggle scaleY → 落帧值取**生效**
+    /// scale（此时无 scale 帧 → 等于静态 `transform.scale`；属性不能落 nil）；静态字段仍等比。
     func testToggleScaleYKeyframeInProportionalStateFallsBackToScale() async throws {
         let model = try await makeModel()
         model.setTransformValue(.scale, 1.5)
@@ -1474,12 +1474,35 @@ final class TransformKeyframeModelTests: XCTestCase {
         model.toggleTransformKeyframe(.scaleY)
         XCTAssertEqual(model.transformKeyframeTimes(.scaleY), [2])
         XCTAssertEqual(model.keyframes[0].scaleY ?? 0, model.transform.scale, accuracy: 1e-9,
-                       "等比回落 transform.scale")
+                       "等比回落生效 scale（无 scale 帧 → 等于静态）")
         XCTAssertEqual(model.keyframes[0].scaleY ?? 0, 1.5, accuracy: 1e-9)
         XCTAssertNil(model.transform.scaleY, "静态字段仍等比（只落帧）")
         // 显式非等比后 toggle 摘除 → 回落等比
         model.toggleTransformKeyframe(.scaleY)
         XCTAssertTrue(model.transformKeyframeTimes(.scaleY).isEmpty)
         XCTAssertTrue(model.keyframes.isEmpty, "全 nil 帧删除")
+    }
+
+    /// 裁定 3 修正钉测：等比状态 toggle scaleY 的回落值取**插值生效** scale（所见即所落），
+    /// 不是静态 `transform.scale`——scale 已有帧、播放头在帧间时两者不同，取静态会让打帧
+    /// 瞬间画面跳变。scale 帧 @1 = 1.0、@3 = 3.0 → @2 插值 = 2.0；静态 scale = 1.5。
+    func testToggleScaleYInProportionalStateDropsInterpolatedScaleNotStatic() async throws {
+        let model = try await makeModel()
+        model.setTransformValue(.scale, 1.5) // 静态 scale（无帧）
+        model.seek(to: 1); model.toggleTransformKeyframe(.scale)
+        model.setTransformValue(.scale, 1.0) // 帧 @1 = 1.0
+        model.seek(to: 3); model.setTransformValue(.scale, 3.0) // 帧间 → 落帧 @3 = 3.0
+        XCTAssertEqual(model.transformKeyframeTimes(.scale), [1, 3])
+        XCTAssertEqual(model.transform.scale, 1.5, accuracy: 1e-9, "静态 scale 保持 1.5（不被帧改写）")
+        model.seek(to: 2)
+        XCTAssertEqual(model.effectiveTransform(atOutputTime: 2).scale, 2.0, accuracy: 1e-9, "@2 插值生效值")
+
+        model.toggleTransformKeyframe(.scaleY)
+        XCTAssertEqual(model.transformKeyframeTimes(.scaleY), [2])
+        let dropped = model.keyframes.first { $0.outputTime == 2 }?.scaleY
+        XCTAssertEqual(dropped ?? 0, 2.0, accuracy: 1e-9, "落帧取插值生效 scale（所见即所落）")
+        XCTAssertNotEqual(dropped ?? 0, model.transform.scale, "不取静态 scale 1.5")
+        XCTAssertEqual(model.effectiveTransform(atOutputTime: 2).scaleY ?? 0, 2.0, accuracy: 1e-9,
+                       "打帧前后 @2 所见不变")
     }
 }
