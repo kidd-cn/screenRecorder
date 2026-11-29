@@ -813,6 +813,40 @@ struct EditDocument: Codable, Equatable {
     /// 定格时长合法区间（秒；冻结与改时长同一区间）。
     static let frozenDurationRange: ClosedRange<TimeInterval> = 0.5...10
 
+    /// 片段一分为二（`splitAtPlayhead` / `freezing` 的拆分步共用）：第 index 个片段在刀口源时间
+    /// sourceCut 处切成 before/after（倒放 before = [切点, sourceEnd)、after = [sourceStart, 切点)，
+    /// 两半继承其余属性），后半插在 index + 1；**接缝 ≥ index + 1 的转场下标 +1**——被分割片段
+    /// 右侧接缝上的转场随右半段右移一位（不重排则该键会指向两半之间的新接缝 = 分割点，转场
+    /// 跳位；Task 10b 评审修复），左侧接缝（键 index）不受影响。输出布局不变，关键帧不动。
+    /// 下标越界 / 定格段 / 刀口距两端源长不足最短约束 → nil。纯函数。
+    func splittingClip(at index: Int, sourceTime sourceCut: TimeInterval) -> EditDocument? {
+        guard clips.indices.contains(index) else { return nil }
+        let clip = clips[index]
+        guard clip.frozenDuration == nil,
+              sourceCut - clip.sourceStart >= Self.minimumClipSourceDuration,
+              clip.sourceEnd - sourceCut >= Self.minimumClipSourceDuration else { return nil }
+        var before = clip
+        var after = clip
+        if clip.reversed {
+            before.sourceStart = sourceCut // 前半播源尾部 [切点, sourceEnd)
+            after.sourceEnd = sourceCut   // 后半播 [sourceStart, 切点)
+        } else {
+            before.sourceEnd = sourceCut
+            after.sourceStart = sourceCut
+        }
+        var newClips = clips
+        newClips[index] = before
+        newClips.insert(after, at: index + 1)
+        let reindexed = Dictionary(uniqueKeysWithValues: transitions.map { seam, transition in
+            (seam >= index + 1 ? seam + 1 : seam, transition)
+        })
+        return EditDocument.validate(EditDocument(
+            clips: newClips, zoomSegments: zoomSegments,
+            sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
+            keyframes: keyframes, transitions: reindexed, transform: transform, adjust: adjust,
+            blendMode: blendMode, voiceover: voiceover))
+    }
+
     /// 播放头处定格（剪映「定格」）：在成品时间 t 冻结该处源画面 `duration` 秒，波纹插入成品轴
     ///（插入经 `insertingClip`：插入点右侧关键帧右移 + 转场下标重排）。落位三种：
     /// - 成片末尾边界（t == outputDuration）→ 不拆分，追加到末尾，冻结点 = 末片段**输出终点**
@@ -821,9 +855,9 @@ struct EditDocument: Codable, Equatable {
     ///   源时间（正向 sourceStart / sourceEnd，倒放相反）。⚠️ 必须恰为片段边界值、不能用播放头处
     ///   源时间：validate 对落在已保留片段**内部**的零长区间判重叠——插在后面会被静默丢弃，
     ///   插在前面会让原片段（保留先者）被丢掉；
-    /// - 其余 → 与 `splitAtPlayhead` 同口径把片段一分为二（倒放 before = [切点, sourceEnd)、
-    ///   after = [sourceStart, 切点)，两半都继承 reversed），定格插在两半之间，冻结点 = 播放头处
-    ///   源时间（倒放取镜像）；两半源长须 ≥ 最短约束，否则 nil（同分割闸）。
+    /// - 其余 → 经 `splittingClip`（与 `splitAtPlayhead` 同口径：倒放 before = [切点, sourceEnd)、
+    ///   after = [sourceStart, 切点)，两半都继承 reversed；转场下标重排）把片段一分为二，定格插在
+    ///   两半之间，冻结点 = 播放头处源时间（倒放取镜像）；两半源长不足最短约束 → nil（同分割闸）。
     /// 拆分与插入在**同一次文档变换**里完成（模型层一次写入 = 一条撤销记录）。时长钳 0.5…10。
     /// 空文档 / t 越界或非有限 / 时长非有限 / 播放头落在定格段内 → nil。纯函数。
     func freezing(atOutputTime t: TimeInterval, duration: TimeInterval) -> (document: EditDocument, frozenIndex: Int)? {
@@ -849,29 +883,11 @@ struct EditDocument: Codable, Equatable {
                 return insertingFrozen(clip.reversed ? clip.sourceStart : clip.sourceEnd,
                                        duration: frozen, at: index + 1)
             }
-            // 中间：一分为二，刀口 = 播放头处源时间（倒放镜像）
+            // 中间：刀口 = 播放头处源时间（倒放镜像），拆分步走 splittingClip（转场下标已在其中重排）
             let sourceCut = clip.reversed
                 ? clip.sourceEnd - (t - start) * clip.speed
                 : clip.sourceStart + (t - start) * clip.speed
-            guard sourceCut - clip.sourceStart >= Self.minimumClipSourceDuration,
-                  clip.sourceEnd - sourceCut >= Self.minimumClipSourceDuration else { return nil }
-            var split = self
-            var before = clip
-            var after = clip
-            if clip.reversed {
-                before.sourceStart = sourceCut // 前半播源尾部 [切点, sourceEnd)
-                after.sourceEnd = sourceCut   // 后半播 [sourceStart, 切点)
-            } else {
-                before.sourceEnd = sourceCut
-                after.sourceStart = sourceCut
-            }
-            split.clips[index] = before
-            split.clips.insert(after, at: index + 1)
-            // 拆分步转场下标先 +1（接缝 ≥ index+1 的右侧 clip 右移一位）——否则后续插入会把原挂
-            // 在「本片段 | 下一段」上的转场推到 frozen|after 接缝而被 validate 剔除
-            split.transitions = Dictionary(uniqueKeysWithValues: transitions.map { seam, transition in
-                (seam >= index + 1 ? seam + 1 : seam, transition)
-            })
+            guard let split = splittingClip(at: index, sourceTime: sourceCut) else { return nil }
             return split.insertingFrozen(sourceCut, duration: frozen, at: index + 1)
         }
         return nil

@@ -793,7 +793,9 @@ final class ZoomEditorModel: ObservableObject {
     /// 在播放头处分割当前 clip：成品时间处把所在 clip 一分为二（共享源切点）。
     /// 倒放段（Task 10a）：刀口按**镜像源时间**寻址（输出起点 ↔ sourceEnd），且时间线前半
     /// 播源尾部 `[切点, sourceEnd)`、后半播 `[sourceStart, 切点)`——数组顺序 = 时间线顺序，
-    /// 两半都继承 reversed（正向段行为逐位不变）。
+    /// 两半都继承 reversed（正向段行为逐位不变）。拆分本体走文档级 `splittingClip`（与 `freezing`
+    /// 共用）：被分割片段右侧接缝上的转场随右半段右移一位（Task 10b 评审修复——此前不重排，
+    /// 该键会落在两半之间的分割点）。
     func splitAtPlayhead() {
         let t = playhead
         guard t > 0.05, t < outputDuration - 0.05 else { return }
@@ -803,25 +805,11 @@ final class ZoomEditorModel: ObservableObject {
             let end = cursor + clip.displayDuration
             cursor = end
             guard t > start + 0.05, t < end - 0.05 else { continue }
-            let reversed = clip.reversed
-            let sourceCut = reversed
+            let sourceCut = clip.reversed
                 ? clip.sourceEnd - (t - start) * clip.speed
                 : clip.sourceStart + (t - start) * clip.speed
-            guard sourceCut - clip.sourceStart >= EditDocument.minimumClipSourceDuration,
-                  clip.sourceEnd - sourceCut >= EditDocument.minimumClipSourceDuration else { return }
-            applyClipEdit { document in
-                var before = document.clips[index]
-                var after = document.clips[index]
-                if reversed {
-                    before.sourceStart = sourceCut // 前半播源尾部 [切点, sourceEnd)
-                    after.sourceEnd = sourceCut   // 后半播 [sourceStart, 切点)
-                } else {
-                    before.sourceEnd = sourceCut
-                    after.sourceStart = sourceCut
-                }
-                document.clips[index] = before
-                document.clips.insert(after, at: index + 1)
-            }
+            // 刀口源长不足最短约束 → splittingClip nil → `?? $0` 经写入口去重成为无操作
+            applyClipEdit { $0 = $0.splittingClip(at: index, sourceTime: sourceCut) ?? $0 }
             return
         }
     }

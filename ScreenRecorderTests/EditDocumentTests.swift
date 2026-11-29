@@ -1326,6 +1326,83 @@ final class SplitDeleteModelTests: XCTestCase {
     }
 }
 
+/// 分割后转场下标重排钉测（Task 10b 评审修复）：`splitAtPlayhead` 此前直接 insert 后半段而不动
+/// transitions——被分割片段**右侧**接缝上的转场键原为 index+1，插入后该键指向两半之间的新接缝
+///（分割点），转场跳位；左侧接缝（键 index）不受影响。
+@MainActor
+final class SplitTransitionModelTests: XCTestCase {
+    /// 4s 夹具模型；目录清理挂 teardown。
+    private func makeModel() async throws -> ZoomEditorModel {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SplitTransition-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("分割转场夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.sourceDuration, 4.0, accuracy: 0.05)
+        return model
+    }
+
+    /// 两片段 `[0,2)`、`[2,4)`，缝 1 挂黑场转场；在输出 1.0 分割 → 3 段，转场键 **2**（后半段与
+    /// 下一片段之间），键 1 不存在；转场窗口仍在原接缝（输出 2.0）附近而非分割点（输出 1.0）。
+    func testSplitReindexesFollowingSeamTransition() async throws {
+        let model = try await makeModel()
+        model.seek(to: 2)
+        model.splitAtPlayhead()
+        XCTAssertEqual(model.clips, [EditClip(sourceStart: 0, sourceEnd: 2), EditClip(sourceStart: 2, sourceEnd: 4)])
+        model.addTransition(at: 1, kind: .black)
+        XCTAssertEqual(model.transitions, [1: EditTransition(kind: .black)], "夹具：缝 1 黑场转场")
+
+        model.seek(to: 1.0)
+        model.splitAtPlayhead()
+        XCTAssertEqual(model.clips, [EditClip(sourceStart: 0, sourceEnd: 1),
+                                     EditClip(sourceStart: 1, sourceEnd: 2),
+                                     EditClip(sourceStart: 2, sourceEnd: 4)], "一分为二 → 3 段")
+        XCTAssertEqual(model.transitions, [2: EditTransition(kind: .black)], "转场随右半段右移：键 1 → 2")
+        XCTAssertNil(model.transitions[1], "键 1（两半之间的分割点）不挂转场")
+        // 用户可见行为：转场窗口以接缝 2.0 为中心 [1.5, 2.5)，分割点 1.0 处无转场
+        XCTAssertNil(model.clipsDocument.transitionState(atOutputTime: 1.0), "分割点处无转场")
+        XCTAssertEqual(model.clipsDocument.transitionState(atOutputTime: 1.7)?.kind, .black, "转场仍在后半段 | 下一片段的接缝上")
+    }
+
+    /// 被分割片段**左侧**缝上的转场键不变：`[0,1) [1,3) [3,4)`，缝 1 黑场、缝 2 溶解；在输出 2.0
+    /// 分割中段 → 4 段，缝 1 仍为键 1、缝 2 → 键 3；分割点 2.0 处无转场。
+    func testSplitKeepsLeadingSeamTransitionKey() async throws {
+        let model = try await makeModel()
+        model.seek(to: 1)
+        model.splitAtPlayhead()
+        model.seek(to: 3)
+        model.splitAtPlayhead()
+        XCTAssertEqual(model.clips, [EditClip(sourceStart: 0, sourceEnd: 1),
+                                     EditClip(sourceStart: 1, sourceEnd: 3),
+                                     EditClip(sourceStart: 3, sourceEnd: 4)])
+        model.addTransition(at: 1, kind: .black)
+        model.addTransition(at: 2, kind: .crossfade)
+        XCTAssertEqual(model.transitions, [1: EditTransition(kind: .black), 2: EditTransition(kind: .crossfade)])
+
+        model.seek(to: 2.0)
+        model.splitAtPlayhead()
+        XCTAssertEqual(model.clips.count, 4)
+        XCTAssertEqual(model.clips, [EditClip(sourceStart: 0, sourceEnd: 1),
+                                     EditClip(sourceStart: 1, sourceEnd: 2),
+                                     EditClip(sourceStart: 2, sourceEnd: 3),
+                                     EditClip(sourceStart: 3, sourceEnd: 4)])
+        XCTAssertEqual(model.transitions, [1: EditTransition(kind: .black), 3: EditTransition(kind: .crossfade)],
+                       "左缝键不变、右缝键 +1")
+        XCTAssertNil(model.transitions[2], "分割点不挂转场")
+        let document = model.clipsDocument
+        XCTAssertNil(document.transitionState(atOutputTime: 2.0), "分割点处无转场")
+        XCTAssertEqual(document.transitionState(atOutputTime: 1.0)?.kind, .black, "左缝转场窗口不动 [0.5, 1.5)")
+        XCTAssertEqual(document.transitionState(atOutputTime: 2.8)?.kind, .crossfade, "右缝转场窗口不动 [2.5, 3.5)")
+    }
+}
+
 /// 向左/向右裁剪钉测（剪映 01.png 工具栏）：以播放头为刀口裁片段左/右半。
 @MainActor
 final class TrimSidesTests: XCTestCase {
