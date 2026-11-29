@@ -349,7 +349,7 @@ struct EditKeyframe: Codable, Equatable {
 ///（`sourceTime(forOutputTime:)` / `outputTime(forSourceTime:)`）。草稿落
 /// `<成片>.zoomdraft.json`（v1 剪除段草稿加载时自动迁移为 clips）。
 struct EditDocument: Codable, Equatable {
-    /// 有序片段（validate 后：按源时间升序、无重叠、源长 ≥ 最短约束、速度合法）。
+    /// 有序片段（validate 后：保留作者顺序、无重叠、源长 ≥ 最短约束、速度合法）。
     var clips: [EditClip]
     /// 缩放段（源时间轴；validate 同 ZoomSegment）。
     var zoomSegments: [ZoomSegment]
@@ -446,11 +446,14 @@ struct EditDocument: Codable, Equatable {
                             keyframes: keyframes)
     }
 
-    /// 校验 + 规整：clips 非法丢弃/钳制/排序/去重叠保留先者；zoom 段过既有闸。
+    /// 校验 + 规整：clips 非法丢弃/钳制/去重叠保留先者——**保留作者顺序**（时间线顺序 =
+    /// 数组顺序，不按 sourceStart 排序：v2 编辑器的分割/波纹删除/插入/接缝移动/裁剪本就
+    /// 保序，而排序会把倒放片段分割后的两半对调——前半的源区间是 [切点, sourceEnd)、后半
+    /// 是 [sourceStart, 切点)，排序即对调，画面在接缝处跳变；Task 10a）；zoom 段过既有闸。
     /// 定格段豁免源长下限闸（源区间退化），改验 frozenDuration 有限 ≥ 最短约束
     ///（否则整段丢弃）、强制 speed = 1；倒放段源长闸照旧。
     static func validate(_ document: EditDocument) -> EditDocument {
-        var cleaned: [EditClip] = []
+        var clips: [EditClip] = []
         for var clip in document.clips {
             guard clip.sourceStart.isFinite, clip.sourceEnd.isFinite, clip.speed.isFinite else { continue }
             clip.sourceStart = max(0, clip.sourceStart)
@@ -462,23 +465,13 @@ struct EditDocument: Codable, Equatable {
                 clip.speed = min(max(clip.speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
                 guard clip.sourceEnd - clip.sourceStart >= Self.minimumClipSourceDuration else { continue }
             }
-            cleaned.append(clip)
-        }
-        // 排序 + 同起点 tie-break（enumerated 稳定排序——Swift sorted 不保证稳定）：
-        // frozen 段优先于同起点普通段，否则重叠保先者会把 frozen 段当重叠丢弃；
-        // 真同型同起点保插入序（波纹删除保先者语义的确定性基座）。
-        let sorted = cleaned.enumerated().sorted { lhs, rhs in
-            if lhs.element.sourceStart != rhs.element.sourceStart {
-                return lhs.element.sourceStart < rhs.element.sourceStart
+            // 重叠保留先者：与**任一**已保留片段的源区间相交即丢弃（保序后已保留片段不再
+            // 按源时间单调，不能只看上一个）。半开区间判交对零长区间恒假——frozen 的
+            // [s, s] 与任何片段都不重叠，无需特判。
+            let overlapsKept = clips.contains { kept in
+                clip.sourceStart < kept.sourceEnd && kept.sourceStart < clip.sourceEnd
             }
-            let lhsFrozen = lhs.element.frozenDuration != nil
-            let rhsFrozen = rhs.element.frozenDuration != nil
-            if lhsFrozen != rhsFrozen { return lhsFrozen } // frozen 优先
-            return lhs.offset < rhs.offset // 稳定：同型同起点保插入序
-        }.map(\.element)
-        var clips: [EditClip] = []
-        for clip in sorted {
-            if let previous = clips.last, clip.sourceStart < previous.sourceEnd { continue } // 重叠保留先者
+            if overlapsKept { continue }
             clips.append(clip)
         }
         // 转场过滤：接缝下标须 ∈ 1..<clips.count（首缝之前/末缝之后无转场）；时长钳制。
@@ -924,8 +917,10 @@ struct EditDocument: Codable, Equatable {
     }
 
     /// 是否含剪辑痕迹（命名分流：有 → `_剪辑.mp4`；纯单 clip 原速全覆盖 → `_缩放.mp4`）。
-    /// `sourceDuration` 供首尾裁切判断。
+    /// `sourceDuration` 供首尾裁切判断。任一片段倒放/定格 → 剪辑痕迹（Task 10a：此前只看
+    /// 段数/速度/首尾裁切，单段全程倒放被误判为「纯缩放」→ 导出命名分流错误）。
     func hasEdits(sourceDuration: TimeInterval) -> Bool {
+        if clips.contains(where: { $0.reversed || $0.frozenDuration != nil }) { return true }
         if clips.count > 1 { return true }
         if let first = clips.first {
             if first.speed != 1 { return true }

@@ -10,20 +10,24 @@ import XCTest
 final class EditDocumentTests: XCTestCase {
     // MARK: validate
 
-    func testValidateDropsBadClampsSortsKeepsFirstOnOverlap() {
+    /// validate 保序（Task 10a）：时间线顺序 = 数组顺序 = **作者顺序**，不按 sourceStart 排序
+    ///（v2 编辑器的分割/波纹删除/插入/接缝移动/裁剪本就保序；排序会把倒放片段分割后的两半
+    /// 对调——画面在接缝处跳变）。非法丢弃/钳制规则不变；重叠对**任一**已保留片段判定
+    ///（保留先者）；零长区间（frozen 的 `[s, s]`）与任何区间恒不重叠。
+    func testValidatePreservesAuthoredOrderAndKeepsFirstOnOverlap() {
         let document = EditDocument.validate(EditDocument(
             clips: [
                 EditClip(sourceStart: 2, sourceEnd: 4),
-                EditClip(sourceStart: -1, sourceEnd: 1), // 钳 start ≥ 0
+                EditClip(sourceStart: -1, sourceEnd: 1), // 乱序输入 + 钳 start ≥ 0：保持输入序
+                EditClip(sourceStart: 3, sourceEnd: 6, speed: 50), // 与已保留 [2,4) 重叠（上一个已保留是 [0,1)，不重叠）→ 丢弃
                 EditClip(sourceStart: 5, sourceEnd: 5), // 零长丢弃
                 EditClip(sourceStart: 6, sourceEnd: 2), // 倒序丢弃
-                EditClip(sourceStart: 3, sourceEnd: 6, speed: 50), // 重叠丢弃（保留先者）+ 速度钳
                 EditClip(sourceStart: 8, sourceEnd: 9, speed: 0.01), // 速度钳 0.25
             ],
             zoomSegments: []))
         XCTAssertEqual(document.clips, [
-            EditClip(sourceStart: 0, sourceEnd: 1),
             EditClip(sourceStart: 2, sourceEnd: 4),
+            EditClip(sourceStart: 0, sourceEnd: 1),
             EditClip(sourceStart: 8, sourceEnd: 9, speed: 0.25),
         ])
         // 首尾相接不算重叠
@@ -31,6 +35,14 @@ final class EditDocumentTests: XCTestCase {
             clips: [EditClip(sourceStart: 0, sourceEnd: 1), EditClip(sourceStart: 1, sourceEnd: 2)],
             zoomSegments: []))
         XCTAssertEqual(touching.clips.count, 2)
+        // frozen 零长区间与前后相邻片段皆不判重叠：三段全保留、保持输入序
+        let withFrozen = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5),
+                    EditClip(sourceStart: 1, sourceEnd: 2)],
+            zoomSegments: []))
+        XCTAssertEqual(withFrozen.clips.count, 3, "零长 frozen 区间与相邻片段不判重叠")
+        XCTAssertNotNil(withFrozen.clips[1].frozenDuration, "frozen 段仍在输入位置")
     }
 
     func testInitialDocument() {
@@ -246,6 +258,17 @@ final class EditDocumentTests: XCTestCase {
                                    zoomSegments: []).hasEdits(sourceDuration: 10), "掐头 = 已剪")
     }
 
+    /// 命名分流识别倒放/定格（Task 10a）：任一片段倒放或定格 → 剪辑痕迹。此前只看段数/
+    /// 速度/首尾裁切，单段全程倒放被误判为「纯缩放」→ 导出命名分流错误。
+    func testHasEditsRecognizesReversedAndFrozen() {
+        XCTAssertTrue(EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 4, reversed: true)],
+                                   zoomSegments: []).hasEdits(sourceDuration: 4), "单段全程倒放 = 已剪")
+        XCTAssertTrue(EditDocument(clips: [EditClip(sourceStart: 4, sourceEnd: 4, frozenDuration: 1)],
+                                   zoomSegments: []).hasEdits(sourceDuration: 4), "定格段 = 已剪")
+        XCTAssertFalse(EditDocument.initial(duration: 4).hasEdits(sourceDuration: 4),
+                       "单段全程原速、无定格/倒放 = 未剪")
+    }
+
     // MARK: Codable
 
     func testEditDocumentCodableRoundtrip() throws {
@@ -337,16 +360,27 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertTrue(dropped.clips.isEmpty)
     }
 
-    /// validate 排序 tie-break（Task 5 派单）：同起点 frozen + 普通段并存时 frozen
-    /// 优先——否则重叠保先者会把 frozen 段当重叠丢弃。
+    /// validate 同起点 frozen + 普通段并存（Task 5 既有；Task 10a 改为保序语义）：frozen 的
+    /// 零长区间与任何区间恒不重叠——两者皆保留，顺序 = **作者顺序**（输入序），不再靠排序把
+    /// frozen 提前。测试名沿用 Task 5（「frozen 不被重叠丢弃」）。
     func testValidateSameSourceStartKeepsFrozenFirst() {
         let document = EditDocument.validate(EditDocument(
             clips: [EditClip(sourceStart: 1, sourceEnd: 5),
                     EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 1)],
             zoomSegments: []))
-        XCTAssertEqual(document.clips.count, 2, "同起点并存：frozen 不被重叠规则丢弃")
-        XCTAssertNotNil(document.clips.first?.frozenDuration, "frozen 段排在前")
-        XCTAssertEqual(document.clips.last?.sourceEnd ?? 0, 5, accuracy: 1e-9, "普通段跟随其后")
+        XCTAssertEqual(document.clips, [
+            EditClip(sourceStart: 1, sourceEnd: 5),
+            EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 1),
+        ], "同起点并存：frozen 不被重叠规则丢弃，作者顺序保留（普通段在前）")
+        // 反过来写也按输入序保留
+        let frozenFirst = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 1),
+                    EditClip(sourceStart: 1, sourceEnd: 5)],
+            zoomSegments: []))
+        XCTAssertEqual(frozenFirst.clips, [
+            EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 1),
+            EditClip(sourceStart: 1, sourceEnd: 5),
+        ])
     }
 
     /// validate 剔除与定格/倒放相邻的转场（Task 7 评审裁定）：合成帧不参与黑场/溶解
@@ -695,6 +729,58 @@ final class ClipEditModelTests: XCTestCase {
                        "offset 上限 = 成片 − 可视（0.5 − 0.25）")
         model.timelineZoom = 1
         XCTAssertEqual(model.timelineOffset, 0, accuracy: 1e-9, "zoom=1 平移归零")
+    }
+
+    /// 写入口无变化去重（Task 10a）：编辑后文档 == 编辑前文档（validate 形态）→ 直接返回——
+    /// 不压撤销栈、不清 redo、不落库、不存草稿。此前每次调用无条件 pushUndo + 落库 + 存草稿
+    ///（frozen 邻接缝拖拽每个鼠标事件一次）。两条写入口（applyClipEdit / applyEdit）各验一次；
+    /// 草稿面比较 mtime（内容相同不能区分——文档本就没变，重写后内容照样相同）。
+    func testNoOpEditDoesNotPushUndoOrClearRedo() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NoOpDedup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("无变化去重夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        let draftURL = RecordingListViewModel.draftURL(for: url)
+        func draftMtime() -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: draftURL.path))?[.modificationDate] as? Date
+        }
+
+        // 真实编辑（applyClipEdit 路径）：波纹删除 [0.1, 0.6) → 两 clip；撤销 → 单 clip、redo 可用
+        model.cutOutputRange(lower: 0.1, upper: 0.6)
+        let edited = model.clips
+        XCTAssertEqual(edited.count, 2)
+        model.undo()
+        XCTAssertEqual(model.clips.count, 1)
+        XCTAssertTrue(model.canRedo)
+
+        // 无效编辑：片尾接缝移到它已在的位置 → 文档不变 → 不入栈、不清 redo、不重写草稿
+        let tail = model.clips[0].sourceEnd
+        let mtimeBefore = draftMtime()
+        model.moveSeam(at: 1, toSourceTime: tail)
+        XCTAssertEqual(model.clips.count, 1)
+        XCTAssertTrue(model.canRedo, "无变化编辑不清 redo")
+        XCTAssertEqual(draftMtime(), mtimeBefore, "无变化编辑不重写草稿")
+        model.redo()
+        XCTAssertEqual(model.clips, edited, "redo 仍恢复那次真实编辑的结果")
+
+        // 无效编辑（applyEdit 路径）：同位置同参数 addSegment 重叠被 validate 丢弃 → 文档不变
+        model.addSegment(at: 0.5)
+        XCTAssertEqual(model.segments.count, 1)
+        let mtimeBeforeDropped = draftMtime()
+        model.addSegment(at: 0.5)
+        XCTAssertEqual(model.segments.count, 1)
+        XCTAssertEqual(draftMtime(), mtimeBeforeDropped, "被丢弃的 addSegment 不重写草稿")
+        model.undo()
+        XCTAssertEqual(model.segments.count, 0,
+                       "一次 undo 直接回到首次 addSegment 之前——被丢弃的那次未入栈")
     }
 }
 
@@ -1262,6 +1348,116 @@ final class TrimSidesTests: XCTestCase {
         model.seek(to: 0)
         model.trimLeftAtPlayhead() // 刀口在入点 → 不动作
         XCTAssertEqual(model.clips[0].sourceStart, 0, accuracy: 1e-12)
+    }
+}
+
+/// 倒放片段寻址钉测（Task 10a 地基）：倒放段上的分割/波纹删除/裁剪按**时间线顺序**落位——
+/// 分割的两半不再被 validate 对调、刀口按镜像源时间寻址、裁剪落在已播/未播的那一头。
+@MainActor
+final class ReversedClipAddressingTests: XCTestCase {
+    /// 单倒放片段 `[0,4)` 的 4s 夹具模型：草稿预写倒放 clip（模型 init 装载；clips 非空 →
+    /// loadMediaInfo 不重置为全程原速）。目录清理挂 teardown。
+    private func makeReversedModel() async throws -> ZoomEditorModel {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReversedAddressing-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("倒放寻址夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 4, reversed: true)], zoomSegments: []), for: item)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.sourceDuration, 4.0, accuracy: 0.05)
+        XCTAssertEqual(model.clips, [EditClip(sourceStart: 0, sourceEnd: 4, reversed: true)], "夹具起点：单倒放片段")
+        return model
+    }
+
+    /// 倒放片段分割（Task 10a #3）：刀口按镜像源时间寻址（输出 1.0 ↔ 源 3.0），两半按时间线
+    /// 顺序落位——前半 `[3,4)`、后半 `[0,3)`（都继承 reversed），接缝处源连续无跳变。
+    func testSplitReversedClipKeepsTimelineHalvesInPlaybackOrder() async throws {
+        let model = try await makeReversedModel()
+        model.seek(to: 1.0)
+        model.splitAtPlayhead()
+        XCTAssertEqual(model.clips, [
+            EditClip(sourceStart: 3, sourceEnd: 4, reversed: true),
+            EditClip(sourceStart: 0, sourceEnd: 3, reversed: true),
+        ], "前半播源尾部 [切点,4)、后半播 [0,切点)——数组顺序 = 时间线顺序")
+        let document = model.clipsDocument
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 0)), 4, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 0.99)), 3.01, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 1.0)), 3, accuracy: 1e-9, "接缝处源连续")
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 3.99)), 0.01, accuracy: 1e-9)
+    }
+
+    /// 倒放片段内波纹删除（Task 10a #4）：删输出 [1,2) → 前段 `[3,4)`、后段 `[0,2)`，保序后
+    /// 不再被 validate 对调；映射 0→4、0.99→3.01、1.99→1.01、2.99→≈0.01（内容连续）。
+    /// 接缝 1.0 按既有钉测口径归**前段**（`testMappingWithDeletedMiddleAndSpeed`：边界归属
+    /// 前段）→ 前段末端源 3；后段起点源 2 由 1.0+ε 侧逼近验证。
+    func testRippleDeleteInsideReversedClipKeepsPlaybackOrder() async throws {
+        let model = try await makeReversedModel()
+        model.cutOutputRange(lower: 1, upper: 2)
+        XCTAssertEqual(model.clips, [
+            EditClip(sourceStart: 3, sourceEnd: 4, reversed: true),
+            EditClip(sourceStart: 0, sourceEnd: 2, reversed: true),
+        ])
+        let document = model.clipsDocument
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 0)), 4, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 0.99)), 3.01, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 1.0)), 3, accuracy: 1e-9, "接缝归前段（既有钉测口径）")
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 1.01)), 1.99, accuracy: 1e-9, "后段起点源 2 的右侧")
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 1.99)), 1.01, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 2.99)), 0.01, accuracy: 1e-9)
+        // 后段起点源 = 2：经 outputTime 反演（倒放段起点 ↔ sourceEnd）
+        XCTAssertEqual(model.clips[1].sourceEnd, 2, accuracy: 1e-9)
+    }
+
+    /// 倒放片段上裁剪落在已播/未播的那一头（Task 10a #5）：刀口按镜像源时间寻址。
+    func testTrimOnReversedClipCutsThePlayedOrUnplayedEnd() async throws {
+        // 向左裁剪（裁掉已播放部分）@ 输出 1.0（源 3.0）：已播放的是源尾部 [3,4) → 出点移到 3
+        // → 片段变 [0,3)、时长 3s、起点源 3
+        let trimmedLeft = try await makeReversedModel()
+        trimmedLeft.seek(to: 1.0)
+        trimmedLeft.trimLeftAtPlayhead()
+        XCTAssertEqual(trimmedLeft.clips, [EditClip(sourceStart: 0, sourceEnd: 3, reversed: true)])
+        XCTAssertEqual(trimmedLeft.outputDuration, 3, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(trimmedLeft.clipsDocument.sourceTime(forOutputTime: 0)), 3, accuracy: 1e-9)
+
+        // 向右裁剪（裁掉未播放部分）@ 输出 1.0（源 3.0）：未播放的是源头部 [0,3) → 入点移到 3
+        // → 片段变 [3,4)、时长 1s；起点源 4、末尾 ≈3.01
+        let trimmedRight = try await makeReversedModel()
+        trimmedRight.seek(to: 1.0)
+        trimmedRight.trimRightAtPlayhead()
+        XCTAssertEqual(trimmedRight.clips, [EditClip(sourceStart: 3, sourceEnd: 4, reversed: true)])
+        XCTAssertEqual(trimmedRight.outputDuration, 1, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(trimmedRight.clipsDocument.sourceTime(forOutputTime: 0)), 4, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(trimmedRight.clipsDocument.sourceTime(forOutputTime: 0.99)), 3.01, accuracy: 1e-9)
+
+        // 同一向右裁剪落在输出 3.0（源 1.0）→ 片段变 [1,4)、时长 3s；起点源 4、输出 2.99 → ≈1.01
+        let trimmedRightLate = try await makeReversedModel()
+        trimmedRightLate.seek(to: 3.0)
+        trimmedRightLate.trimRightAtPlayhead()
+        XCTAssertEqual(trimmedRightLate.clips, [EditClip(sourceStart: 1, sourceEnd: 4, reversed: true)])
+        XCTAssertEqual(trimmedRightLate.outputDuration, 3, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(trimmedRightLate.clipsDocument.sourceTime(forOutputTime: 0)), 4, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(trimmedRightLate.clipsDocument.sourceTime(forOutputTime: 2.99)), 1.01, accuracy: 1e-9)
+
+        // 接缝处寻址归所在 clip：倒放片段内删输出 [1,2) → `[3,4)` + `[0,2)`，播放头停在接缝 1.0
+        //（后段起点、源 2）→ 向左裁剪「已播放」= 0 → 不动作（不得把刀口错认成前段末端源 3
+        // 而把后段扩成 [0,3)、找回已删素材）
+        let atSeam = try await makeReversedModel()
+        atSeam.cutOutputRange(lower: 1, upper: 2)
+        XCTAssertEqual(atSeam.clips.count, 2)
+        atSeam.seek(to: 1.0)
+        atSeam.trimLeftAtPlayhead()
+        XCTAssertEqual(atSeam.clips, [
+            EditClip(sourceStart: 3, sourceEnd: 4, reversed: true),
+            EditClip(sourceStart: 0, sourceEnd: 2, reversed: true),
+        ], "接缝处刀口归后段起点——已播放为 0，裁剪不动作")
     }
 }
 

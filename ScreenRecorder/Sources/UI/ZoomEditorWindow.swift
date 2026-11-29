@@ -791,6 +791,9 @@ final class ZoomEditorModel: ObservableObject {
     // MARK: 分割 / 删除（剪映 02.png 顶部工具栏）
 
     /// 在播放头处分割当前 clip：成品时间处把所在 clip 一分为二（共享源切点）。
+    /// 倒放段（Task 10a）：刀口按**镜像源时间**寻址（输出起点 ↔ sourceEnd），且时间线前半
+    /// 播源尾部 `[切点, sourceEnd)`、后半播 `[sourceStart, 切点)`——数组顺序 = 时间线顺序，
+    /// 两半都继承 reversed（正向段行为逐位不变）。
     func splitAtPlayhead() {
         let t = playhead
         guard t > 0.05, t < outputDuration - 0.05 else { return }
@@ -800,14 +803,22 @@ final class ZoomEditorModel: ObservableObject {
             let end = cursor + clip.displayDuration
             cursor = end
             guard t > start + 0.05, t < end - 0.05 else { continue }
-            let sourceCut = clip.sourceStart + (t - start) * clip.speed
+            let reversed = clip.reversed
+            let sourceCut = reversed
+                ? clip.sourceEnd - (t - start) * clip.speed
+                : clip.sourceStart + (t - start) * clip.speed
             guard sourceCut - clip.sourceStart >= EditDocument.minimumClipSourceDuration,
                   clip.sourceEnd - sourceCut >= EditDocument.minimumClipSourceDuration else { return }
             applyClipEdit { document in
                 var before = document.clips[index]
                 var after = document.clips[index]
-                before.sourceEnd = sourceCut
-                after.sourceStart = sourceCut
+                if reversed {
+                    before.sourceStart = sourceCut // 前半播源尾部 [切点, sourceEnd)
+                    after.sourceEnd = sourceCut   // 后半播 [sourceStart, 切点)
+                } else {
+                    before.sourceEnd = sourceCut
+                    after.sourceStart = sourceCut
+                }
                 document.clips[index] = before
                 document.clips.insert(after, at: index + 1)
             }
@@ -815,7 +826,11 @@ final class ZoomEditorModel: ObservableObject {
         }
     }
 
-    /// 播放头所在 clip 的（下标，源时间）——裁剪/分割共用寻址。
+    /// 播放头所在 clip 的（下标，源时间）——裁剪/分割共用寻址。下标由循环定位；源时间走文档
+    /// 映射 `sourceTime(forOutputTime:)`（倒放段镜像、定格段恒 sourceStart），不再手算正向
+    /// 公式（Task 10a）。映射以**所在 clip 单独成文、输出时间相对其起点**求值：全文档映射
+    /// 对非定格段用 `<=` 收右边界（为成片末点兜底），接缝处会被前一段认领、返回前段末端
+    /// 源时间而非本段起点——倒放/有空洞的接缝上会错位。
     private func clipAddress(atOutputTime t: TimeInterval) -> (index: Int, sourceTime: TimeInterval)? {
         guard !clips.isEmpty else { return nil }
         var cursor: TimeInterval = 0
@@ -823,39 +838,44 @@ final class ZoomEditorModel: ObservableObject {
             let start = cursor
             let end = cursor + clip.displayDuration
             cursor = end
-            if t >= start, t < end {
-                return (index, clip.sourceStart + (t - start) * clip.speed)
-            }
+            guard t >= start, t < end else { continue }
+            guard let sourceTime = EditDocument(clips: [clip], zoomSegments: [])
+                .sourceTime(forOutputTime: t - start) else { return nil }
+            return (index, sourceTime)
         }
         return nil
     }
 
-    /// 向左裁剪（剪映 01.png 工具栏）：裁掉播放头所在片段的左半——入点移到播放头
-    ///（经 trimmedClip 统一面：被裁输出窗内关键帧丢弃、右侧波纹平移）。
+    /// 向左裁剪（剪映 01.png 工具栏）：裁掉播放头所在片段的**已播放**部分（经 trimmedClip
+    /// 统一面：被裁输出窗内关键帧丢弃、右侧波纹平移）。正向段 = 入点移到刀口；倒放段上
+    /// 「已播放」的一头是源区间**尾部**（输出起点 ↔ sourceEnd）→ 出点移到刀口（Task 10a）。
     func trimLeftAtPlayhead() {
-        guard let address = clipAddress(atOutputTime: playhead) else { return }
-        applyClipEdit { document in
-            guard document.clips.indices.contains(address.index) else { return }
-            let clip = document.clips[address.index]
-            guard address.sourceTime - clip.sourceStart >= EditDocument.minimumClipSourceDuration else { return }
-            document = document.trimmedClip(at: address.index,
-                                            sourceStart: address.sourceTime,
-                                            sourceEnd: clip.sourceEnd)
-        }
-        selectedClipIndex = nil
+        trimAtPlayhead(cuttingPlayedSide: true)
     }
 
-    /// 向右裁剪（剪映 01.png 工具栏）：裁掉播放头所在片段的右半——出点移到播放头
-    ///（经 trimmedClip 统一面：被裁输出窗内关键帧丢弃、右侧波纹平移）。
+    /// 向右裁剪（剪映 01.png 工具栏）：裁掉播放头所在片段的**未播放**部分。正向段 = 出点
+    /// 移到刀口；倒放段上「未播放」的一头是源区间**头部** → 入点移到刀口（Task 10a）。
     func trimRightAtPlayhead() {
+        trimAtPlayhead(cuttingPlayedSide: false)
+    }
+
+    /// 裁剪共同实现：刀口 = 播放头所在 clip 的源时间（clipAddress，倒放已镜像）。被裁的一端
+    /// ——正向段「已播放」= 源头 / 「未播放」= 源尾；倒放段镜像对调。被裁源长不足最短约束
+    /// → 不动作（经 applyClipEdit 无变化去重，不压撤销栈）。
+    private func trimAtPlayhead(cuttingPlayedSide: Bool) {
         guard let address = clipAddress(atOutputTime: playhead) else { return }
         applyClipEdit { document in
             guard document.clips.indices.contains(address.index) else { return }
             let clip = document.clips[address.index]
-            guard clip.sourceEnd - address.sourceTime >= EditDocument.minimumClipSourceDuration else { return }
-            document = document.trimmedClip(at: address.index,
-                                            sourceStart: clip.sourceStart,
-                                            sourceEnd: address.sourceTime)
+            let cutsSourceHead = clip.reversed ? !cuttingPlayedSide : cuttingPlayedSide
+            let cutSourceLength = cutsSourceHead
+                ? address.sourceTime - clip.sourceStart
+                : clip.sourceEnd - address.sourceTime
+            guard cutSourceLength >= EditDocument.minimumClipSourceDuration else { return }
+            document = document.trimmedClip(
+                at: address.index,
+                sourceStart: cutsSourceHead ? address.sourceTime : clip.sourceStart,
+                sourceEnd: cutsSourceHead ? clip.sourceEnd : address.sourceTime)
         }
         selectedClipIndex = nil
     }
@@ -1012,11 +1032,15 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 统一闸执行点：修改 → validate → 落库 → 草稿即时存盘（try? 尽力而为——草稿是
     /// 便利持久化，写失败不阻断编辑，失败形态归真机验收观察）。
+    /// 无变化去重（Task 10a）：先在副本上算出 validate 后结果，与编辑前文档（本就是
+    /// validate 形态）`==` → 直接返回——不压撤销栈、不清 redo、不落库、不存草稿。
     private func applyEdit(_ edit: (inout [ZoomSegment]) -> Void) {
-        pushUndo()
-        var document = clipsDocument
+        let before = clipsDocument
+        var document = before
         edit(&document.zoomSegments)
         let validated = EditDocument.validate(document)
+        guard validated != before else { return }
+        pushUndo()
         segments = validated.zoomSegments
         clips = validated.clips
         sourceVolume = validated.sourceVolume
@@ -1109,11 +1133,16 @@ final class ZoomEditorModel: ObservableObject {
     /// 成片时长时间码。
     var durationTimecode: String { ZoomTimelineGeometry.timecode(outputDuration) }
 
+    /// 片段流写入口（无变化去重同 applyEdit：validate 后结果 == 编辑前文档 → 直接返回，
+    /// 不压撤销栈、不清 redo、不落库、不存草稿——Task 10a；frozen 邻接缝拖拽每个鼠标事件
+    /// 一次 moveSeam 曾逐次压栈落盘）。
     private func applyClipEdit(_ edit: (inout EditDocument) -> Void) {
-        pushUndo()
-        var document = clipsDocument
+        let before = clipsDocument
+        var document = before
         edit(&document)
         let validated = EditDocument.validate(document)
+        guard validated != before else { return }
+        pushUndo()
         clips = validated.clips
         segments = validated.zoomSegments
         sourceVolume = validated.sourceVolume
