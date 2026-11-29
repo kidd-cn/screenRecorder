@@ -35,6 +35,17 @@ protocol ZoomRendering {
         transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
         blendMode: EditBlendMode, options: ExportVideoOptions, progress: @escaping (Double) -> Void
     ) async throws -> URL
+
+    /// 目标地址变体（02.png Task 10c 导出片段）：同 Task 6 模式——协议要求（存在 existential
+    /// 调用须动态派发到具体 witness），既有实现（含无头测试假件）缺省落 extension 转发
+    ///（destinationURL 丢弃，落 blendMode 变体）；生产实现覆写本要求真转发（`<原名>_片段.mp4`
+    /// 经缝落到渲染器 `render(destinationURL:)`）。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, destinationURL: URL?, options: ExportVideoOptions,
+        progress: @escaping (Double) -> Void
+    ) async throws -> URL
 }
 
 extension ZoomRendering {
@@ -48,6 +59,19 @@ extension ZoomRendering {
         try await render(sourceURL: sourceURL, segments: segments, clips: clips,
                          keyframes: keyframes, transitions: transitions, transform: transform,
                          adjust: adjust, options: options, progress: progress)
+    }
+
+    /// destinationURL 缺省实现（既有假实现零改动缝）：丢弃 destinationURL 落 blendMode
+    /// 变体——假件消费面只钉进度/编排语义，落盘地址与其无关。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, destinationURL: URL?, options: ExportVideoOptions,
+        progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await render(sourceURL: sourceURL, segments: segments, clips: clips,
+                         keyframes: keyframes, transitions: transitions, transform: transform,
+                         adjust: adjust, blendMode: blendMode, options: options, progress: progress)
     }
 }
 
@@ -74,6 +98,20 @@ struct OfflineZoomRendererService: ZoomRendering {
             sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
             transitions: transitions, transform: transform, adjust: adjust,
             blendMode: blendMode, options: options, progress: progress)
+    }
+
+    /// 目标地址真转发（覆写 extension 缺省——destinationURL 落渲染器 `render(destinationURL:)`）。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, destinationURL: URL?, options: ExportVideoOptions,
+        progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
+            transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, destinationURL: destinationURL,
+            options: options, progress: progress)
     }
 }
 
@@ -120,9 +158,10 @@ final class RecordingListViewModel: ObservableObject {
     @Published private(set) var exportProgress: Double?
 
     /// 进行中缩放渲染的进度（T18，编辑器小窗进度条消费）：nil = 空闲；0…1 = 进行中。
-    /// OfflineZoomRenderer 回调在主线程外（T17 契约）——写路径一律经 `renderZoom`
-    /// 的 @MainActor hop。GIF/压缩与缩放渲染两条编排经忙布尔**互门**（一方进行中则
-    /// 另一方入口直接忽略——见 `runExport` / `renderZoom`）。
+    /// OfflineZoomRenderer 回调在主线程外（T17 契约）——写路径一律经 `runZoomRender`
+    /// 的 @MainActor hop（整片导出 `renderZoom` 与片段导出 `renderClip` 共用）。GIF/压缩
+    /// 与缩放渲染两条编排经忙布尔**互门**（一方进行中则另一方入口直接忽略——见
+    /// `runExport` / `runZoomRender`）。
     @Published private(set) var zoomRenderProgress: Double?
 
     /// 当前 store 取数缝（装配层提供）。
@@ -404,30 +443,25 @@ final class RecordingListViewModel: ObservableObject {
         return url.lastPathComponent
     }
 
-    /// 缩放渲染编排（编辑器「开始导出」）：单飞门 + 进度 @MainActor hop + 编排边界
-    /// validate + 完成/失败通知 + 成功后自动入列。
-    /// - 单飞（T18 立法形态）：进行中（`zoomRenderInFlight`）忽略新请求；代数
+    /// 缩放渲染编排共用核心（02.png Task 10c 抽取——`renderZoom` 与 `renderClip` 共用同一份
+    /// 编排，**不得**再复制第二份）：单飞门 + 代际 + 进度 @MainActor hop + 成功后自动入列 +
+    /// 完成/失败通知；两个入口各自只保留「传什么 / 成功后做什么」的差异。
+    /// - `render`：渲染缝调用（progress 即本代 hop 闭包）——入口在此决定走哪个重载、传哪些
+    ///   字段（validate 亦在各入口做）；
+    /// - `onSuccess`：成功后的差异动作（refresh 之后、完成通知之前执行），返回值即完成通知的
+    ///   `originalDeleted` 载荷（`renderZoom`：导出后动作 + 清草稿；`renderClip`：恒 false）；
+    /// - 失败：errorDescription 透传通知缝（runExport 同纪律），返回 nil；被单飞门拒绝同样 nil。
+    /// - 单飞（T18 立法形态）：进行中（`zoomRenderInFlight`）或 GIF/压缩导出进行中
+    ///   （`exportInFlight`）忽略新请求（互门——原「并发无害」停放项收口）；代数
     ///   `zoomRenderRunID` 单调递增不复用（T16 exportRunID 回收停放缺陷不复制）；
-    /// - validate：编辑器统一闸已过 validate，编排边界再过一道（幂等）——渲染缝的
-    ///   「**用**」前置闸不依赖调用方自律；
     /// - 进度 hop：T17 回调主线程外且严格递增——`@Sendable` 缝闭包内 `Task { @MainActor }`
     ///   写 `zoomRenderProgress`，代际校验丢晚到 hop，`max` 护 hop 重排（runExport 同款）；
-    /// - 成功：先 refresh（自动入列——按 `_压缩.mp4` 先例，T18 默认裁定）→ 编辑导出后
-    ///   动作（Q6：`PostExportActions.plan` 纯函数计划 → 按序执行 reveal → delete →
-    ///   完成通知携带 `originalDeleted`）→ 完成通知；输出现状（存在性/字节数）以生产
-    ///   同款 FileManager 现场取数喂 plan（计划面纯函数不做 IO）；删除动作的真删结果
-    ///   （delete 缝返回值）即通知载荷——谎报「已删」与「误删」同罪；
-    ///   失败：errorDescription 透传通知缝（runExport 同纪律）。GIF/压缩导出进行中
-    ///   （`exportInFlight`）时本入口直接忽略（互门——原「并发无害」停放项收口）；
     /// - 出场：defer 内 `zoomRenderRunID += 1` 换代——本代结束后晚到的 hop 被代际
     ///   校验丢弃，不冒充下一代（钉测 testLateProgressHopFromFinishedGenerationIsDropped）。
-    @discardableResult
-    func renderZoom(_ item: RecordingFileMetadata, segments: [ZoomSegment],
-                    clips: [EditClip] = [], keyframes: [EditKeyframe] = [],
-                    transitions: [Int: EditTransition] = [:],
-                    transform: EditTransform = .identity, adjust: EditAdjust = .identity,
-                    blendMode: EditBlendMode = .normal,
-                    options: ExportVideoOptions) async -> URL? {
+    private func runZoomRender(
+        render: (_ progress: @escaping @Sendable (Double) -> Void) async throws -> URL,
+        onSuccess: (URL) -> Bool
+    ) async -> URL? {
         guard !zoomRenderInFlight, !exportInFlight else { return nil }
         zoomRenderInFlight = true
         zoomRenderRunID += 1
@@ -446,45 +480,9 @@ final class RecordingListViewModel: ObservableObject {
             }
         }
         do {
-            let outputURL = try await zoomRenderer.render(
-                sourceURL: item.url, segments: ZoomSegment.validate(segments),
-                clips: EditDocument.validate(EditDocument(clips: clips, zoomSegments: [])).clips,
-                keyframes: EditKeyframe.validate(keyframes),
-                transitions: transitions,
-                transform: transform.validated,
-                adjust: adjust.validated,
-                blendMode: blendMode,
-                options: options, progress: forward)
+            let outputURL = try await render(forward)
             await refresh() // 自动入列（成功产物立即可见；_压缩.mp4 先例）
-            // Q6 编辑导出后动作（仅本编排挂钩）：偏好**导出完成时刻**读缝（两次导出间
-            // 改偏好即时生效）→ 输出现状现场取数（存在性/字节数）→ 纯函数 plan（顺序
-            // 钉定 reveal 在前；delete 三重校验：开关开 && 在盘 && 字节 > 0）→ 按序执行
-            // → 完成通知携带 originalDeleted（= delete 缝是否真删了原始）。缺动作时
-            // 载荷恒 false，不谎报。
-            let prefs = postExportPrefs()
-            let fm = FileManager.default
-            let outputExists = fm.fileExists(atPath: outputURL.path)
-            let outputBytes = (try? fm.attributesOfItem(atPath: outputURL.path))
-                .flatMap { $0[.size] as? Int64 } ?? 0
-            let actions = PostExportActions.plan(
-                revealEnabled: prefs.reveal, deleteEnabled: prefs.deleteOriginal,
-                outputURL: outputURL, outputExists: outputExists, outputBytes: outputBytes,
-                originalURL: item.url, draftURL: Self.draftURL(for: item.url))
-            var originalDeleted = false
-            for action in actions {
-                switch action {
-                case .revealInFinder(let url):
-                    revealAction(url)
-                case .deleteOriginal(let original, let draft):
-                    if deleteOriginalAndDraft(original, draft) {
-                        originalDeleted = true
-                    }
-                }
-            }
-            // 导出成功即清编辑草稿（2026-11-21 用户裁定「原文件要么删除，要么保留原样」
-            // ——保留分支不得残留 .zoomdraft.json 编辑信息；删除分支已随原文件清过，此处
-            // 幂等无害）。清后重开编辑器 = 全新编辑。尽力而为 try?（草稿是便利持久化）。
-            try? FileManager.default.removeItem(at: Self.draftURL(for: item.url))
+            let originalDeleted = onSuccess(outputURL)
             notifier?.notifyExportCompleted(fileURL: outputURL, originalDeleted: originalDeleted)
             return outputURL
         } catch {
@@ -492,5 +490,97 @@ final class RecordingListViewModel: ObservableObject {
                 message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
             return nil
         }
+    }
+
+    /// 缩放渲染编排（编辑器「开始导出」，整片导出）：编排经 `runZoomRender` 共用核心（单飞
+    /// 门 / 代际 / 进度 hop / 自动入列 / 通知）。本入口的差异：
+    /// - validate：编辑器统一闸已过 validate，编排边界再过一道（幂等）——渲染缝的
+    ///   「**用**」前置闸不依赖调用方自律；
+    /// - 成功（`onSuccess`）：编辑导出后动作（Q6：`PostExportActions.plan` 纯函数计划 →
+    ///   按序执行 reveal → delete）→ 清编辑草稿；完成通知携带 `originalDeleted`。输出现状
+    ///   （存在性/字节数）以生产同款 FileManager 现场取数喂 plan（计划面纯函数不做 IO）；
+    ///   删除动作的真删结果（delete 缝返回值）即通知载荷——谎报「已删」与「误删」同罪；
+    /// - **不**走本入口导出片段——导出后动作会按偏好删原片、且无条件清草稿，见 `renderClip`。
+    @discardableResult
+    func renderZoom(_ item: RecordingFileMetadata, segments: [ZoomSegment],
+                    clips: [EditClip] = [], keyframes: [EditKeyframe] = [],
+                    transitions: [Int: EditTransition] = [:],
+                    transform: EditTransform = .identity, adjust: EditAdjust = .identity,
+                    blendMode: EditBlendMode = .normal,
+                    options: ExportVideoOptions) async -> URL? {
+        await runZoomRender(
+            render: { progress in
+                try await zoomRenderer.render(
+                    sourceURL: item.url, segments: ZoomSegment.validate(segments),
+                    clips: EditDocument.validate(EditDocument(clips: clips, zoomSegments: [])).clips,
+                    keyframes: EditKeyframe.validate(keyframes),
+                    transitions: transitions,
+                    transform: transform.validated,
+                    adjust: adjust.validated,
+                    blendMode: blendMode,
+                    options: options, progress: progress)
+            },
+            onSuccess: { outputURL in
+                // Q6 编辑导出后动作（仅本编排挂钩）：偏好**导出完成时刻**读缝（两次导出间
+                // 改偏好即时生效）→ 输出现状现场取数（存在性/字节数）→ 纯函数 plan（顺序
+                // 钉定 reveal 在前；delete 三重校验：开关开 && 在盘 && 字节 > 0）→ 按序执行
+                // → 完成通知携带 originalDeleted（= delete 缝是否真删了原始）。缺动作时
+                // 载荷恒 false，不谎报。
+                let prefs = postExportPrefs()
+                let fm = FileManager.default
+                let outputExists = fm.fileExists(atPath: outputURL.path)
+                let outputBytes = (try? fm.attributesOfItem(atPath: outputURL.path))
+                    .flatMap { $0[.size] as? Int64 } ?? 0
+                let actions = PostExportActions.plan(
+                    revealEnabled: prefs.reveal, deleteEnabled: prefs.deleteOriginal,
+                    outputURL: outputURL, outputExists: outputExists, outputBytes: outputBytes,
+                    originalURL: item.url, draftURL: Self.draftURL(for: item.url))
+                var originalDeleted = false
+                for action in actions {
+                    switch action {
+                    case .revealInFinder(let url):
+                        revealAction(url)
+                    case .deleteOriginal(let original, let draft):
+                        if deleteOriginalAndDraft(original, draft) {
+                            originalDeleted = true
+                        }
+                    }
+                }
+                // 导出成功即清编辑草稿（2026-11-21 用户裁定「原文件要么删除，要么保留原样」
+                // ——保留分支不得残留 .zoomdraft.json 编辑信息；删除分支已随原文件清过，此处
+                // 幂等无害）。清后重开编辑器 = 全新编辑。尽力而为 try?（草稿是便利持久化）。
+                try? FileManager.default.removeItem(at: Self.draftURL(for: item.url))
+                return originalDeleted
+            })
+    }
+
+    /// 导出片段（02.png Task 10c 独立入口；编辑器「导出片段」按钮归 Task 14 接线）：**不走**
+    /// `renderZoom`——整片导出成功后会执行「导出后动作」（按偏好 reveal 到访达、**删除原片**）
+    /// 并**无条件清编辑草稿**；片段导出若借道它，用户开了「导出后删除原片」时源录屏被删、
+    /// 没开时正在编辑的草稿也被清，产物还会与整片导出同名互串。编排经 `runZoomRender`
+    /// 共用核心（单飞门 / 代际 / 进度 hop / 自动入列 / 通知与 `renderZoom` **同一份**），
+    /// 本入口的差异：
+    /// - 目标地址 = `OfflineZoomRenderer.clipDestinationURL(for:)`（`<原名>_片段.mp4`，冲突
+    ///   惯例），经缝 `destinationURL` 传入渲染器；
+    /// - 文档过 `EditDocument.validate` 后取 clips / keyframes / zoomSegments / transform /
+    ///   adjust / blendMode 传缝（transitions 恒空——子文档本就无接缝）；
+    /// - 成功：refresh（自动入列）+ 完成通知 `originalDeleted: false`；**不**执行导出后动作
+    ///   （不 reveal、不删原片）、**不**删草稿；
+    /// - 失败：同 `renderZoom` 透传错误通知，返回 nil。
+    @discardableResult
+    func renderClip(_ item: RecordingFileMetadata, document: EditDocument,
+                    options: ExportVideoOptions) async -> URL? {
+        let validated = EditDocument.validate(document)
+        return await runZoomRender(
+            render: { progress in
+                try await zoomRenderer.render(
+                    sourceURL: item.url, segments: validated.zoomSegments,
+                    clips: validated.clips, keyframes: EditKeyframe.validate(validated.keyframes),
+                    transitions: [:], transform: validated.transform, adjust: validated.adjust,
+                    blendMode: validated.blendMode,
+                    destinationURL: OfflineZoomRenderer.clipDestinationURL(for: item.url),
+                    options: options, progress: progress)
+            },
+            onSuccess: { _ in false })
     }
 }

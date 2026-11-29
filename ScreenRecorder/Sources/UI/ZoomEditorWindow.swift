@@ -912,6 +912,28 @@ final class ZoomEditorModel: ObservableObject {
         applyClipEdit { $0 = $0.togglingReversed(at: target) }
     }
 
+    // MARK: 导出片段（Task 10c 模型接线；工具栏接线归 Task 14）
+
+    /// 导出选中片段（剪映「导出片段」）：目标 = 有效选中片段（`selectedClipIndex` 在界），
+    /// 否则播放头所在片段（接缝处归右段）；没有有效片段（空文档 / 播放头越界）→ 不操作。
+    /// 子文档经 `EditDocument.subDocument(forClipAt:)`（单片段、关键帧重锚、无转场），clips
+    /// 为空 → 不操作；渲染走列表模型 `renderClip` **独立入口**（`<原名>_片段.mp4`；不删原片、
+    /// 不清草稿、不走导出后动作——整片导出 `export()` 的后动作对片段导出是误伤）。
+    /// **不**混配乐/配音（片段导出 = 该片段画面 + 其原声，`export()` 的多轨混音在此不复刻）；
+    /// 导出参数沿用当前导出面板的 fps / 分辨率 / 编码选择。窗口保持开启，进度条展示渲染进度。
+    func exportSelectedClip() {
+        let target = selectedClipIndex.flatMap { clips.indices.contains($0) ? $0 : nil }
+            ?? clipIndex(atOutputTime: playhead)
+        guard let target else { return }
+        let sub = clipsDocument.subDocument(forClipAt: target)
+        guard !sub.clips.isEmpty else { return }
+        let itemRef = item
+        let options = exportOptions
+        Task { @MainActor in
+            await listViewModel.renderClip(itemRef, document: sub, options: options)
+        }
+    }
+
     /// 配乐 URL 解析（书签 → 可访问 URL；渲染/混音期间保持访问，由调用方 stop）。
     func resolveMusicAccess() -> (url: URL, stop: () -> Void)? {
         guard let music = backgroundMusic else { return nil }

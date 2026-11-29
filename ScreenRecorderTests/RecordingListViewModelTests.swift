@@ -375,6 +375,250 @@ final class RecordingListViewModelTests: XCTestCase {
         XCTAssertEqual(
             spy.completedOriginalDeleted, [false], "删除缝删败 → 通知载荷 originalDeleted=false")
     }
+
+    // MARK: - 导出片段（02.png Task 10c 独立入口：不删原片、不清草稿、不走导出后动作）
+
+    /// 遵从目标地址的假渲染缝：把 VM 经缝传入的 `destinationURL` 落成非空真实文件并原样返回
+    ///（返回值即透传地址——`<原名>_片段.mp4` 经缝到达渲染器的证明）；nil 落兜底地址。
+    /// 基础重载为协议必需（无缺省实现），行为同兜底。
+    private struct DestinationHonoringZoomRenderer: ZoomRendering {
+        let fallbackURL: URL
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            options: ExportVideoOptions, progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            try Data("clip".utf8).write(to: fallbackURL)
+            return fallbackURL
+        }
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            blendMode: EditBlendMode, destinationURL: URL?, options: ExportVideoOptions,
+            progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            let url = destinationURL ?? fallbackURL
+            try Data("clip".utf8).write(to: url)
+            return url
+        }
+    }
+
+    /// 可门控假渲染缝（互门钉测）：进入即置位 entered、挂在续体上等测试放行；放行后写真实
+    /// `.mp4` 空文件返回。只实现基础重载——blendMode / destinationURL 变体经 extension 缺省
+    /// 转发落回本件（整片导出与片段导出两条调用链都进同一扇门）。续体**多槽**存放、放行门
+    /// 一次放行全部：门失效时被误放进来的第二个调用不会覆盖第一个的续体（单槽会让先入者
+    /// 永久挂起，测试只能靠超时变红——多槽下按断言快速失败）。可变状态全在 NSLock 内
+    ///（ZoomEditorLogicTests GatedZoomRenderer 同纪律）。
+    private final class GatedClipZoomRenderer: ZoomRendering, @unchecked Sendable {
+        let entered = XCTestExpectation(description: "渲染缝进入")
+        private let outputURL: URL
+        private let lock = NSLock()
+        private var continuations: [CheckedContinuation<Void, Error>] = []
+        private var callCountStorage = 0
+
+        init(outputURL: URL) {
+            self.outputURL = outputURL
+        }
+
+        var callCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return callCountStorage
+        }
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            options: ExportVideoOptions, progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            record()
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                storeContinuation(continuation)
+                DispatchQueue.global().async { self.entered.fulfill() }
+            }
+            try? Data().write(to: outputURL)
+            return outputURL
+        }
+
+        /// 放行门：恢复全部挂起的续体（在异步函数体外的同步方法内存取/恢复）。
+        func resumeGate() {
+            lock.lock()
+            let pending = continuations
+            continuations = []
+            lock.unlock()
+            pending.forEach { $0.resume() }
+        }
+
+        private func record() {
+            lock.lock()
+            defer { lock.unlock() }
+            callCountStorage += 1
+        }
+
+        private func storeContinuation(_ continuation: CheckedContinuation<Void, Error>) {
+            lock.lock()
+            defer { lock.unlock() }
+            continuations.append(continuation)
+        }
+    }
+
+    /// Task 10c #3：偏好「导出后 reveal」「导出后删除原片」双开（整片导出会 reveal 并删原片），
+    /// `renderClip` 成功后原片仍在、草稿文件仍在、删除缝与 reveal 缝零调用、完成通知
+    /// `originalDeleted == false`。
+    func testRenderClipKeepsOriginalAndDraftAndSkipsPostExportActions() async throws {
+        let originalName = "录屏_2026-11-29_09-00-00.mp4"
+        let originalURL = directory.appendingPathComponent(originalName)
+        try Data("raw".utf8).write(to: originalURL)
+        let outputURL = directory.appendingPathComponent("录屏_2026-11-29_09-00-00_片段.mp4")
+        let draftURL = RecordingListViewModel.draftURL(for: originalURL)
+        // 预置草稿（用户编辑过的形态）
+        try JSONEncoder().encode(
+            EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 1)], zoomSegments: [])).write(to: draftURL)
+
+        var revealCalls: [URL] = []
+        var deleteCalls: [URL] = []
+        let spy = SpyExportNotifier()
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory),
+            durationProvider: { _ in 42.0 },
+            notifier: spy,
+            zoomRenderer: NonEmptyFileZoomRenderer(outputURL: outputURL),
+            postExportPrefs: { (true, true) }, // 双开：整片导出会 reveal + 删原片
+            revealInFinder: { revealCalls.append($0) },
+            deleteOriginalAndDraft: { original, _ in
+                // 生产同款效果：缝被调用即真删原片（「原片仍在」同时钉住误删与误走后动作两条路径）
+                deleteCalls.append(original)
+                try? FileManager.default.removeItem(at: original)
+                return true
+            })
+        let document = EditDocument(clips: [EditClip(sourceStart: 1, sourceEnd: 2)], zoomSegments: [])
+
+        let rendered = await vm.renderClip(
+            makeItem(named: originalName), document: document,
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264))
+
+        XCTAssertEqual(rendered, outputURL, "产物地址被返回")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: originalURL.path), "原片仍在（不走导出后动作）")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: draftURL.path), "编辑草稿仍在（不清草稿）")
+        XCTAssertTrue(deleteCalls.isEmpty, "删除缝未被调用")
+        XCTAssertTrue(revealCalls.isEmpty, "reveal 缝未被调用")
+        XCTAssertEqual(spy.completedURLs, [outputURL], "完成通知指向产物")
+        XCTAssertEqual(spy.completedOriginalDeleted, [false], "完成通知 originalDeleted == false")
+        XCTAssertTrue(spy.failureMessages.isEmpty, "成功路径无失败通知")
+        XCTAssertNil(vm.zoomRenderProgress, "完成后进度复位空闲")
+    }
+
+    /// Task 10c #4：产物地址（`<原名>_片段.mp4`，经缝透传到渲染器）被返回并自动入列。
+    func testRenderClipEnrollsAndReturnsOutput() async throws {
+        let originalName = "录屏_2026-11-29_10-00-00.mp4"
+        let originalURL = directory.appendingPathComponent(originalName)
+        try Data("raw".utf8).write(to: originalURL)
+        let expectedOutput = OfflineZoomRenderer.clipDestinationURL(for: originalURL)
+        XCTAssertEqual(expectedOutput.lastPathComponent, "录屏_2026-11-29_10-00-00_片段.mp4", "前置：片段命名")
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory),
+            durationProvider: { _ in 42.0 },
+            zoomRenderer: DestinationHonoringZoomRenderer(
+                fallbackURL: directory.appendingPathComponent("兜底.mp4")))
+
+        let rendered = await vm.renderClip(
+            makeItem(named: originalName),
+            document: EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 1)], zoomSegments: []),
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264))
+
+        XCTAssertEqual(rendered, expectedOutput, "返回 = 经缝传入的目标地址（`_片段` 命名透传到渲染器）")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: expectedOutput.path), "产物在盘")
+        XCTAssertEqual(
+            Set(vm.items.map(\.url.lastPathComponent)),
+            ["录屏_2026-11-29_10-00-00.mp4", "录屏_2026-11-29_10-00-00_片段.mp4"],
+            "成功后自动入列（refresh——产物在列表里可见）")
+        XCTAssertNil(vm.zoomRenderProgress, "完成后进度复位空闲")
+    }
+
+    /// Task 10c #5：单飞门互门——整片导出进行中时 `renderClip` 返回 nil（渲染缝零调用、不排队）；
+    /// 反之片段导出进行中时 `renderZoom` 同样返回 nil。被拒请求在独立 Task 里发起、先断言缝
+    /// 调用数再放行：门失效时被误放进缝的请求不会把测试本身挂死（直接 await 被拒请求会等到
+    /// 放行门，而放行在它之后），而是按断言快速失败。
+    func testRenderClipRespectsSingleFlightGate() async throws {
+        let item = makeItem(named: "录屏_2026-11-29_11-00-00.mp4")
+        let document = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 1)], zoomSegments: [])
+        let options = ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264)
+        func makeViewModel(_ seam: GatedClipZoomRenderer) -> RecordingListViewModel {
+            RecordingListViewModel(
+                store: RecordingFileStore(baseDirectory: directory),
+                durationProvider: { _ in 42.0 },
+                zoomRenderer: seam)
+        }
+
+        // 整片导出进行中 → renderClip 返回 nil
+        let fullSeam = GatedClipZoomRenderer(outputURL: directory.appendingPathComponent("互门A_缩放.mp4"))
+        let fullVM = makeViewModel(fullSeam)
+        let fullRun = Task { await fullVM.renderZoom(item, segments: [], options: options) }
+        await fulfillment(of: [fullSeam.entered], timeout: 5)
+        let clipAttempt = Task { await fullVM.renderClip(item, document: document, options: options) }
+        try await Task.sleep(nanoseconds: 200_000_000) // 给被拒请求一个运行窗口（门有效 → 早已返回 nil）
+        XCTAssertEqual(fullSeam.callCount, 1, "整片导出进行中 → 片段导出不触达渲染缝")
+        fullSeam.resumeGate()
+        let rejectedClip = await clipAttempt.value
+        XCTAssertNil(rejectedClip, "整片导出进行中 → renderClip 被单飞门拒绝返回 nil")
+        _ = await fullRun.value
+        XCTAssertEqual(fullSeam.callCount, 1, "被拒绝的请求不排队——整片导出完成后片段导出不复活")
+        XCTAssertNil(fullVM.zoomRenderProgress)
+
+        // 片段导出进行中 → renderZoom 返回 nil
+        let clipSeam = GatedClipZoomRenderer(outputURL: directory.appendingPathComponent("互门B_片段.mp4"))
+        let clipVM = makeViewModel(clipSeam)
+        let clipRun = Task { await clipVM.renderClip(item, document: document, options: options) }
+        await fulfillment(of: [clipSeam.entered], timeout: 5)
+        let zoomAttempt = Task { await clipVM.renderZoom(item, segments: [], options: options) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(clipSeam.callCount, 1, "片段导出进行中 → 整片导出不触达渲染缝")
+        clipSeam.resumeGate()
+        let rejectedZoom = await zoomAttempt.value
+        XCTAssertNil(rejectedZoom, "片段导出进行中 → renderZoom 被单飞门拒绝返回 nil")
+        let clipOutput = await clipRun.value
+        XCTAssertNotNil(clipOutput, "放行后片段导出正常完成")
+        XCTAssertEqual(clipSeam.callCount, 1, "被拒绝的请求不排队——片段导出完成后整片导出不复活")
+        XCTAssertNil(clipVM.zoomRenderProgress)
+    }
+
+    /// 恒抛错的假渲染缝（失败路径无头直达；只实现基础重载，变体经 extension 缺省落回）。
+    private struct ThrowingZoomRenderer: ZoomRendering {
+        let error: Error
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            options: ExportVideoOptions, progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            throw error
+        }
+    }
+
+    /// Task 10c 补（brief 第 3 部分「失败：同 `renderZoom` 透传错误通知，返回 nil」）：渲染缝
+    /// 抛错 → 返回 nil、失败通知 errorDescription 原样透传、无完成通知、进度复位空闲。
+    func testRenderClipFailureSurfacesNotificationWithoutCompletion() async throws {
+        let spy = SpyExportNotifier()
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory),
+            durationProvider: { _ in 42.0 },
+            notifier: spy,
+            zoomRenderer: ThrowingZoomRenderer(error: OfflineZoomRenderer.RenderError.noRenderableSamples))
+
+        let rendered = await vm.renderClip(
+            makeItem(named: "录屏_2026-11-29_12-00-00.mp4"),
+            document: EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 1)], zoomSegments: []),
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264))
+
+        XCTAssertNil(rendered, "失败返回 nil")
+        XCTAssertEqual(
+            spy.failureMessages, ["缩放导出失败：源不含可解码的媒体样本"],
+            "失败必须以通知呈现（errorDescription 原样透传，runExport 同纪律）")
+        XCTAssertTrue(spy.completedURLs.isEmpty, "失败路径不得发完成通知")
+        XCTAssertNil(vm.zoomRenderProgress, "失败后进度复位空闲")
+    }
 }
 
 // MARK: - P8 导出编排测试替身（T16）：ExportCore 为 enum 静态面不可替换，经缝注入假实现

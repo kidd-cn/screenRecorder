@@ -2196,3 +2196,92 @@ final class FreezeReverseModelTests: XCTestCase {
         XCTAssertEqual(model.clips.count, 1, "无操作不入撤销栈——一次 undo 直接回到删空前")
     }
 }
+
+/// 导出片段模型链路钉测（Task 10c）：空文档上 `exportSelectedClip` 不操作、不启动渲染。
+@MainActor
+final class ExportClipModelTests: XCTestCase {
+    /// 记录型假渲染缝：记下经缝到达的目标地址与 clips，返回目标地址（不落盘——本钉测只看
+    /// 「有没有启动、传了什么」）。基础重载为协议必需（无缺省实现），目标地址记 nil。
+    /// 可变状态全在 NSLock 内（ZoomEditorLogicTests 同纪律）。
+    private final class RecordingClipZoomRenderer: ZoomRendering, @unchecked Sendable {
+        private let lock = NSLock()
+        private var callsStorage: [(destinationURL: URL?, clips: [EditClip])] = []
+
+        var calls: [(destinationURL: URL?, clips: [EditClip])] {
+            lock.lock()
+            defer { lock.unlock() }
+            return callsStorage
+        }
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            options: ExportVideoOptions, progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            record((nil, clips))
+            return sourceURL
+        }
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            blendMode: EditBlendMode, destinationURL: URL?, options: ExportVideoOptions,
+            progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            record((destinationURL, clips))
+            return destinationURL ?? sourceURL
+        }
+
+        private func record(_ call: (destinationURL: URL?, clips: [EditClip])) {
+            lock.lock()
+            defer { lock.unlock() }
+            callsStorage.append(call)
+        }
+    }
+
+    /// Task 10c #7：片段删空后调用不崩、不启动渲染（渲染缝零调用、`zoomRenderProgress` 保持 nil）。
+    /// 负向断言的有效性由后半段保证：同一装配下 undo 恢复片段后，同一入口确实启动渲染并
+    /// 把单片段子文档与 `<原名>_片段.mp4` 目标地址经缝送达（无操作是「空文档」所致，不是入口坏掉）。
+    func testExportSelectedClipNoOpWithoutClips() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ExportClipModel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("导出片段夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 2)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let seam = RecordingClipZoomRenderer()
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 },
+            zoomRenderer: seam)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.clips.count, 1, "夹具起点：单片段全程")
+
+        // 删空 + 两条寻址路径都落空：过期选中下标（0 已不存在）+ 播放头停在原片长处
+        model.cutOutputRange(lower: 0, upper: model.outputDuration)
+        XCTAssertTrue(model.clips.isEmpty)
+        model.selectedClipIndex = 0
+        model.seek(to: 1)
+
+        model.exportSelectedClip()
+
+        try await Task.sleep(nanoseconds: 200_000_000) // 给「误启动的 Task」一个运行窗口
+        XCTAssertTrue(seam.calls.isEmpty, "空文档上不启动渲染（渲染缝零调用）")
+        XCTAssertNil(vm.zoomRenderProgress, "进度面保持空闲")
+        XCTAssertEqual(vm.items, [], "无产物入列")
+
+        // 对照：undo 恢复片段后同一入口生效——缝收到单片段子文档 + `_片段` 目标地址
+        model.undo()
+        XCTAssertEqual(model.clips.count, 1)
+        model.exportSelectedClip()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(seam.calls.count, 1, "有片段时启动渲染")
+        XCTAssertEqual(seam.calls.first?.clips, model.clips, "子文档 = 该片段（源区间不变）")
+        XCTAssertEqual(
+            seam.calls.first?.destinationURL, OfflineZoomRenderer.clipDestinationURL(for: url),
+            "目标地址 = `<原名>_片段.mp4` 经缝传入")
+        XCTAssertNil(vm.zoomRenderProgress, "完成后进度复位空闲")
+    }
+}

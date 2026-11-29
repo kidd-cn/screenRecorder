@@ -135,6 +135,15 @@ enum OfflineZoomRenderer {
         return ExportCore.conflictFreeURL(for: target)
     }
 
+    /// 片段输出 URL（02.png Task 10c 导出片段）：源同目录 `<原名>_片段.mp4`，同名冲突追加
+    /// " (n)"（复用 `ExportCore.conflictFreeURL`——与 `_缩放` / `_剪辑` 同一惯例与同一本地化
+    /// 写法；不创建文件）。片段导出与整片导出各自独立命名——互不串名、互不占位。
+    static func clipDestinationURL(for sourceURL: URL) -> URL {
+        let target = sourceURL.deletingLastPathComponent().appendingPathComponent(
+            "\(sourceURL.deletingPathExtension().lastPathComponent)\(NSLocalizedString("_片段", comment: "Clip export suffix")).mp4")
+        return ExportCore.conflictFreeURL(for: target)
+    }
+
     /// 重写样本 PTS（音轨 PTS 平移专用——视频走 adaptor 的 presentationTime 直传）：
     /// 保留原 duration/decodeTime，仅换 presentationTimeStamp。
     static func sampleBuffer(_ sample: CMSampleBuffer, withPresentationTime pts: CMTime) -> CMSampleBuffer? {
@@ -898,12 +907,16 @@ enum OfflineZoomRenderer {
     ///（否则降序 PTS 喂 writer 会失败/花屏——本任务正确性核心）。含定格/倒放的文档音轨
     /// 整条走离线渲染器（定格/倒放段静音窗口由 `renderPitchPreservedAudio` 内落地，Task 8）；
     /// 无定格/倒放时计划为空、渲染路径零变化。
+    /// `destinationURL`（02.png Task 10c 导出片段）：nil → 既有命名分流逐位不变（含剪辑痕迹
+    /// `_剪辑.mp4` / 纯缩放段 `_缩放.mp4`）；非 nil → 直接用该地址（调用方负责保证不冲突，
+    /// 片段导出经 `clipDestinationURL` 取无冲突地址）——只换落盘位置，渲染语义不变。
     /// `context` 供 headless 测试注入软件渲染上下文。
     static func render(sourceURL: URL, segments: [ZoomSegment], clips: [EditClip]? = nil,
                        keyframes: [EditKeyframe] = [], transitions: [Int: EditTransition] = [:],
                        transform: EditTransform = .identity,
                        adjust: EditAdjust = .identity,
                        blendMode: EditBlendMode = .normal,
+                       destinationURL: URL? = nil,
                        options: ExportVideoOptions,
                        progress: @escaping (Double) -> Void,
                        context: CIContext = CIContext(options: [.useSoftwareRenderer: false])) async throws -> URL {
@@ -982,12 +995,14 @@ enum OfflineZoomRenderer {
             audioOutput = output
         }
 
-        // writer（不 claim；冲突惯例命名保证目标不存在）。剪辑命名分流（含剪辑痕迹
-        // → `_剪辑`；纯缩放段 → 既有 `_缩放`）。
-        let destinationURL = editDocument.hasEdits(sourceDuration: durationSeconds)
-            ? editedDestinationURL(for: sourceURL)
-            : zoomedDestinationURL(for: sourceURL)
-        let writer = try AVAssetWriter(url: destinationURL, fileType: .mp4)
+        // writer（不 claim；冲突惯例命名保证目标不存在）。输出地址：调用方显式指定
+        //（Task 10c 导出片段，经 `clipDestinationURL` 取无冲突地址）→ 直接用；否则既有
+        // 剪辑命名分流逐位不变（含剪辑痕迹 → `_剪辑`；纯缩放段 → 既有 `_缩放`）。
+        let outputURL = destinationURL
+            ?? (editDocument.hasEdits(sourceDuration: durationSeconds)
+                ? editedDestinationURL(for: sourceURL)
+                : zoomedDestinationURL(for: sourceURL))
+        let writer = try AVAssetWriter(url: outputURL, fileType: .mp4)
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: options.codec.avCodecKey,
             AVVideoWidthKey: outputWidth,
@@ -1331,18 +1346,18 @@ enum OfflineZoomRenderer {
             }
         } catch {
             reader.cancelReading()
-            try? FileManager.default.removeItem(at: destinationURL) // 不留半截成片
+            try? FileManager.default.removeItem(at: outputURL) // 不留半截成片
             throw error
         }
         guard reader.status == .completed else {
-            try? FileManager.default.removeItem(at: destinationURL)
+            try? FileManager.default.removeItem(at: outputURL)
             throw RenderError.readerFailed(status: reader.status, underlying: reader.error)
         }
         guard appendedVideoFrames > 0 else {
             // 零可解码视频帧防线（R1 F3）：视频轨在但一帧都解不出（无音轨的损坏源
             // 已在装配期锚点防线拦截；此处拦「音轨在、视频零帧」形态）——不产出
             // 无视频的半残成片
-            try? FileManager.default.removeItem(at: destinationURL)
+            try? FileManager.default.removeItem(at: outputURL)
             throw RenderError.noRenderableSamples
         }
 
@@ -1352,11 +1367,11 @@ enum OfflineZoomRenderer {
             writer.finishWriting { continuation.resume() }
         }
         guard writer.status == .completed else {
-            try? FileManager.default.removeItem(at: destinationURL)
+            try? FileManager.default.removeItem(at: outputURL)
             throw RenderError.writerFailed(status: writer.status, underlying: writer.error)
         }
         push(1.0)
-        return destinationURL
+        return outputURL
 
         // MARK: 逐帧处理（闭包内嵌，共享 reader/writer/时间线状态）
 

@@ -415,6 +415,90 @@ final class OfflineZoomRendererTests: XCTestCase {
             "录屏_2026-10-30_10-00-00_缩放 (2).mp4", "同名冲突 → 追加 (2)（nextFileURL 同款惯例）")
     }
 
+    /// 片段输出命名（Task 10c 导出片段）：`<原名>_片段.mp4`，与 `_缩放` / `_剪辑` 同一冲突惯例
+    ///（已存在 → 跳过取 " (n)"，不覆盖、不创建文件）；同目录的 `_缩放` / `_剪辑` 产物不参与
+    /// `_片段` 的冲突判定（各自独立命名空间——片段导出与整片导出产物不互串）。
+    func testClipDestinationURLNamingAndConflict() throws {
+        let source = directory.appendingPathComponent("录屏_2026-11-29_10-00-00.mp4")
+        try Data("x".utf8).write(to: source)
+        XCTAssertEqual(
+            OfflineZoomRenderer.clipDestinationURL(for: source).lastPathComponent,
+            "录屏_2026-11-29_10-00-00_片段.mp4", "无冲突 → `<原名>_片段.mp4`")
+        // 同目录既有整片导出产物（`_缩放` / `_剪辑`）不占 `_片段` 名
+        try Data().write(to: directory.appendingPathComponent("录屏_2026-11-29_10-00-00_缩放.mp4"))
+        try Data().write(to: directory.appendingPathComponent("录屏_2026-11-29_10-00-00_剪辑.mp4"))
+        XCTAssertEqual(
+            OfflineZoomRenderer.clipDestinationURL(for: source).lastPathComponent,
+            "录屏_2026-11-29_10-00-00_片段.mp4", "`_缩放` / `_剪辑` 不参与 `_片段` 冲突判定")
+
+        // 同名冲突 → 跳过已存在的 `_片段` 取 (2)；既有文件不被覆盖
+        let first = directory.appendingPathComponent("录屏_2026-11-29_10-00-00_片段.mp4")
+        try Data("first".utf8).write(to: first)
+        XCTAssertEqual(
+            OfflineZoomRenderer.clipDestinationURL(for: source).lastPathComponent,
+            "录屏_2026-11-29_10-00-00_片段 (2).mp4", "同名冲突 → 追加 (2)（nextFileURL 同款惯例）")
+        let second = directory.appendingPathComponent("录屏_2026-11-29_10-00-00_片段 (2).mp4")
+        try Data("second".utf8).write(to: second)
+        let third = OfflineZoomRenderer.clipDestinationURL(for: source)
+        XCTAssertEqual(third.lastPathComponent, "录屏_2026-11-29_10-00-00_片段 (3).mp4", "逐个跳过已存在")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: third.path), "命名助手不创建文件")
+        XCTAssertEqual(try String(contentsOf: first, encoding: .utf8), "first", "既有 `_片段` 未被覆盖")
+        XCTAssertEqual(try String(contentsOf: second, encoding: .utf8), "second", "既有 `_片段 (2)` 未被覆盖")
+    }
+
+    /// `render(destinationURL:)` 目标覆盖（Task 10c）：传了 → 产物落该地址、既有命名地址不被
+    /// 占用、命名分流（`_剪辑` / `_缩放`）不参与、渲染语义不变；失败路径同样在覆盖地址上不留
+    /// 半截成片。不传 → 既有命名逐位不变。
+    func testRenderHonorsDestinationURLOverride() async throws {
+        let sourceURL = directory.appendingPathComponent("目标覆盖夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let options = ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264)
+        let software = CIContext(options: [.useSoftwareRenderer: true])
+
+        // 含剪辑痕迹（2× 速）+ 覆盖地址 → 仍落覆盖地址（命名分流让位），时长按速度折算
+        let overrideEdited = directory.appendingPathComponent("片段剪辑.mp4")
+        let editedOutput = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [],
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2.0, speed: 2)],
+            destinationURL: overrideEdited,
+            options: options, progress: { _ in }, context: software)
+        XCTAssertEqual(editedOutput, overrideEdited, "传 destinationURL → 产物就在该地址")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: overrideEdited.path), "覆盖地址成片在盘")
+        let editedDuration = try await AVURLAsset(url: editedOutput).load(.duration).seconds
+        XCTAssertEqual(editedDuration, 1.0, accuracy: 0.05, "覆盖地址不改渲染语义（2× 速 → 时长减半）")
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: OfflineZoomRenderer.editedDestinationURL(for: sourceURL).path),
+            "既有 `_剪辑` 命名地址不被占用")
+
+        // 不传 → 既有命名逐位不变：纯缩放段 `_缩放`；含剪辑痕迹 `_剪辑`
+        let zoomed = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [],
+            options: options, progress: { _ in }, context: software)
+        XCTAssertEqual(zoomed.lastPathComponent, "目标覆盖夹具源_缩放.mp4", "不传 → 纯缩放段 `_缩放` 命名不变")
+        let edited = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [],
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2.0, speed: 2)],
+            options: options, progress: { _ in }, context: software)
+        XCTAssertEqual(edited.lastPathComponent, "目标覆盖夹具源_剪辑.mp4", "不传 → 含剪辑痕迹 `_剪辑` 命名不变")
+
+        // 失败路径（全剪 → noRenderableSamples）：覆盖地址上不留半截成片
+        let overrideFailed = directory.appendingPathComponent("片段失败.mp4")
+        do {
+            _ = try await OfflineZoomRenderer.render(
+                sourceURL: sourceURL, segments: [], clips: [],
+                destinationURL: overrideFailed,
+                options: options, progress: { _ in }, context: software)
+            XCTFail("全剪必须抛 noRenderableSamples")
+        } catch let error as OfflineZoomRenderer.RenderError {
+            guard case .noRenderableSamples = error else {
+                XCTFail("期望 noRenderableSamples，实得 \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: overrideFailed.path), "失败路径不留半截成片")
+    }
+
     // MARK: - R1 F2 看门狗（waitForInputReady 提参缝，headless 毫秒级档）
 
     /// isReady 即真 → 立即返回不 sleep 不抛（生产默认参数走同一主体）。
