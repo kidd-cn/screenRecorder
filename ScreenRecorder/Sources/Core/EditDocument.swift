@@ -466,8 +466,9 @@ struct EditDocument: Codable, Equatable {
                 guard clip.sourceEnd - clip.sourceStart >= Self.minimumClipSourceDuration else { continue }
             }
             // 重叠保留先者：与**任一**已保留片段的源区间相交即丢弃（保序后已保留片段不再
-            // 按源时间单调，不能只看上一个）。半开区间判交对零长区间恒假——frozen 的
-            // [s, s] 与任何片段都不重叠，无需特判。
+            // 按源时间单调，不能只看上一个）。零长区间（frozen 的 [s, s]）只与「仅相接」的
+            // 区间不重叠（对 [a, s) / [s, b) 恒假）；落在已保留片段**内部**的零长区间仍判
+            // 重叠丢弃（对 [a, b)、a < s < b 为真）——定格段须排在相邻片段之外，无需特判。
             let overlapsKept = clips.contains { kept in
                 clip.sourceStart < kept.sourceEnd && kept.sourceStart < clip.sourceEnd
             }
@@ -839,7 +840,12 @@ struct EditDocument: Codable, Equatable {
     ///（clips[0].sourceStart）、count = 片尾裁切（last.sourceEnd）、i = 内接缝
     ///（clips[i-1].sourceEnd 与 clips[i].sourceStart 共享移动到 s：右移 = 找回删除
     /// 区间、左移 = 扩大删除）。越界/越邻界/源长不足 → nil；seam 两侧任一 clip 为
-    /// 定格段 → nil（定格时长不经接缝拖拽改，归时长面板）。
+    /// 定格段 → nil（定格时长不经接缝拖拽改，归时长面板）；**任一 clip 为倒放段 → nil**
+    ///（Task 10a 修复 round 1：保序后倒放分割/波纹删除的两半源区间不再首尾相接——
+    /// `[3,4)rev | [0,3)rev`——内缝的「共享源切点」假设不成立，上下界塌缩后一次拖拽可把
+    /// 右半段改成负长遭丢弃并波纹掉输出与窗内关键帧；头/尾缝直接改 sourceStart/sourceEnd
+    /// 不镜像，裁掉的是画面上相反的一头。倒放接缝的镜像拖拽延后，倒放片段首尾改用
+    /// 工具栏向左/向右裁剪；UI 侧经 `?? $0` + 写入口去重成为无操作）。
     /// 关键帧波纹（Task 5 统一）：收缩侧被裁输出窗内帧丢弃、窗右 −窗长平移；扩张侧
     /// 找回的素材此前波纹删除时已丢帧，无帧可回补。
     func movingSeam(at seamIndex: Int, toSourceTime s: TimeInterval) -> EditDocument? {
@@ -849,6 +855,7 @@ struct EditDocument: Codable, Equatable {
         switch seamIndex {
         case 0:
             guard let first = clips.first, first.frozenDuration == nil else { return nil }
+            guard !first.reversed else { return nil }
             guard s < first.sourceEnd - Self.minimumClipSourceDuration else { return nil }
             if s > first.sourceStart { // 片头收缩：被裁输出窗 [0, δhead)
                 shrinkWindow = (0, (s - first.sourceStart) / first.speed)
@@ -856,6 +863,7 @@ struct EditDocument: Codable, Equatable {
             clips[0].sourceStart = s
         case clips.count:
             guard let last = clips.last, last.frozenDuration == nil else { return nil }
+            guard !last.reversed else { return nil }
             guard s > last.sourceStart + Self.minimumClipSourceDuration else { return nil }
             if s < last.sourceEnd { // 片尾收缩：被裁输出窗 [末 − δtail, 末)
                 shrinkWindow = (outputDuration - (last.sourceEnd - s) / last.speed, outputDuration)
@@ -865,6 +873,7 @@ struct EditDocument: Codable, Equatable {
             guard clips.indices.contains(seamIndex), seamIndex < clips.count else { return nil }
             guard clips[seamIndex - 1].frozenDuration == nil,
                   clips[seamIndex].frozenDuration == nil else { return nil }
+            guard !clips[seamIndex - 1].reversed, !clips[seamIndex].reversed else { return nil }
             let left = clips[seamIndex - 1]
             let right = clips[seamIndex]
             let lowerBound = max(left.sourceStart, 0) + Self.minimumClipSourceDuration

@@ -13,7 +13,8 @@ final class EditDocumentTests: XCTestCase {
     /// validate 保序（Task 10a）：时间线顺序 = 数组顺序 = **作者顺序**，不按 sourceStart 排序
     ///（v2 编辑器的分割/波纹删除/插入/接缝移动/裁剪本就保序；排序会把倒放片段分割后的两半
     /// 对调——画面在接缝处跳变）。非法丢弃/钳制规则不变；重叠对**任一**已保留片段判定
-    ///（保留先者）；零长区间（frozen 的 `[s, s]`）与任何区间恒不重叠。
+    ///（保留先者）；零长区间（frozen 的 `[s, s]`）只与「仅相接」的区间不重叠，落在已保留
+    /// 片段**内部**的零长区间仍判重叠丢弃（定格段须排在相邻片段之外——Task 10b 依赖）。
     func testValidatePreservesAuthoredOrderAndKeepsFirstOnOverlap() {
         let document = EditDocument.validate(EditDocument(
             clips: [
@@ -35,14 +36,21 @@ final class EditDocumentTests: XCTestCase {
             clips: [EditClip(sourceStart: 0, sourceEnd: 1), EditClip(sourceStart: 1, sourceEnd: 2)],
             zoomSegments: []))
         XCTAssertEqual(touching.clips.count, 2)
-        // frozen 零长区间与前后相邻片段皆不判重叠：三段全保留、保持输入序
+        // frozen 零长区间与前后相邻片段仅相接 → 不判重叠：三段全保留、保持输入序
         let withFrozen = EditDocument.validate(EditDocument(
             clips: [EditClip(sourceStart: 0, sourceEnd: 1),
                     EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5),
                     EditClip(sourceStart: 1, sourceEnd: 2)],
             zoomSegments: []))
-        XCTAssertEqual(withFrozen.clips.count, 3, "零长 frozen 区间与相邻片段不判重叠")
+        XCTAssertEqual(withFrozen.clips.count, 3, "零长 frozen 区间与仅相接的相邻片段不判重叠")
         XCTAssertNotNil(withFrozen.clips[1].frozenDuration, "frozen 段仍在输入位置")
+        // 零长区间落在已保留片段**内部** → 判重叠丢弃（`1 < 2 && 0 < 1` 为真）
+        let frozenInside = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5)],
+            zoomSegments: []))
+        XCTAssertEqual(frozenInside.clips, [EditClip(sourceStart: 0, sourceEnd: 2)],
+                       "frozen 落在已保留 [0,2) 内部 → 重叠丢弃")
     }
 
     func testInitialDocument() {
@@ -167,6 +175,55 @@ final class EditDocumentTests: XCTestCase {
                                               EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 1)],
                                       zoomSegments: [])
         XCTAssertNil(tailFrozen.movingSeam(at: 2, toSourceTime: 2.5), "片尾缝命中 frozen clip → nil")
+    }
+
+    /// movingSeam 倒放段守卫（Task 10a 修复 round 1）：seam 与倒放片段相邻 → nil，与 frozen
+    /// 闸同构。保序后倒放分割/波纹删除的两半源区间不再首尾相接（`[3,4)rev | [0,3)rev`），
+    /// 接缝移动的「共享源切点」假设不成立：内缝上下界塌缩成只允许一个 s，随后左尾收缩窗
+    /// 把右半段改成负长遭 validate 丢弃——一次拖拽删掉右半段并波纹掉输出与窗内关键帧；头/尾
+    /// 缝直接改 sourceStart/sourceEnd 不镜像，裁掉的是画面上相反的一头。本批不做倒放接缝
+    /// 镜像拖拽（延后）；倒放片段首尾改用工具栏向左/向右裁剪。
+    func testMovingSeamAdjacentReversedRejected() {
+        // 内接缝：两侧皆倒放 / 仅左倒放 / 仅右倒放 → nil
+        let bothReversed = EditDocument(clips: [EditClip(sourceStart: 3, sourceEnd: 4, reversed: true),
+                                                EditClip(sourceStart: 0, sourceEnd: 3, reversed: true)],
+                                        zoomSegments: [])
+        XCTAssertNil(bothReversed.movingSeam(at: 1, toSourceTime: 3.05), "缝两侧皆 reversed → nil")
+        let leftReversed = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2, reversed: true),
+                                                EditClip(sourceStart: 2, sourceEnd: 4)],
+                                        zoomSegments: [])
+        XCTAssertNil(leftReversed.movingSeam(at: 1, toSourceTime: 1.5), "缝左侧 reversed → nil")
+        let rightReversed = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                                                 EditClip(sourceStart: 2, sourceEnd: 4, reversed: true)],
+                                         zoomSegments: [])
+        XCTAssertNil(rightReversed.movingSeam(at: 1, toSourceTime: 2.5), "缝右侧 reversed → nil")
+        // 片头缝 / 片尾缝命中 reversed clip → nil
+        let headReversed = EditDocument(clips: [EditClip(sourceStart: 1, sourceEnd: 3, reversed: true),
+                                                EditClip(sourceStart: 3, sourceEnd: 5)],
+                                        zoomSegments: [])
+        XCTAssertNil(headReversed.movingSeam(at: 0, toSourceTime: 2), "片头缝命中 reversed clip → nil")
+        let tailReversed = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                                                EditClip(sourceStart: 2, sourceEnd: 4, reversed: true)],
+                                        zoomSegments: [])
+        XCTAssertNil(tailReversed.movingSeam(at: 2, toSourceTime: 3), "片尾缝命中 reversed clip → nil")
+
+        // 评审场景直接钉住：`[3,4)rev | [0,3)rev`（测试 #3 分割产物）的内缝——修复前
+        // lowerBound = 3.05、upperBound = 2.95，guard 塌缩成只允许 s == 3.05，leftTail = 0.95
+        // 生成收缩窗，右半段被改成 [3.05, 3) 负长遭丢弃。任意 s → nil；带关键帧的文档经调用方
+        // `?? $0` 原样（右半段仍在、窗内关键帧未被波纹）。
+        let split = EditDocument(clips: [EditClip(sourceStart: 3, sourceEnd: 4, reversed: true),
+                                         EditClip(sourceStart: 0, sourceEnd: 3, reversed: true)],
+                                 zoomSegments: [],
+                                 keyframes: [EditKeyframe(outputTime: 0.5, volume: 0.3),
+                                             EditKeyframe(outputTime: 2, volume: 0.9)])
+        let samples: [TimeInterval] = [0, 1, 2, 2.95, 3, 3.05, 3.5, 4]
+        for s in samples {
+            XCTAssertNil(split.movingSeam(at: 1, toSourceTime: s), "s = \(s)：倒放内缝 → nil")
+        }
+        let untouched = split.movingSeam(at: 1, toSourceTime: 3.05) ?? split // 调用方 moveSeam 的 `?? $0`
+        XCTAssertEqual(untouched, split, "调用方经 ?? $0 文档原样")
+        XCTAssertEqual(untouched.clips.count, 2, "右半段未被删")
+        XCTAssertEqual(untouched.keyframes, split.keyframes, "窗内关键帧未被波纹")
     }
 
     // MARK: 波纹统一（Task 5：插入/裁剪关键帧平移助手）
@@ -764,6 +821,7 @@ final class ClipEditModelTests: XCTestCase {
         // 无效编辑：片尾接缝移到它已在的位置 → 文档不变 → 不入栈、不清 redo、不重写草稿
         let tail = model.clips[0].sourceEnd
         let mtimeBefore = draftMtime()
+        XCTAssertNotNil(mtimeBefore, "草稿应已落盘（loadMediaInfo/undo 皆存过）——缺失要让 mtime 比较响亮失败而非 nil == nil 空过")
         model.moveSeam(at: 1, toSourceTime: tail)
         XCTAssertEqual(model.clips.count, 1)
         XCTAssertTrue(model.canRedo, "无变化编辑不清 redo")
@@ -775,6 +833,7 @@ final class ClipEditModelTests: XCTestCase {
         model.addSegment(at: 0.5)
         XCTAssertEqual(model.segments.count, 1)
         let mtimeBeforeDropped = draftMtime()
+        XCTAssertNotNil(mtimeBeforeDropped, "草稿应已落盘（首次 addSegment 存过）")
         model.addSegment(at: 0.5)
         XCTAssertEqual(model.segments.count, 1)
         XCTAssertEqual(draftMtime(), mtimeBeforeDropped, "被丢弃的 addSegment 不重写草稿")
@@ -1447,8 +1506,10 @@ final class ReversedClipAddressingTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(trimmedRightLate.clipsDocument.sourceTime(forOutputTime: 2.99)), 1.01, accuracy: 1e-9)
 
         // 接缝处寻址归所在 clip：倒放片段内删输出 [1,2) → `[3,4)` + `[0,2)`，播放头停在接缝 1.0
-        //（后段起点、源 2）→ 向左裁剪「已播放」= 0 → 不动作（不得把刀口错认成前段末端源 3
-        // 而把后段扩成 [0,3)、找回已删素材）
+        //（循环按半开区间定位到后段、其起点源 2）→ 向左裁剪「已播放」= 0 → 不动作。
+        // clipAddress 以所在 clip 单独成文求映射，是为保证下标与源时间同属一个片段、与逐片段
+        // 公式的既有语义一致（全文档映射按钉测口径把接缝归前段、返回前段末端源 3；此处因
+        // 被裁源长守卫同样空操作，但下标/源时间不同属一片段在别的接缝上会错位）。
         let atSeam = try await makeReversedModel()
         atSeam.cutOutputRange(lower: 1, upper: 2)
         XCTAssertEqual(atSeam.clips.count, 2)
