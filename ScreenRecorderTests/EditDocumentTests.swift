@@ -1763,3 +1763,359 @@ final class TransformKeyframeModelTests: XCTestCase {
                        "打帧前后 @2 所见不变")
     }
 }
+
+/// 定格 / 倒放开关 / 定格时长 / 导出片段子文档——文档级纯函数钉测（Task 10b）：
+/// `freezing(atOutputTime:duration:)` 四种落位（中间拆分 / 片首 / 片尾 / 成片末尾边界，含倒放
+/// 镜像）、`settingFrozenDuration` 关键帧窗口钳制 + 窗后平移、`togglingReversed`、
+/// `subDocument(forClipAt:)` 关键帧重锚 + zoom 段留源轴。
+final class FreezeReverseDocumentTests: XCTestCase {
+    /// 单片段 [0,10) + 关键帧 @4/@5/@7 的文档（test 1 夹具）。
+    private func singleClipDocument() -> EditDocument {
+        EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 10)], zoomSegments: [],
+                     keyframes: [EditKeyframe(outputTime: 4, volume: 0.4),
+                                 EditKeyframe(outputTime: 5, volume: 0.5),
+                                 EditKeyframe(outputTime: 7, volume: 0.7)])
+    }
+
+    /// 中间情形（Task 10b #1）：在 5 定格 3s → 片段一分为二、定格插在两半之间（下标 1）；
+    /// 插入点右侧关键帧 +3（@5 → 8、@7 → 10），@4 不动；成片 13s；定格窗 [5,8) 恒源 5。
+    func testFreezeInMiddleOfClipSplitsInsertsAndShiftsKeyframes() throws {
+        let document = singleClipDocument()
+        let result = try XCTUnwrap(document.freezing(atOutputTime: 5, duration: 3))
+        XCTAssertEqual(result.document.clips, [
+            EditClip(sourceStart: 0, sourceEnd: 5),
+            EditClip(sourceStart: 5, sourceEnd: 5, frozenDuration: 3),
+            EditClip(sourceStart: 5, sourceEnd: 10),
+        ], "两半与定格点仅相接——validate 不判重叠、顺序 = 时间线顺序")
+        XCTAssertEqual(result.frozenIndex, 1)
+        XCTAssertEqual(result.document.outputDuration, 13, accuracy: 1e-9)
+        let mapped = result.document
+        XCTAssertEqual(try XCTUnwrap(mapped.sourceTime(forOutputTime: 6)), 5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(mapped.sourceTime(forOutputTime: 7.99)), 5, accuracy: 1e-9)
+        // 8 恰在定格窗终点：全文档映射对前段用 `<=`、返回定格的 5；后段起点源也是 5——两种归属值相同
+        XCTAssertEqual(try XCTUnwrap(mapped.sourceTime(forOutputTime: 8)), 5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(mapped.sourceTime(forOutputTime: 8.5)), 5.5, accuracy: 1e-9)
+        XCTAssertEqual(mapped.keyframes.map(\.outputTime), [4, 8, 10])
+        XCTAssertEqual(mapped.keyframes.map(\.volume), [0.4, 0.5, 0.7], "整帧保留——平移只改 outputTime")
+        XCTAssertEqual(document.clips.count, 1, "纯函数：原文档不变")
+    }
+
+    /// 片首 / 片尾 / 成片末尾边界（Task 10b #2）：三处都不拆分，原片段完整保留；冻结点 = 片段
+    /// **边界值**（输出起点 ↔ sourceStart、输出终点 ↔ sourceEnd），不是播放头处的源时间。
+    func testFreezeAtClipStartEndAndTailDoesNotSplit() throws {
+        let clip = EditClip(sourceStart: 0, sourceEnd: 10)
+        let document = EditDocument(clips: [clip], zoomSegments: [])
+        let frozen = EditClip(sourceStart: 10, sourceEnd: 10, frozenDuration: 3)
+
+        // t = 0 → 定格在最前（下标 0），冻结点 = 0
+        let front = try XCTUnwrap(document.freezing(atOutputTime: 0, duration: 3))
+        XCTAssertEqual(front.frozenIndex, 0)
+        XCTAssertEqual(front.document.clips, [EditClip(sourceStart: 0, sourceEnd: 0, frozenDuration: 3), clip],
+                       "定格插在最前，原片段完整保留")
+        XCTAssertEqual(front.document.clips[front.frozenIndex].sourceStart, 0, accuracy: 1e-9)
+
+        // t = 9.99 → 定格在原片段之后、不拆分，冻结点 = 片段终点 10（不是 9.99）
+        let back = try XCTUnwrap(document.freezing(atOutputTime: 9.99, duration: 3))
+        XCTAssertEqual(back.frozenIndex, 1)
+        XCTAssertEqual(back.document.clips, [clip, frozen], "原片段完整保留，定格插在之后")
+        XCTAssertEqual(back.document.clips[back.frozenIndex].sourceStart, 10, accuracy: 1e-9)
+
+        // t = 10（成片末尾边界）→ 追加到末尾，冻结点 = 10
+        let tail = try XCTUnwrap(document.freezing(atOutputTime: 10, duration: 3))
+        XCTAssertEqual(tail.frozenIndex, 1)
+        XCTAssertEqual(tail.document.clips, [clip, frozen])
+        XCTAssertEqual(tail.document.clips[tail.frozenIndex].sourceStart, 10, accuracy: 1e-9)
+
+        for result in [front, back, tail] {
+            XCTAssertEqual(result.document.clips.count, 2)
+            XCTAssertEqual(result.document.outputDuration, 13, accuracy: 1e-9)
+            XCTAssertEqual(result.document.clips[result.frozenIndex].frozenDuration, 3)
+        }
+    }
+
+    /// 倒放片段边界（Task 10b #2b）：输出起点 ↔ sourceEnd、输出终点 ↔ sourceStart（镜像）——
+    /// 冻结点仍须恰为片段边界值，否则零长区间落进 [0,4) 内部被 validate 判重叠丢弃。
+    func testFreezeAtReversedClipBoundariesUsesMirroredBoundarySource() throws {
+        let clip = EditClip(sourceStart: 0, sourceEnd: 4, reversed: true)
+        let document = EditDocument(clips: [clip], zoomSegments: [])
+
+        // t = 0 → 定格在最前，冻结点 = 倒放段输出起点对应的源 = sourceEnd = 4
+        let front = try XCTUnwrap(document.freezing(atOutputTime: 0, duration: 3))
+        XCTAssertEqual(front.document.clips, [EditClip(sourceStart: 4, sourceEnd: 4, frozenDuration: 3), clip],
+                       "倒放段首定格：冻结源 4，原片段完整保留")
+        XCTAssertEqual(front.frozenIndex, 0)
+
+        // t = 3.99 → 定格在原片段之后，冻结点 = 倒放段输出终点对应的源 = sourceStart = 0
+        let back = try XCTUnwrap(document.freezing(atOutputTime: 3.99, duration: 3))
+        XCTAssertEqual(back.document.clips, [clip, EditClip(sourceStart: 0, sourceEnd: 0, frozenDuration: 3)],
+                       "倒放段尾定格：冻结源 0，原片段完整保留")
+        XCTAssertEqual(back.frozenIndex, 1)
+    }
+
+    /// 倒放片段内定格（Task 10b #3）：输出 1（源 3）处定格 2s → 前半播源尾部 [3,4)、后半播
+    /// [0,3)（都继承 reversed，数组顺序 = 时间线顺序），定格插在两半之间。
+    func testFreezeInsideReversedClipKeepsPlaybackOrder() throws {
+        let document = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 4, reversed: true)], zoomSegments: [])
+        let result = try XCTUnwrap(document.freezing(atOutputTime: 1, duration: 2))
+        XCTAssertEqual(result.document.clips, [
+            EditClip(sourceStart: 3, sourceEnd: 4, reversed: true),
+            EditClip(sourceStart: 3, sourceEnd: 3, frozenDuration: 2),
+            EditClip(sourceStart: 0, sourceEnd: 3, reversed: true),
+        ])
+        XCTAssertEqual(result.frozenIndex, 1)
+        XCTAssertEqual(result.document.outputDuration, 6, accuracy: 1e-9)
+        let mapped = result.document
+        XCTAssertEqual(try XCTUnwrap(mapped.sourceTime(forOutputTime: 0)), 4, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(mapped.sourceTime(forOutputTime: 0.99)), 3.01, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(mapped.sourceTime(forOutputTime: 1)), 3, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(mapped.sourceTime(forOutputTime: 2.99)), 3, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(mapped.sourceTime(forOutputTime: 3)), 3, accuracy: 1e-9, "后半起点源 3——接缝连续")
+    }
+
+    /// 无操作落位（Task 10b #4）：空文档 / t 越界或非有限 / 时长非有限 / 播放头落在定格段内 → nil。
+    func testFreezeIsNoOpOutsideClipsOrInsideFrozen() {
+        XCTAssertNil(EditDocument.empty.freezing(atOutputTime: 0, duration: 3), "空文档")
+        XCTAssertNil(EditDocument.empty.freezing(atOutputTime: 1, duration: 3), "空文档 + 任意 t")
+        let document = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2)], zoomSegments: [])
+        XCTAssertNil(document.freezing(atOutputTime: -0.01, duration: 3), "t < 0")
+        XCTAssertNil(document.freezing(atOutputTime: 2.01, duration: 3), "t > outputDuration")
+        XCTAssertNil(document.freezing(atOutputTime: .nan, duration: 3), "t 非有限")
+        XCTAssertNil(document.freezing(atOutputTime: .infinity, duration: 3), "t 非有限")
+        XCTAssertNil(document.freezing(atOutputTime: 1, duration: .nan), "时长非有限")
+        // 播放头在定格段内（含段首——先判「该处已是定格」再判片首 0.05 落位）
+        let withFrozen = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                                              EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 1),
+                                              EditClip(sourceStart: 1, sourceEnd: 2)], zoomSegments: [])
+        for t in [1.0, 1.5, 1.99] {
+            XCTAssertNil(withFrozen.freezing(atOutputTime: t, duration: 3), "播放头在定格段内 t=\(t)")
+        }
+        // 定格段之后的普通段仍可定格（紧邻定格段的首边界：冻结点 = 边界值，与定格段零长区间仅相接）
+        let afterFrozen = withFrozen.freezing(atOutputTime: 2.0, duration: 3)
+        XCTAssertEqual(afterFrozen?.frozenIndex, 2)
+        XCTAssertEqual(afterFrozen?.document.clips.count, 4, "与定格段仅相接的零长区间不被判重叠")
+    }
+
+    /// 时长钳 0.5…10（Task 10b #5）：冻结与改时长同一区间。
+    func testFreezeDurationClamped() throws {
+        let document = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2)], zoomSegments: [])
+        let long = try XCTUnwrap(document.freezing(atOutputTime: 1, duration: 30))
+        XCTAssertEqual(long.document.clips[long.frozenIndex].frozenDuration, 10)
+        XCTAssertEqual(long.document.outputDuration, 12, accuracy: 1e-9)
+        let short = try XCTUnwrap(document.freezing(atOutputTime: 1, duration: 0.01))
+        XCTAssertEqual(short.document.clips[short.frozenIndex].frozenDuration, 0.5)
+        XCTAssertEqual(short.document.outputDuration, 2.5, accuracy: 1e-9)
+        // 改时长同一区间
+        XCTAssertEqual(long.document.settingFrozenDuration(at: long.frozenIndex, duration: 100)
+            .clips[long.frozenIndex].frozenDuration, 10)
+        XCTAssertEqual(long.document.settingFrozenDuration(at: long.frozenIndex, duration: 0)
+            .clips[long.frozenIndex].frozenDuration, 0.5)
+    }
+
+    /// 改定格时长（Task 10b #6）：`[0,5)` + frozen(5, 3s) + `[5,10)`，3s → 1s：定格窗口 [5,8) → [5,6)；
+    /// 窗前 @4 不动、窗内 @6 钳到新终点 6、窗后 @8.5 → 6.5、@9 → 7（Δ = −2）；成片 11s。
+    func testSetFrozenDurationShiftsFollowingKeyframes() throws {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 5),
+                    EditClip(sourceStart: 5, sourceEnd: 5, frozenDuration: 3),
+                    EditClip(sourceStart: 5, sourceEnd: 10)],
+            zoomSegments: [],
+            keyframes: [EditKeyframe(outputTime: 4, volume: 0.4),
+                        EditKeyframe(outputTime: 6, volume: 0.6),
+                        EditKeyframe(outputTime: 8.5, volume: 0.85),
+                        EditKeyframe(outputTime: 9, volume: 0.9)])
+        let shrunk = document.settingFrozenDuration(at: 1, duration: 1)
+        XCTAssertEqual(shrunk.clips[1].frozenDuration, 1)
+        XCTAssertEqual(shrunk.outputDuration, 11, accuracy: 1e-9)
+        XCTAssertEqual(shrunk.keyframes.map(\.outputTime), [4, 6, 6.5, 7])
+        XCTAssertEqual(shrunk.keyframes.map(\.volume), [0.4, 0.6, 0.85, 0.9], "整帧保留")
+        XCTAssertEqual(document.clips[1].frozenDuration, 3, "纯函数：原文档不变")
+        // 放大（3s → 4s）：窗内帧偏移不动（@6 仍 6），窗后帧 +1（@8.5 → 9.5、@9 → 10）；成片 14s
+        let grown = document.settingFrozenDuration(at: 1, duration: 4)
+        XCTAssertEqual(grown.clips[1].frozenDuration, 4)
+        XCTAssertEqual(grown.keyframes.map(\.outputTime), [4, 6, 9.5, 10])
+        XCTAssertEqual(grown.outputDuration, 14, accuracy: 1e-9)
+    }
+
+    /// 改时长无操作（Task 10b #7）：下标越界 / 非定格段 / 时长非有限 → 原文档。
+    func testSetFrozenDurationNoOpForNonFrozenOrOutOfRange() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 5),
+                    EditClip(sourceStart: 5, sourceEnd: 5, frozenDuration: 3)],
+            zoomSegments: [], keyframes: [EditKeyframe(outputTime: 6, volume: 0.6)])
+        XCTAssertEqual(document.settingFrozenDuration(at: -1, duration: 1), document, "下标越界")
+        XCTAssertEqual(document.settingFrozenDuration(at: 2, duration: 1), document, "下标越界")
+        XCTAssertEqual(document.settingFrozenDuration(at: 0, duration: 1), document, "非定格段")
+        XCTAssertEqual(document.settingFrozenDuration(at: 1, duration: .nan), document, "时长非有限")
+        XCTAssertNotEqual(document.settingFrozenDuration(at: 1, duration: 1), document, "定格段合法改动")
+    }
+
+    /// 倒放开关（Task 10b #8）：翻转两次回到原文档；定格段与越界下标 → 原文档；与倒放段相邻的
+    /// 转场由 validate 剔除（Task 7 裁定）。
+    func testTogglingReversedTwiceRestoresAndSkipsFrozen() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 5),
+                    EditClip(sourceStart: 5, sourceEnd: 5, frozenDuration: 1),
+                    EditClip(sourceStart: 5, sourceEnd: 10)],
+            zoomSegments: [], keyframes: [EditKeyframe(outputTime: 2, volume: 0.5)])
+        let toggled = document.togglingReversed(at: 0)
+        XCTAssertTrue(toggled.clips[0].reversed)
+        XCTAssertFalse(toggled.clips[2].reversed, "只翻转目标片段")
+        XCTAssertEqual(toggled.outputDuration, document.outputDuration, accuracy: 1e-9)
+        XCTAssertEqual(toggled.keyframes, document.keyframes, "成品轴关键帧不动")
+        XCTAssertEqual(toggled.togglingReversed(at: 0), document, "翻转两次回到原文档")
+        XCTAssertEqual(document.togglingReversed(at: 2).togglingReversed(at: 2), document)
+        // 定格段 / 越界 → 原文档
+        XCTAssertEqual(document.togglingReversed(at: 1), document, "定格段不参与倒放")
+        XCTAssertEqual(document.togglingReversed(at: -1), document)
+        XCTAssertEqual(document.togglingReversed(at: 3), document)
+        // 与倒放段相邻的转场被剔除（保持，不另处理）
+        let withTransition = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 5), EditClip(sourceStart: 5, sourceEnd: 10)],
+            zoomSegments: [], transitions: [1: EditTransition(kind: .black)])
+        XCTAssertEqual(withTransition.transitions.count, 1)
+        XCTAssertTrue(withTransition.togglingReversed(at: 0).transitions.isEmpty, "与倒放段相邻的转场剔除")
+    }
+
+    /// 导出片段子文档（Task 10b #9）：三片段 `[0,2) [2,4) [4,6)` 取下标 1 → 源区间不变、关键帧取窗口
+    /// [2,4) 内的帧重锚 −2（@2 → 0、@3 → 1、@4 在窗口终点上不取）、zoom 段**不平移**留源轴、
+    /// 转场清空、其余文档级字段原样；越界 → `EditDocument.empty`。
+    func testSubDocumentReanchorsKeyframesAndKeepsZoomSegmentsOnSourceAxis() {
+        let zoom = ZoomSegment(start: 2.5, end: 3.5, level: ZoomSegment.levels[1],
+                               center: CGPoint(x: 0.5, y: 0.5))
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 2, sourceEnd: 4),
+                    EditClip(sourceStart: 4, sourceEnd: 6)],
+            zoomSegments: [zoom],
+            sourceVolume: 0.7,
+            keyframes: [EditKeyframe(outputTime: 2, volume: 0.2),
+                        EditKeyframe(outputTime: 3, scale: 1.5),
+                        EditKeyframe(outputTime: 4, volume: 0.4)],
+            transitions: [1: EditTransition(kind: .black), 2: EditTransition(kind: .crossfade)],
+            transform: EditTransform(scale: 1.2, rotationDegrees: 10),
+            adjust: EditAdjust(brightness: 0.1),
+            blendMode: .screen,
+            voiceover: EditVoiceover(fileName: "配音.m4a", volume: 0.8))
+        XCTAssertEqual(document.transitions.count, 2, "夹具：缝转场在位")
+
+        let sub = document.subDocument(forClipAt: 1)
+        XCTAssertEqual(sub.clips, [EditClip(sourceStart: 2, sourceEnd: 4)], "源区间不变")
+        XCTAssertEqual(sub.outputDuration, 2, accuracy: 1e-9)
+        XCTAssertEqual(sub.keyframes.map(\.outputTime), [0, 1], "@2 → 0、@3 → 1、@4 在窗口终点上不取")
+        XCTAssertEqual(sub.keyframes.map(\.volume), [0.2, nil], "整帧保留")
+        XCTAssertEqual(sub.keyframes.map(\.scale), [nil, 1.5])
+        XCTAssertEqual(sub.zoomSegments, [zoom], "zoom 段原样保留、不平移（恒定义在源时间轴）")
+        XCTAssertEqual(sub.zoomSegments.first?.start, 2.5)
+        XCTAssertTrue(sub.transitions.isEmpty)
+        XCTAssertEqual(sub.blendMode, .screen)
+        XCTAssertEqual(sub.transform, EditTransform(scale: 1.2, rotationDegrees: 10))
+        XCTAssertEqual(sub.adjust, EditAdjust(brightness: 0.1))
+        XCTAssertEqual(sub.sourceVolume, 0.7, accuracy: 1e-9)
+        XCTAssertEqual(sub.voiceover, EditVoiceover(fileName: "配音.m4a", volume: 0.8))
+        XCTAssertEqual(document.subDocument(forClipAt: -1), EditDocument.empty, "越界 → empty")
+        XCTAssertEqual(document.subDocument(forClipAt: 3), EditDocument.empty, "越界 → empty")
+        // 首片段窗口 [0,2)：@2 在终点上不取；末片段窗口 [4,6)：@4 → 0
+        XCTAssertEqual(document.subDocument(forClipAt: 0).keyframes.map(\.outputTime), [])
+        XCTAssertEqual(document.subDocument(forClipAt: 2).keyframes.map(\.outputTime), [0])
+    }
+}
+
+/// 定格 / 倒放模型接线钉测（Task 10b）：`freezeAtPlayhead` 选中定格片段且一次 undo 回退、
+/// `toggleReversedAtPlayhead` 选中优先/播放头兜底、空文档三操作均无操作。
+@MainActor
+final class FreezeReverseModelTests: XCTestCase {
+    /// 单片段夹具模型（缺省 1s；中点定格/分割需显式传够长的 `seconds`——seek 越界会被钳到片尾）。
+    /// 目录清理挂 teardown（模型存续期间 mp4 须在）。
+    private func makeModel(seconds: TimeInterval = 1) async throws -> ZoomEditorModel {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FreezeReverseModel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("定格倒放夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: seconds)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.clips.count, 1, "夹具起点：单片段全程")
+        return model
+    }
+
+    /// 播放头处定格（Task 10b #10）：seek 到中点定格 → 一分为二 + 定格在中间（3 段），选中指向
+    /// 定格片段；一次 undo 回到 1 段。
+    func testFreezeAtPlayheadSelectsFrozenClipAndIsUndoable() async throws {
+        let model = try await makeModel(seconds: 2)
+        let sourceDuration = model.sourceDuration
+        let midpoint = model.outputDuration / 2
+        model.seek(to: midpoint)
+        model.freezeAtPlayhead()
+        XCTAssertEqual(model.clips.count, 3, "片段一分为二 + 定格插在中间")
+        XCTAssertEqual(model.selectedClipIndex, 1, "选中定格片段")
+        XCTAssertEqual(model.clips[1].frozenDuration, 3, "缺省 3s")
+        XCTAssertEqual(model.clips[1].sourceStart, model.clips[0].sourceEnd, accuracy: 1e-9, "冻结点 = 前半终点")
+        XCTAssertEqual(model.clips[2].sourceStart, model.clips[1].sourceStart, accuracy: 1e-9, "冻结点 = 后半起点")
+        XCTAssertFalse(model.clips[1].reversed)
+        XCTAssertEqual(model.outputDuration, sourceDuration + 3, accuracy: 1e-6)
+        XCTAssertTrue(model.canUndo, "模型层一次写入 = 一条撤销记录")
+        model.undo()
+        XCTAssertEqual(model.clips.count, 1, "一次 undo 回到 1 段")
+        XCTAssertEqual(model.outputDuration, sourceDuration, accuracy: 1e-6)
+        XCTAssertNil(model.selectedClipIndex, "undo 清选中")
+        // 自定义时长经参数透传
+        model.seek(to: midpoint)
+        model.freezeAtPlayhead(duration: 1)
+        XCTAssertEqual(model.clips.count, 3)
+        XCTAssertEqual(model.clips[1].frozenDuration, 1)
+    }
+
+    /// 倒放开关目标（Task 10b #11）：未选中 → 翻转播放头所在片段；选中 → 翻转选中片段；
+    /// 两次翻转还原。
+    func testToggleReversedUsesSelectedClipElsePlayheadClip() async throws {
+        let model = try await makeModel(seconds: 4)
+        model.seek(to: 2)
+        model.splitAtPlayhead()
+        XCTAssertEqual(model.clips, [EditClip(sourceStart: 0, sourceEnd: 2),
+                                     EditClip(sourceStart: 2, sourceEnd: 4)])
+        let original = model.clips
+        let rightReversed = [original[0], EditClip(sourceStart: 2, sourceEnd: 4, reversed: true)]
+        let leftReversed = [EditClip(sourceStart: 0, sourceEnd: 2, reversed: true), original[1]]
+
+        // 未选中：播放头停在接缝 2（半开区间归右段）→ 翻转右段
+        model.toggleReversedAtPlayhead()
+        XCTAssertEqual(model.clips, rightReversed, "未选中 → 翻转播放头所在片段")
+        model.toggleReversedAtPlayhead()
+        XCTAssertEqual(model.clips, original, "两次翻转还原")
+
+        // 选中左段（播放头仍在右段）→ 翻转选中片段
+        model.selectedClipIndex = 0
+        model.toggleReversedAtPlayhead()
+        XCTAssertEqual(model.clips, leftReversed, "选中 → 翻转选中片段")
+        XCTAssertEqual(model.selectedClipIndex, 0, "翻转不清选中")
+        model.toggleReversedAtPlayhead()
+        XCTAssertEqual(model.clips, original, "两次翻转还原")
+
+        // 过期选中下标 → 回落播放头所在片段
+        model.selectedClipIndex = 7
+        model.toggleReversedAtPlayhead()
+        XCTAssertEqual(model.clips, rightReversed, "过期选中 → 播放头所在片段")
+    }
+
+    /// 空文档（Task 10b #12）：经公共闸把全部片段删空后，三操作均不崩、仍为空，且不压撤销栈。
+    func testClipOpsNoOpOnEmptyDocument() async throws {
+        let model = try await makeModel()
+        model.cutOutputRange(lower: 0, upper: model.outputDuration)
+        XCTAssertTrue(model.clips.isEmpty)
+        XCTAssertEqual(model.outputDuration, 0, accuracy: 1e-9)
+        XCTAssertTrue(model.canUndo, "删空是一次真实编辑")
+        model.freezeAtPlayhead()
+        model.toggleReversedAtPlayhead()
+        model.setFrozenDuration(at: 0, duration: 1)
+        XCTAssertTrue(model.clips.isEmpty, "空文档上三操作均无操作")
+        XCTAssertNil(model.selectedClipIndex)
+        XCTAssertEqual(model.outputDuration, 0, accuracy: 1e-9)
+        model.undo()
+        XCTAssertEqual(model.clips.count, 1, "无操作不入撤销栈——一次 undo 直接回到删空前")
+    }
+}

@@ -892,6 +892,38 @@ final class ZoomEditorModel: ObservableObject {
         selectedClipIndex = nil
     }
 
+    // MARK: 定格 / 倒放（Task 10b 模型接线；工具栏接线归 Task 14）
+
+    /// 播放头处定格（剪映「定格」）：冻结播放头处源画面 duration 秒（缺省 3s），波纹插入；成功后
+    /// 选中定格片段。播放头越界 / 落在定格段内 → 文档函数 nil → 无操作（写入口去重，不压撤销栈）。
+    func freezeAtPlayhead(duration: TimeInterval = 3) {
+        let t = playhead
+        var frozenIndex: Int?
+        applyClipEdit { document in
+            guard let result = document.freezing(atOutputTime: t, duration: duration) else { return }
+            document = result.document
+            frozenIndex = result.frozenIndex
+        }
+        if let frozenIndex {
+            selectedClipIndex = frozenIndex
+            clampSelections()
+        }
+    }
+
+    /// 改第 index 个定格段的时长（钳 0.5…10；越界 / 非定格段 → 文档不变 → 写入口去重）。
+    func setFrozenDuration(at index: Int, duration: TimeInterval) {
+        applyClipEdit { $0 = $0.settingFrozenDuration(at: index, duration: duration) }
+    }
+
+    /// 倒放开关（剪映「倒放」）：目标 = 有效选中片段，否则播放头所在片段（接缝处归右段）；
+    /// 没有（空文档 / 播放头越界）→ 不操作。
+    func toggleReversedAtPlayhead() {
+        let target = selectedClipIndex.flatMap { clips.indices.contains($0) ? $0 : nil }
+            ?? clipIndex(atOutputTime: playhead)
+        guard let target else { return }
+        applyClipEdit { $0 = $0.togglingReversed(at: target) }
+    }
+
     /// 配乐 URL 解析（书签 → 可访问 URL；渲染/混音期间保持访问，由调用方 stop）。
     func resolveMusicAccess() -> (url: URL, stop: () -> Void)? {
         guard let music = backgroundMusic else { return nil }

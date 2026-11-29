@@ -808,6 +808,150 @@ struct EditDocument: Codable, Equatable {
             blendMode: blendMode, voiceover: voiceover))
     }
 
+    // MARK: 定格 / 倒放 / 子文档（Task 10b：文档级纯函数，工具栏接线归 Task 14、导出片段归 10c）
+
+    /// 定格时长合法区间（秒；冻结与改时长同一区间）。
+    static let frozenDurationRange: ClosedRange<TimeInterval> = 0.5...10
+
+    /// 播放头处定格（剪映「定格」）：在成品时间 t 冻结该处源画面 `duration` 秒，波纹插入成品轴
+    ///（插入经 `insertingClip`：插入点右侧关键帧右移 + 转场下标重排）。落位三种：
+    /// - 成片末尾边界（t == outputDuration）→ 不拆分，追加到末尾，冻结点 = 末片段**输出终点**
+    ///   对应的源时间；
+    /// - 片段首/尾 0.05s 内 → 不拆分，插在片段前/后，冻结点 = 片段**输出起点 / 终点**对应的
+    ///   源时间（正向 sourceStart / sourceEnd，倒放相反）。⚠️ 必须恰为片段边界值、不能用播放头处
+    ///   源时间：validate 对落在已保留片段**内部**的零长区间判重叠——插在后面会被静默丢弃，
+    ///   插在前面会让原片段（保留先者）被丢掉；
+    /// - 其余 → 与 `splitAtPlayhead` 同口径把片段一分为二（倒放 before = [切点, sourceEnd)、
+    ///   after = [sourceStart, 切点)，两半都继承 reversed），定格插在两半之间，冻结点 = 播放头处
+    ///   源时间（倒放取镜像）；两半源长须 ≥ 最短约束，否则 nil（同分割闸）。
+    /// 拆分与插入在**同一次文档变换**里完成（模型层一次写入 = 一条撤销记录）。时长钳 0.5…10。
+    /// 空文档 / t 越界或非有限 / 时长非有限 / 播放头落在定格段内 → nil。纯函数。
+    func freezing(atOutputTime t: TimeInterval, duration: TimeInterval) -> (document: EditDocument, frozenIndex: Int)? {
+        guard !clips.isEmpty, t.isFinite, t >= 0, t <= outputDuration, duration.isFinite else { return nil }
+        let frozen = min(max(duration, Self.frozenDurationRange.lowerBound), Self.frozenDurationRange.upperBound)
+        // 成片末尾边界：追加到末尾，冻结点 = 末片段输出终点对应的源时间（定格段恒 sourceStart）
+        if t == outputDuration, let last = clips.last {
+            return insertingFrozen(last.reversed ? last.sourceStart : last.sourceEnd,
+                                   duration: frozen, at: clips.count)
+        }
+        var outputCursor: TimeInterval = 0
+        for (index, clip) in clips.enumerated() {
+            let start = outputCursor
+            let end = outputCursor + clip.displayDuration
+            outputCursor = end
+            guard t >= start, t < end else { continue } // 半开输出区间 [start, end)
+            guard clip.frozenDuration == nil else { return nil } // 该处已是定格
+            if t - start < 0.05 { // 含 t == start：插在片段前，冻结点 = 输出起点对应的源时间
+                return insertingFrozen(clip.reversed ? clip.sourceEnd : clip.sourceStart,
+                                       duration: frozen, at: index)
+            }
+            if end - t < 0.05 { // 插在片段后，冻结点 = 输出终点对应的源时间
+                return insertingFrozen(clip.reversed ? clip.sourceStart : clip.sourceEnd,
+                                       duration: frozen, at: index + 1)
+            }
+            // 中间：一分为二，刀口 = 播放头处源时间（倒放镜像）
+            let sourceCut = clip.reversed
+                ? clip.sourceEnd - (t - start) * clip.speed
+                : clip.sourceStart + (t - start) * clip.speed
+            guard sourceCut - clip.sourceStart >= Self.minimumClipSourceDuration,
+                  clip.sourceEnd - sourceCut >= Self.minimumClipSourceDuration else { return nil }
+            var split = self
+            var before = clip
+            var after = clip
+            if clip.reversed {
+                before.sourceStart = sourceCut // 前半播源尾部 [切点, sourceEnd)
+                after.sourceEnd = sourceCut   // 后半播 [sourceStart, 切点)
+            } else {
+                before.sourceEnd = sourceCut
+                after.sourceStart = sourceCut
+            }
+            split.clips[index] = before
+            split.clips.insert(after, at: index + 1)
+            // 拆分步转场下标先 +1（接缝 ≥ index+1 的右侧 clip 右移一位）——否则后续插入会把原挂
+            // 在「本片段 | 下一段」上的转场推到 frozen|after 接缝而被 validate 剔除
+            split.transitions = Dictionary(uniqueKeysWithValues: transitions.map { seam, transition in
+                (seam >= index + 1 ? seam + 1 : seam, transition)
+            })
+            return split.insertingFrozen(sourceCut, duration: frozen, at: index + 1)
+        }
+        return nil
+    }
+
+    /// 定格段插入（`freezing` 内部）：冻结点 s、时长 d，挂下标 index，经 `insertingClip` 波纹。
+    /// 返回前确认定格段存活在预期下标（构造上不会落进其它片段内部；防御性兜底——被 validate
+    /// 丢弃时返回 nil 而非错位下标）。纯函数。
+    private func insertingFrozen(_ s: TimeInterval, duration: TimeInterval,
+                                 at index: Int) -> (document: EditDocument, frozenIndex: Int)? {
+        let document = insertingClip(
+            EditClip(sourceStart: s, sourceEnd: s, frozenDuration: duration), at: index)
+        guard document.clips.indices.contains(index), document.clips[index].frozenDuration != nil else { return nil }
+        return (document, index)
+    }
+
+    /// 改定格时长（剪映定格段时长面板）：下标越界 / 非定格段 / 时长非有限 → 原文档；时长钳 0.5…10。
+    /// 关键帧（Task 5 成品轴波纹口径）：定格窗口 [start, oldEnd) 内的帧保持相对 start 的偏移
+    ///（起点不动 → 时间不动）并钳到不超过 newEnd；窗口之后（outputTime >= oldEnd）的帧平移
+    /// Δ = new − old（`keyframesShifted(after:by:)` 的静态核心——只对窗后帧生效：窗内帧钳后
+    /// ≤ newEnd < oldEnd、窗前帧 < start，均低于 anchor）。纯函数。
+    func settingFrozenDuration(at index: Int, duration: TimeInterval) -> EditDocument {
+        guard clips.indices.contains(index), let old = clips[index].frozenDuration,
+              duration.isFinite else { return self }
+        let new = min(max(duration, Self.frozenDurationRange.lowerBound), Self.frozenDurationRange.upperBound)
+        var newClips = clips
+        newClips[index].frozenDuration = new
+        let start = clips.prefix(index).reduce(0) { $0 + $1.displayDuration }
+        let oldEnd = start + old
+        let newEnd = start + new
+        let clamped = keyframes.map { frame -> EditKeyframe in
+            guard frame.outputTime >= start, frame.outputTime < oldEnd else { return frame }
+            var kept = frame
+            kept.outputTime = min(kept.outputTime, newEnd)
+            return kept
+        }
+        return EditDocument.validate(EditDocument(
+            clips: newClips, zoomSegments: zoomSegments,
+            sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
+            keyframes: Self.shiftedKeyframes(clamped, after: oldEnd, by: new - old),
+            transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, voiceover: voiceover))
+    }
+
+    /// 倒放开关（剪映「倒放」）：翻转第 index 个片段的 reversed；下标越界 / 定格段 → 原文档。
+    /// 与定格/倒放相邻的转场由 validate 剔除（Task 7 裁定，不另处理）。纯函数。
+    func togglingReversed(at index: Int) -> EditDocument {
+        guard clips.indices.contains(index), clips[index].frozenDuration == nil else { return self }
+        var newClips = clips
+        newClips[index].reversed.toggle()
+        return EditDocument.validate(EditDocument(
+            clips: newClips, zoomSegments: zoomSegments,
+            sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
+            keyframes: keyframes, transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, voiceover: voiceover))
+    }
+
+    /// 导出片段子文档（Task 10c 消费）：clips = [该片段]（**源区间不变**）；关键帧取该片段输出
+    /// 窗口 [start, end) 内的帧并重锚为 outputTime − start（窗口终点上的帧不取）；zoomSegments
+    /// **原样保留、不平移**（zoom 段恒定义在源时间轴，渲染逐源帧查找——不相交的段不会触发；
+    /// 平移 −sourceStart 反而让导出片段里的缩放段错位）；transitions 清空；其余文档级字段
+    ///（sourceVolume / backgroundMusic / voiceover / transform / adjust / blendMode）原样带过去。
+    /// 下标越界 → `EditDocument.empty`。纯函数。
+    func subDocument(forClipAt index: Int) -> EditDocument {
+        guard clips.indices.contains(index) else { return .empty }
+        let start = clips.prefix(index).reduce(0) { $0 + $1.displayDuration }
+        let end = start + clips[index].displayDuration
+        let reanchored = keyframes.compactMap { frame -> EditKeyframe? in
+            guard frame.outputTime >= start, frame.outputTime < end else { return nil }
+            var reanchored = frame
+            reanchored.outputTime -= start
+            return reanchored
+        }
+        return EditDocument.validate(EditDocument(
+            clips: [clips[index]], zoomSegments: zoomSegments,
+            sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
+            keyframes: reanchored, transform: transform, adjust: adjust,
+            blendMode: blendMode, voiceover: voiceover))
+    }
+
     /// 成品时间的转场状态（纯函数）：命中窗口 → (kind, progress 0…1)；否则 nil。
     func transitionState(atOutputTime t: TimeInterval) -> (kind: EditTransition.Kind, progress: Double)? {
         guard !transitions.isEmpty else { return nil }
