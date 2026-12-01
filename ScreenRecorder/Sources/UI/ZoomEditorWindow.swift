@@ -1745,7 +1745,7 @@ struct ZoomEditorView: View {
                     Button {
                         model.alignTransform(horizontal: pair.0, vertical: pair.1)
                     } label: {
-                        Image(systemName: alignmentSymbol(horizontal: pair.0, vertical: pair.1))
+                        Image(systemName: ZoomInspectorSymbols.alignmentSymbol(horizontal: pair.0, vertical: pair.1))
                             .font(.caption)
                     }
                     .help("对齐")
@@ -1819,16 +1819,6 @@ struct ZoomEditorView: View {
             Text("调整作用于整条成片，导出时应用。")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
-        }
-    }
-
-    private func alignmentSymbol(horizontal: Int, vertical: Int) -> String {
-        switch (horizontal, vertical) {
-        case (-1, 0): return "arrow.left.to.line"
-        case (1, 0): return "arrow.right.to.line"
-        case (0, 1): return "arrow.up.to.line"
-        case (0, -1): return "arrow.down.to.line"
-        default: return "dot.squareshape.split.2x2"
         }
     }
 
