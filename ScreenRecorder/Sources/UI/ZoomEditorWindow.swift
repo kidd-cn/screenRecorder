@@ -124,8 +124,14 @@ final class ZoomEditorModel: ObservableObject {
     @Published var backgroundMusic: EditMusicTrack?
     /// 混合模式（normal = 原样；剪映 02.png「混合」；渲染接线后续任务）。
     @Published var blendMode: EditBlendMode = .normal
-    /// 配音槽（nil = 未配音；渲染混音后续任务；音量钳制归模型层闸）。
+    /// 配音槽（nil = 未配音；成品时间轴起点随槽携带——Task 11 Ruling L；音量钳制归模型层闸）。
     @Published var voiceover: EditVoiceover?
+    /// 配音录制中（Task 11；工具栏 🎤 按钮归 Task 14、音轨面板配音行归 Task 17）。
+    @Published private(set) var isRecordingVoiceover = false
+    /// 配音录制器（录制与落库；输入不监听、安全替换——Ruling N）。
+    private let voiceoverRecorder = VoiceoverRecorder()
+    /// 本次录制的起点（成品时间轴秒；start 时记播放头，stop 时随 EditVoiceover 落库——Ruling L）。
+    private var voiceoverRecordingStart: TimeInterval = 0
     /// 音量关键帧（成品时间轴；空 = 自动首尾淡入淡出；批次 4c-2）。
     @Published private(set) var keyframes: [EditKeyframe] = []
     /// 接缝转场（键 = 接缝下标；批次 4c-2）。
@@ -322,9 +328,11 @@ final class ZoomEditorModel: ObservableObject {
         }
     }
 
-    /// 关窗清理（窗口 opener 的 willClose 通知调用）：停播 + 摘除 periodic/边界观察器
+    /// 关窗清理（窗口 opener 的 willClose 通知调用）：录制中先停录（成片的录音保留并落草稿，
+    /// 过短的丢弃——不把引擎留在录制态）+ 停播 + 摘除 periodic/边界观察器
     ///（草稿已随每次编辑即时落盘，关窗无额外持久化动作）。
     func prepareForClose() {
+        if isRecordingVoiceover { stopVoiceoverRecording() }
         player.pause()
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
@@ -483,6 +491,69 @@ final class ZoomEditorModel: ObservableObject {
 
     func setMusicVolume(_ volume: Double) {
         applyClipEdit { $0.backgroundMusic?.volume = min(max(volume, 0), 1) }
+    }
+
+    // MARK: 配音（Task 11：录制跟随播放头——Ruling L；安全替换归录制器——Ruling N）
+
+    /// 开始录制配音：已在录制 / 无片段 → 不操作；麦克风权限被拒 → 不操作（记日志；提示文案归 Task 17）。
+    /// 播放头已在片尾 → 先 seek 到 0；记下播放头为本次起点 → 开录（成片同目录 `<原名>_配音.m4a`）
+    /// → 起播。已知限制（Ruling M）：录完后再剪辑时间线，配音不跟随平移。
+    func startVoiceoverRecording() async {
+        guard !isRecordingVoiceover, !clips.isEmpty else { return }
+        guard await VoiceoverRecorder.requestMicrophonePermission() else {
+            NSLog("Editor: 麦克风权限未授权，配音录制未启动")
+            return
+        }
+        // 授权对话框期间的重复点击 / 文档被清空：重验前置条件
+        guard !isRecordingVoiceover, !clips.isEmpty else { return }
+        if Self.shouldAutoStopVoiceover(playhead: playhead, outputDuration: outputDuration) { seek(to: 0) }
+        let start = playhead
+        do {
+            try voiceoverRecorder.start(
+                directory: item.url.deletingLastPathComponent(), sourceName: item.name)
+        } catch {
+            NSLog("Editor: 配音录制启动失败：\(error)")
+            return
+        }
+        voiceoverRecordingStart = start
+        if !isPlaying {
+            settlePlayhead() // 起播落位（与 togglePlay 同款）
+            player.play()
+            isPlaying = true
+        }
+        isRecordingVoiceover = true
+    }
+
+    /// 停止录制配音：暂停播放 → 录制器收尾（时长达标才替换正式文件，否则 nil）→ 有结果则落库
+    ///（文件名 = 正式文件名、音量承旧配音 ?? 1、起点 = 本次播放头）；无结果 → 文档不动。
+    func stopVoiceoverRecording() {
+        guard isRecordingVoiceover else { return }
+        player.pause()
+        isPlaying = false
+        if let url = voiceoverRecorder.stop() {
+            let start = voiceoverRecordingStart
+            let volume = voiceover?.volume ?? 1
+            applyClipEdit {
+                $0.voiceover = EditVoiceover(fileName: url.lastPathComponent, volume: volume, startOutputTime: start)
+            }
+        }
+        isRecordingVoiceover = false
+    }
+
+    /// 移除配音槽（经 applyClipEdit：撤销可恢复；不删文件）。
+    func removeVoiceover() {
+        applyClipEdit { $0.voiceover = nil }
+    }
+
+    /// 配音音量（钳 0…1；经 applyClipEdit）。
+    func setVoiceoverVolume(_ volume: Double) {
+        applyClipEdit { $0.voiceover?.volume = min(max(volume, 0), 1) }
+    }
+
+    /// 到片尾自动停录（纯函数）：成片时长 > 0 且播放头进入末尾 0.05s 内。
+    /// 调用点：periodic 时间观察器每次 playhead 赋值之后；Task 15 的独立时钟路径届时也要调（已记账）。
+    static func shouldAutoStopVoiceover(playhead: TimeInterval, outputDuration: TimeInterval) -> Bool {
+        outputDuration > 0 && playhead >= outputDuration - 0.05
     }
 
     // MARK: 音量关键帧（批次 4c-2：成品时间轴锚定，双击音频道添加）
@@ -1038,20 +1109,22 @@ final class ZoomEditorModel: ObservableObject {
                 options: exportOptions)
             guard let rendered else { return }
             // 混音轨编排：配乐（书签 → 可访问 URL，混音期间保持访问）+ 配音（成片同目录按
-            // 文件名寻址——Task 11 录制器写入）。配音文件不在 → 跳过配音并记日志，不阻断导出；
-            // 两者皆无（或音量 ≈ 0）→ 不混音，成片原样。
-            var tracks: [(url: URL, volume: Float, loop: Bool)] = []
+            // 文件名寻址——Task 11 录制器写入；起点 = 录制时的播放头位置，Ruling L）。配音文件
+            // 不在 → 跳过配音并记日志，不阻断导出；两者皆无（或音量 ≈ 0）→ 不混音，成片原样。
+            var tracks: [OfflineZoomRenderer.AdditionalTrack] = []
             var stopMusicAccess: (() -> Void)?
             if let music = document.backgroundMusic, music.volume > 0.01,
                let access = resolveMusicAccess() {
                 stopMusicAccess = access.stop
-                tracks.append((url: access.url, volume: Float(music.volume), loop: true))
+                tracks.append(OfflineZoomRenderer.AdditionalTrack(url: access.url, volume: Float(music.volume), loop: true))
             }
             if let voiceover = document.voiceover, voiceover.volume > 0.01 {
                 let voiceoverURL = itemRef.url.deletingLastPathComponent()
                     .appendingPathComponent(voiceover.fileName)
                 if FileManager.default.fileExists(atPath: voiceoverURL.path) {
-                    tracks.append((url: voiceoverURL, volume: Float(voiceover.volume), loop: false))
+                    tracks.append(OfflineZoomRenderer.AdditionalTrack(
+                        url: voiceoverURL, volume: Float(voiceover.volume), loop: false,
+                        start: voiceover.startOutputTime))
                 } else {
                     NSLog("Editor: 配音文件不存在，跳过配音混音（%@）", voiceover.fileName)
                 }
@@ -1267,6 +1340,11 @@ final class ZoomEditorModel: ObservableObject {
                 self.playhead = seconds
                 self.isPlaying = self.player.timeControlStatus == .playing
                 self.followPlayheadIfNeeded()
+                // 配音录制到片尾自动停（Task 11）——播放头每次更新处调用；Task 15 独立时钟路径也要调。
+                if self.isRecordingVoiceover,
+                   Self.shouldAutoStopVoiceover(playhead: self.playhead, outputDuration: self.outputDuration) {
+                    self.stopVoiceoverRecording()
+                }
             }
         }
     }

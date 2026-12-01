@@ -171,17 +171,51 @@ enum EditBlendMode: String, Codable, CaseIterable {
     }
 }
 
-/// 配音槽（剪映 02.png「音频-配音」复刻，2026-11-22 批次）：单槽 = 一条配音文件 + 音量，
-/// 渲染后与成片混音（混音接线后续任务）。音量钳制归模型层闸（本结构不钳）。
-struct EditVoiceover: Codable, Equatable {
+/// 配音槽（剪映 02.png「音频-配音」复刻，2026-11-22 批次）：单槽 = 一条配音文件 + 音量 +
+/// 成品时间轴上的起点（Task 11 Ruling L：录制跟随播放头——第 30 秒起录的旁白出现在成品第 30 秒），
+/// 渲染后与成片混音。音量钳制归模型层闸（本结构不钳）；起点负值/非有限值钳 0。
+/// 已知限制（Ruling M，本批不处理）：录完之后再删减/插入/拖拽接缝，配音**不跟随时间线平移**
+///（关键帧会、配音不会），可能错位需重录——配音是「成品时间轴锚点 + 一段完整录音」，不是音轨片段。
+struct EditVoiceover: Equatable {
     /// 配音文件名（与成片同目录；渲染时按名寻址）。
     var fileName: String
     /// 音量（0…1；默认 1 = 原样）。
     var volume: Double
+    /// 起点在**成品时间轴**上的位置（秒，默认 0 = 片头；混音从该处起插）。
+    var startOutputTime: TimeInterval
 
-    init(fileName: String, volume: Double = 1) {
+    init(fileName: String, volume: Double = 1, startOutputTime: TimeInterval = 0) {
         self.fileName = fileName
         self.volume = volume
+        self.startOutputTime = Self.clampedStart(startOutputTime)
+    }
+
+    /// 起点钳制（纯函数；init 与解码共用）：负值 / NaN / ∞ → 0。
+    static func clampedStart(_ time: TimeInterval) -> TimeInterval {
+        time.isFinite && time > 0 ? time : 0
+    }
+}
+
+/// EditVoiceover 手写 Codable（Task 11：旧草稿无 startOutputTime 键 → decodeIfPresent 兜底为 0；
+/// synthesized 对非可选字段遇缺键直接抛 keyNotFound。encode 恒写该键；与 EditTransform 同款做法）。
+extension EditVoiceover: Codable {
+    enum CodingKeys: String, CodingKey {
+        case fileName, volume, startOutputTime
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        fileName = try container.decode(String.self, forKey: .fileName)
+        volume = try container.decodeIfPresent(Double.self, forKey: .volume) ?? 1
+        startOutputTime = Self.clampedStart(
+            try container.decodeIfPresent(TimeInterval.self, forKey: .startOutputTime) ?? 0)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(fileName, forKey: .fileName)
+        try container.encode(volume, forKey: .volume)
+        try container.encode(startOutputTime, forKey: .startOutputTime)
     }
 }
 

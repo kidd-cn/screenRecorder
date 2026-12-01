@@ -415,29 +415,47 @@ enum OfflineZoomRenderer {
         return output
     }
 
-    /// 配乐混音导出（批次 4b）——薄壳：`muxAudioTracks(tracks: [(musicURL, volume, loop: true)])`
+    /// 配乐混音导出（批次 4b）——薄壳：`muxAudioTracks(tracks: [AdditionalTrack(music, loop: true)])`
     ///（配乐短于成片时循环铺满）。签名不变（既有调用点/测试零改动）。沙盒书签访问由
     /// 调用方负责包起。
     static func muxBackgroundMusic(editedURL: URL, musicURL: URL, volume: Float,
                                    outputURL: URL) async throws {
         try await muxAudioTracks(
             editedURL: editedURL,
-            tracks: [(url: musicURL, volume: volume, loop: true)],
+            tracks: [AdditionalTrack(url: musicURL, volume: volume, loop: true)],
             outputURL: outputURL)
+    }
+
+    /// 附加音轨（混音输入描述）：url / volume / loop / start（成品时间轴上的起始秒，默认 0）。
+    /// 非 loop 轨从 `start` 起一次直插（Task 11 Ruling L：配音跟随播放头）；loop 轨 start 须为 0。
+    struct AdditionalTrack {
+        var url: URL
+        var volume: Float
+        var loop: Bool
+        var start: TimeInterval = 0
+
+        init(url: URL, volume: Float, loop: Bool, start: TimeInterval = 0) {
+            self.url = url
+            self.volume = volume
+            self.loop = loop
+            self.start = start
+        }
     }
 
     /// 通用多轨混音导出（02png Task 8）：成片（已含原声）+ N 条附加音轨 → AVMutableComposition
     ///（视频轨直插 + 原声轨直插 + 每条 track 一条音轨）+ audioMix（原声 1.0 / 各 track 各自
     /// volume，每轨一参数）→ AVAssetExportSession 重编码写 outputURL。
     /// - `loop = true`：循环铺满成片时长（重复插入轨段，每段不超轨自身时长——配乐口径）；
-    /// - `loop = false`：一次直插 min(轨长, 成片时长)（配音口径——超出成片部分不进成品，
-    ///   不依赖 exportSession 裁切）。
+    ///   `start` 须为 0（非 0 按 0 处理并记日志）；
+    /// - `loop = false`：从 `start` 起一次直插 min(轨长, max(成片时长 − start, 0))（配音口径——
+    ///   超出成片部分不进成品，不依赖 exportSession 裁切）；`start >= 成片时长` → 跳过该轨
+    ///   （记日志）。
     /// 附加轨**预检跳过**（评审修复 round 1）：装配前取首音轨 + 时长，不可用（无法读取 /
     /// 无音轨 / 时长 ≤ 0.05s——「存在但不可用」：录制未收尾、录完立刻停、空文件等）→ NSLog
     /// 注明跳过哪条轨及原因，**跳过该轨继续**其余轨（好轨保全：坏配音不连带吞掉配乐）；
     /// 全部跳过 → 不抛，按无附加轨正常导出（视频 + 原声直插）。原声轨逻辑不变。
     /// 沙盒书签访问由调用方负责包起。
-    static func muxAudioTracks(editedURL: URL, tracks: [(url: URL, volume: Float, loop: Bool)],
+    static func muxAudioTracks(editedURL: URL, tracks: [AdditionalTrack],
                                outputURL: URL) async throws {
         let editedAsset = AVURLAsset(url: editedURL)
         let composition = AVMutableComposition()
@@ -480,19 +498,40 @@ enum OfflineZoomRenderer {
                       trackSeconds, track.url.lastPathComponent)
                 continue
             }
+            // 起点归一（Task 11）：负/非有限 → 0；loop 轨非 0 起点按 0 处理并记日志（配乐铺满口径不变）。
+            var startSeconds = track.start.isFinite ? max(track.start, 0) : 0
+            if track.loop, startSeconds != 0 {
+                NSLog("OfflineZoomRenderer: 循环混音轨起点 %.3fs 非 0，按 0 处理（%@）",
+                      startSeconds, track.url.lastPathComponent)
+                startSeconds = 0
+            }
+            // 非 loop 轨起点 ≥ 成片时长 → 整轨在成片之外，跳过（记日志）。
+            if !track.loop, startSeconds >= totalSeconds {
+                NSLog("OfflineZoomRenderer: 混音轨起点 %.3fs ≥ 成片时长 %.3fs，跳过（%@）",
+                      startSeconds, totalSeconds, track.url.lastPathComponent)
+                continue
+            }
             guard let compositionTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
             else { throw RenderError.cannotAddAudioInput }
-            // 铺满目标 fillSeconds——loop 取成片时长（循环铺满，每段不超轨自身时长）；
-            // 非 loop 取 min(轨长, 成片时长)（恰一段直插）。
-            let fillSeconds = track.loop ? totalSeconds : min(trackSeconds, totalSeconds)
-            var cursor: TimeInterval = 0
-            while cursor < fillSeconds - 0.05 {
-                let remaining = fillSeconds - cursor
+            if track.loop {
+                // 循环铺满成片时长（每段不超轨自身时长，从 0 起铺）。
+                let fillSeconds = totalSeconds
+                var cursor: TimeInterval = 0
+                while cursor < fillSeconds - 0.05 {
+                    let remaining = fillSeconds - cursor
+                    let segment = CMTimeRange(
+                        start: .zero,
+                        duration: CMTime(seconds: min(trackSeconds, remaining), preferredTimescale: 600))
+                    try compositionTrack.insertTimeRange(segment, of: sourceTrack, at: CMTime(seconds: cursor, preferredTimescale: 600))
+                    cursor += min(trackSeconds, remaining)
+                }
+            } else {
+                // 一次直插：从 start 起，长度 min(轨长, 成片时长 − start)（恰一段；start = 0 即原口径）。
+                let insertSeconds = min(trackSeconds, totalSeconds - startSeconds)
                 let segment = CMTimeRange(
-                    start: .zero,
-                    duration: CMTime(seconds: min(trackSeconds, remaining), preferredTimescale: 600))
-                try compositionTrack.insertTimeRange(segment, of: sourceTrack, at: CMTime(seconds: cursor, preferredTimescale: 600))
-                cursor += min(trackSeconds, remaining)
+                    start: .zero, duration: CMTime(seconds: insertSeconds, preferredTimescale: 600))
+                try compositionTrack.insertTimeRange(
+                    segment, of: sourceTrack, at: CMTime(seconds: startSeconds, preferredTimescale: 600))
             }
             let p = AVMutableAudioMixInputParameters(track: compositionTrack)
             p.trackID = compositionTrack.trackID

@@ -1229,7 +1229,7 @@ final class OfflineZoomRendererTests: XCTestCase {
         let outputURL = directory.appendingPathComponent("配音混音输出.mp4")
         try await OfflineZoomRenderer.muxAudioTracks(
             editedURL: editedURL,
-            tracks: [(url: voiceoverURL, volume: 1.0, loop: false)],
+            tracks: [OfflineZoomRenderer.AdditionalTrack(url: voiceoverURL, volume: 1.0, loop: false)],
             outputURL: outputURL)
 
         let output = AVURLAsset(url: outputURL)
@@ -1302,7 +1302,8 @@ final class OfflineZoomRendererTests: XCTestCase {
         // 不抛即「坏轨跳过、导出成功」
         try await OfflineZoomRenderer.muxAudioTracks(
             editedURL: editedURL,
-            tracks: [(url: brokenURL, volume: 1.0, loop: false), (url: musicURL, volume: 1.0, loop: true)],
+            tracks: [OfflineZoomRenderer.AdditionalTrack(url: brokenURL, volume: 1.0, loop: false),
+                     OfflineZoomRenderer.AdditionalTrack(url: musicURL, volume: 1.0, loop: true)],
             outputURL: outputURL)
 
         let output = AVURLAsset(url: outputURL)
@@ -1332,7 +1333,8 @@ final class OfflineZoomRendererTests: XCTestCase {
         // 不抛即「全部跳过、按无附加轨导出」
         try await OfflineZoomRenderer.muxAudioTracks(
             editedURL: editedURL,
-            tracks: [(url: shortURL, volume: 1.0, loop: false), (url: unreadableURL, volume: 1.0, loop: true)],
+            tracks: [OfflineZoomRenderer.AdditionalTrack(url: shortURL, volume: 1.0, loop: false),
+                     OfflineZoomRenderer.AdditionalTrack(url: unreadableURL, volume: 1.0, loop: true)],
             outputURL: outputURL)
 
         let output = AVURLAsset(url: outputURL)
@@ -1347,6 +1349,92 @@ final class OfflineZoomRendererTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(waveform.count, 40, "波形覆盖整条成片")
         for probe in [0.25, 0.75, 1.25, 1.85] {
             XCTAssertLessThan(peak(at: probe, in: waveform), 0.02, "无附加内容：\(probe)s 处静音")
+        }
+    }
+
+    /// Task 11 轨道起点（Ruling L）：非 loop 轨从 `start` 起插——0.5s 配音、start 0.5、成片 2s
+    /// → [0.5,1.0) 有声，其前其后静音（从片尾附近起录的旁白必须出现在对应位置，不再从 0 铺）；
+    /// 输出时长 / 输出音轨时长仍 == 成片时长（起点不拉长成片）。
+    /// 探针口径（控制者裁定）：离轨两端各 ≥ 0.2s——导出会整轨重编码 AAC，且 `sampleWaveform` 对导出
+    /// 产物按 ~0.19s（8192 帧）的大包整包取极值，边缘天然糊开 ≤ 1 包；本测钉的是「从 start 起铺」
+    /// 的性质，不是编码边缘精度（合成段实测：`[0,+start] empty` + `[start,+0.5] from source [0,+0.5]`）。
+    func testMuxAudioTracksHonorsTrackStart() async throws {
+        let editedURL = directory.appendingPathComponent("起点混音成片.mp4")
+        try await makeFixtureVideo(at: editedURL)
+        let voiceoverURL = directory.appendingPathComponent("起点配音.m4a")
+        try makeToneAudioFile(at: voiceoverURL, duration: 0.5, amplitude: 0.8)
+
+        let outputURL = directory.appendingPathComponent("起点混音输出.mp4")
+        try await OfflineZoomRenderer.muxAudioTracks(
+            editedURL: editedURL,
+            tracks: [OfflineZoomRenderer.AdditionalTrack(
+                url: voiceoverURL, volume: 1.0, loop: false, start: 0.5)],
+            outputURL: outputURL)
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, 2.0, accuracy: 0.05, "输出时长 == 成片时长")
+        let audioTracks = try await output.loadTracks(withMediaType: .audio)
+        let audioTrack = try XCTUnwrap(audioTracks.first, "输出应有音轨")
+        let audioDuration = try await audioTrack.load(.timeRange).duration.seconds
+        XCTAssertEqual(audioDuration, 2.0, accuracy: 0.05, "输出音轨时长 == 成片时长")
+        let waveform = await OfflineZoomRenderer.sampleWaveform(sourceURL: outputURL, bucketSeconds: 0.05)
+        XCTAssertGreaterThanOrEqual(waveform.count, 40, "波形覆盖整条成片")
+        XCTAssertLessThan(peak(at: 0.25, in: waveform), 0.02, "起点前静音（配音不再从 0 铺）")
+        XCTAssertGreaterThan(peak(at: 0.75, in: waveform), 0.1, "[0.5,1.0) 有声")
+        XCTAssertLessThan(peak(at: 1.25, in: waveform), 0.02, "配音结束后静音")
+    }
+
+    /// Task 11：起点 ≥ 成片时长的轨跳过（记日志、不抛）——start == 成片时长与 start 远超成片
+    /// 两例并测；产物只余原声轨、无任何附加内容。
+    func testMuxAudioTracksSkipsTrackStartingAtOrPastEnd() async throws {
+        let editedURL = directory.appendingPathComponent("越界起点成片.mp4")
+        try await makeFixtureVideo(at: editedURL)
+        let voiceoverURL = directory.appendingPathComponent("越界配音.m4a")
+        try makeToneAudioFile(at: voiceoverURL, duration: 0.5, amplitude: 0.8)
+
+        let outputURL = directory.appendingPathComponent("越界起点输出.mp4")
+        // 不抛即「越界轨跳过、导出成功」
+        try await OfflineZoomRenderer.muxAudioTracks(
+            editedURL: editedURL,
+            tracks: [
+                OfflineZoomRenderer.AdditionalTrack(url: voiceoverURL, volume: 1.0, loop: false, start: 2.0),
+                OfflineZoomRenderer.AdditionalTrack(url: voiceoverURL, volume: 1.0, loop: false, start: 5.0),
+            ],
+            outputURL: outputURL)
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, 2.0, accuracy: 0.05, "输出时长 == 成片时长")
+        let audioTracks = try await output.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(audioTracks.count, 1, "只余原声轨")
+        let waveform = await OfflineZoomRenderer.sampleWaveform(sourceURL: outputURL, bucketSeconds: 0.05)
+        XCTAssertGreaterThanOrEqual(waveform.count, 40, "波形覆盖整条成片")
+        for probe in [0.25, 1.25, 1.85] {
+            XCTAssertLessThan(peak(at: probe, in: waveform), 0.02, "无附加内容：\(probe)s 处静音")
+        }
+    }
+
+    /// Task 11：loop 轨起点必须为 0——非 0 按 0 处理（配乐铺满行为不变：0.25s 处即有声）。
+    func testMuxAudioTracksLoopTrackIgnoresNonZeroStart() async throws {
+        let editedURL = directory.appendingPathComponent("循环起点成片.mp4")
+        try await makeFixtureVideo(at: editedURL)
+        let musicURL = directory.appendingPathComponent("循环配乐.m4a")
+        try makeToneAudioFile(at: musicURL, duration: 0.5, amplitude: 0.8)
+
+        let outputURL = directory.appendingPathComponent("循环起点输出.mp4")
+        try await OfflineZoomRenderer.muxAudioTracks(
+            editedURL: editedURL,
+            tracks: [OfflineZoomRenderer.AdditionalTrack(url: musicURL, volume: 1.0, loop: true, start: 1.0)],
+            outputURL: outputURL)
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, 2.0, accuracy: 0.05, "输出时长 == 成片时长")
+        let waveform = await OfflineZoomRenderer.sampleWaveform(sourceURL: outputURL, bucketSeconds: 0.05)
+        XCTAssertGreaterThanOrEqual(waveform.count, 40, "波形覆盖整条成片")
+        for probe in [0.25, 0.75, 1.25, 1.85] {
+            XCTAssertGreaterThan(peak(at: probe, in: waveform), 0.1, "非 0 起点按 0 处理：\(probe)s 处有声")
         }
     }
 }

@@ -2285,3 +2285,208 @@ final class ExportClipModelTests: XCTestCase {
         XCTAssertNil(vm.zoomRenderProgress, "完成后进度复位空闲")
     }
 }
+
+// MARK: - 配音录制器（Task 11）：起点字段 / 文件名约定 / 片尾自动停 / 录制器纯函数
+
+/// 配音钉测（剪映 02.png「音频-配音」复刻，Task 11）：`EditVoiceover.startOutputTime` 向后兼容
+/// 解码与钳制（Ruling L）、`<原名>_配音.m4a` 命名约定、片尾自动停纯函数、录制器 Ruling N 的
+/// 文件收尾（时长达标才替换正式文件、不足删临时文件、旧录音保全）与孤儿临时文件匹配。
+/// 录制本体依赖麦克风硬件，留 Task 18 真机验收。
+final class VoiceoverTests: XCTestCase {
+    /// 命名约定：去扩展名的原名 + `_配音.m4a`，且必须是裸文件名（导出时直接拼进成片同目录）。
+    func testVoiceoverFileNameConvention() {
+        XCTAssertEqual(VoiceoverRecorder.fileName(forSourceName: "clip.mp4"), "clip_配音.m4a")
+        XCTAssertEqual(VoiceoverRecorder.fileName(forSourceName: "clip"), "clip_配音.m4a", "无扩展名")
+        XCTAssertEqual(VoiceoverRecorder.fileName(forSourceName: "my.clip.v2.mp4"), "my.clip.v2_配音.m4a",
+                       "多个点只去最后一个扩展名")
+        XCTAssertEqual(VoiceoverRecorder.fileName(forSourceName: "录屏 2026-11-22.mp4"),
+                       "录屏 2026-11-22_配音.m4a", "中文名")
+        // 裸文件名：带路径的输入不得把目录带进结果
+        let bare = VoiceoverRecorder.fileName(forSourceName: "/tmp/录屏/clip.mp4")
+        XCTAssertEqual(bare, "clip_配音.m4a")
+        XCTAssertFalse(bare.contains("/"))
+        XCTAssertEqual(URL(fileURLWithPath: bare).lastPathComponent, bare, "自身即末级路径分量（无目录部分）")
+    }
+
+    /// 向后兼容：旧 JSON（无 startOutputTime）→ 0；负值 / NaN / ∞ → 0；roundtrip 保留正值；
+    /// encode 恒写 startOutputTime 键。
+    func testVoiceoverLegacyJSONDecodesWithZeroStartAndClampsNegative() throws {
+        let legacy = #"{"fileName":"配音.m4a","volume":0.8}"#
+        let decoded = try JSONDecoder().decode(EditVoiceover.self, from: Data(legacy.utf8))
+        XCTAssertEqual(decoded.startOutputTime, 0, "旧草稿缺键 → 0")
+        XCTAssertEqual(decoded, EditVoiceover(fileName: "配音.m4a", volume: 0.8), "缺键解码 == 默认构造")
+
+        let negative = try JSONDecoder().decode(
+            EditVoiceover.self,
+            from: Data(#"{"fileName":"配音.m4a","volume":0.8,"startOutputTime":-3.5}"#.utf8))
+        XCTAssertEqual(negative.startOutputTime, 0, "解码负值钳 0")
+
+        XCTAssertEqual(EditVoiceover(fileName: "配音.m4a", startOutputTime: -1).startOutputTime, 0, "init 负值钳 0")
+        XCTAssertEqual(EditVoiceover(fileName: "配音.m4a", startOutputTime: .nan).startOutputTime, 0, "NaN 钳 0")
+        XCTAssertEqual(EditVoiceover(fileName: "配音.m4a", startOutputTime: .infinity).startOutputTime, 0, "∞ 钳 0")
+
+        let anchored = EditVoiceover(fileName: "配音.m4a", volume: 0.6, startOutputTime: 30)
+        let data = try JSONEncoder().encode(anchored)
+        let json = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertTrue(json.contains("\"startOutputTime\":30"), "encode 恒写起点键（实际 \(json)）")
+        XCTAssertEqual(try JSONDecoder().decode(EditVoiceover.self, from: data), anchored, "roundtrip 保留正值")
+    }
+
+    /// 片尾自动停：片尾 0.05s 内 true；中途 false；成片时长 0 恒 false。
+    @MainActor
+    func testShouldAutoStopVoiceover() {
+        XCTAssertTrue(ZoomEditorModel.shouldAutoStopVoiceover(playhead: 10 - 0.05, outputDuration: 10), "恰好 0.05 内")
+        XCTAssertTrue(ZoomEditorModel.shouldAutoStopVoiceover(playhead: 9.96, outputDuration: 10), "片尾 0.05 内")
+        XCTAssertTrue(ZoomEditorModel.shouldAutoStopVoiceover(playhead: 10, outputDuration: 10), "到片尾")
+        XCTAssertTrue(ZoomEditorModel.shouldAutoStopVoiceover(playhead: 10.5, outputDuration: 10), "越过片尾")
+        XCTAssertFalse(ZoomEditorModel.shouldAutoStopVoiceover(playhead: 9.94, outputDuration: 10), "片尾 0.05 外")
+        XCTAssertFalse(ZoomEditorModel.shouldAutoStopVoiceover(playhead: 5, outputDuration: 10), "中途")
+        XCTAssertFalse(ZoomEditorModel.shouldAutoStopVoiceover(playhead: 0, outputDuration: 10), "片头")
+        XCTAssertFalse(ZoomEditorModel.shouldAutoStopVoiceover(playhead: 0, outputDuration: 0), "时长 0 → false")
+        XCTAssertFalse(ZoomEditorModel.shouldAutoStopVoiceover(playhead: 1, outputDuration: 0), "时长 0 → false")
+    }
+
+    /// 临时文件：`.<目标名>.rec-<UUID>.m4a`；匹配器只认「隐藏 + .rec-<合法 UUID> + .m4a」。
+    func testVoiceoverTemporaryFileNameAndMatcher() {
+        let temp = VoiceoverRecorder.temporaryFileName(forDestination: "clip_配音.m4a")
+        XCTAssertTrue(temp.hasPrefix(".clip_配音.m4a.rec-"), "隐藏 + 目标名前缀（实际 \(temp)）")
+        XCTAssertTrue(temp.hasSuffix(".m4a"), "保留 .m4a 扩展名（AVAudioFile 按扩展名定容器）")
+        XCTAssertTrue(VoiceoverRecorder.isTemporaryRecording(fileName: temp))
+        XCTAssertNotEqual(temp, VoiceoverRecorder.temporaryFileName(forDestination: "clip_配音.m4a"), "UUID 逐次不同")
+        // 非临时文件：正式配音 / 原片 / 系统隐藏文件 / UUID 段不合法 / 非隐藏
+        for name in ["clip_配音.m4a", "clip.mp4", ".DS_Store", ".rec-.m4a",
+                     ".clip_配音.m4a.rec-not-a-uuid.m4a",
+                     "clip_配音.m4a.rec-\(UUID().uuidString).m4a"] {
+            XCTAssertFalse(VoiceoverRecorder.isTemporaryRecording(fileName: name), "不应匹配：\(name)")
+        }
+    }
+
+    /// 时长阈值：≥ 0.2s 且有限才有效；NaN / ∞ 无效。
+    func testVoiceoverRecordingDurationThreshold() {
+        XCTAssertTrue(VoiceoverRecorder.isUsableDuration(0.2), "恰 0.2s 有效")
+        XCTAssertTrue(VoiceoverRecorder.isUsableDuration(12.5))
+        XCTAssertFalse(VoiceoverRecorder.isUsableDuration(0.19), "0.19s 视为误触")
+        XCTAssertFalse(VoiceoverRecorder.isUsableDuration(0))
+        XCTAssertFalse(VoiceoverRecorder.isUsableDuration(.nan))
+        XCTAssertFalse(VoiceoverRecorder.isUsableDuration(.infinity))
+    }
+
+    /// Ruling N 文件收尾（无引擎）：时长达标 → 临时文件替换正式文件（正式文件不存在则直接落位）；
+    /// 不足 → 删临时文件、返回 nil，上一次录音保全；目录里不留残留。
+    func testVoiceoverFinalizeReplacesDestinationAndDiscardsShortTake() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceoverFinalize-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let destination = directory.appendingPathComponent("clip_配音.m4a")
+        func writeTemporary(_ content: String) throws -> URL {
+            let url = directory.appendingPathComponent(
+                VoiceoverRecorder.temporaryFileName(forDestination: "clip_配音.m4a"))
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        }
+        func contents() throws -> String { try String(contentsOf: destination, encoding: .utf8) }
+
+        // 首录：正式文件不存在 → 临时文件落位
+        let first = try writeTemporary("第一次")
+        let landed = try XCTUnwrap(
+            VoiceoverRecorder.finalizeTemporaryFile(at: first, destination: destination, duration: 0.5),
+            "达标录音返回正式地址")
+        XCTAssertEqual(landed.lastPathComponent, "clip_配音.m4a")
+        XCTAssertEqual(try contents(), "第一次")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path), "临时文件已消失")
+
+        // 误触：不足 0.2s → 删临时文件、返回 nil、上一次录音保全
+        let short = try writeTemporary("误触")
+        XCTAssertNil(try VoiceoverRecorder.finalizeTemporaryFile(at: short, destination: destination, duration: 0.1))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: short.path), "过短临时文件已删")
+        XCTAssertEqual(try contents(), "第一次", "上一次录音未被动过")
+
+        // 重录：正式文件已在 → 替换为新的
+        let second = try writeTemporary("第二次")
+        _ = try VoiceoverRecorder.finalizeTemporaryFile(at: second, destination: destination, duration: 3)
+        XCTAssertEqual(try contents(), "第二次", "正式文件被替换")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertEqual(leftovers, ["clip_配音.m4a"], "只余正式文件（实际 \(leftovers)）")
+    }
+
+    /// 孤儿清理：同目录残留的 `.….rec-<UUID>.m4a` 删除；在途临时文件（本进程录制中）与非临时文件不动。
+    func testVoiceoverRemovesOrphanTemporaryFiles() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceoverOrphan-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let orphan = directory.appendingPathComponent(
+            VoiceoverRecorder.temporaryFileName(forDestination: "old_配音.m4a"))
+        let active = directory.appendingPathComponent(
+            VoiceoverRecorder.temporaryFileName(forDestination: "live_配音.m4a"))
+        let official = directory.appendingPathComponent("old_配音.m4a")
+        let movie = directory.appendingPathComponent("old.mp4")
+        for url in [orphan, active, official, movie] {
+            try Data("x".utf8).write(to: url)
+        }
+
+        VoiceoverRecorder.removeOrphanTemporaryFiles(in: directory, excluding: [active.path])
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path), "孤儿临时文件已删")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: active.path), "在途临时文件不动")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: official.path), "正式配音不动")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: movie.path), "原片不动")
+    }
+}
+
+/// 配音模型接线钉测（Task 11）：起点随配音槽经无关编辑存活（落库 → 草稿回读 → 重开装载）、
+/// `setVoiceoverVolume` 钳 0…1 且不动起点、`removeVoiceover` 置 nil（经 applyClipEdit：撤销可恢复）。
+@MainActor
+final class VoiceoverModelTests: XCTestCase {
+    func testVoiceoverModelSetRemoveVolumeCarriesThroughEdits() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceoverModel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("配音夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 3)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.outputDuration, 3, accuracy: 0.05, "夹具 3s（起点 2.5 须落在成片内）")
+
+        // 经模型设配音（录制停止时的落库形态：文件名按约定、音量承旧、起点 = 本次播放头）
+        let recorded = EditVoiceover(
+            fileName: VoiceoverRecorder.fileName(forSourceName: item.name), volume: 0.8, startOutputTime: 2.5)
+        XCTAssertEqual(recorded.fileName, "配音夹具_配音.m4a", "文件名按约定")
+        model.voiceover = recorded
+
+        // 无关编辑（applyClipEdit 闸）后配音槽含起点存活 + 草稿回读
+        model.setBlendMode(.screen)
+        XCTAssertEqual(model.blendMode, .screen, "无关编辑确已发生")
+        XCTAssertEqual(model.voiceover, recorded, "无关编辑后配音槽（含起点）存活")
+        XCTAssertEqual(vm.loadDraft(for: item, sourceDuration: 3).voiceover, recorded, "草稿回读携带起点")
+
+        // 音量钳制，起点不动
+        model.setVoiceoverVolume(1.7)
+        XCTAssertEqual(model.voiceover?.volume ?? 0, 1, "超限钳到 1")
+        XCTAssertEqual(model.voiceover?.startOutputTime ?? -1, 2.5, "改音量不动起点")
+        XCTAssertEqual(vm.loadDraft(for: item, sourceDuration: 3).voiceover?.volume ?? 0, 1, "草稿回读音量")
+        model.setVoiceoverVolume(-0.5)
+        XCTAssertEqual(model.voiceover?.volume ?? -1, 0, "负值钳到 0")
+        XCTAssertEqual(vm.loadDraft(for: item, sourceDuration: 3).voiceover?.startOutputTime ?? -1, 2.5)
+
+        // 草稿重开（init 装载面）起点仍在
+        let reopened = ZoomEditorModel(item: item, listViewModel: vm)
+        XCTAssertEqual(reopened.voiceover?.startOutputTime ?? -1, 2.5, "重开装载起点")
+        reopened.prepareForClose()
+
+        // 删除 → nil（经 applyClipEdit：撤销可恢复）
+        model.removeVoiceover()
+        XCTAssertNil(model.voiceover)
+        XCTAssertNil(vm.loadDraft(for: item, sourceDuration: 3).voiceover, "草稿回读已无配音")
+        model.undo()
+        XCTAssertEqual(model.voiceover?.startOutputTime ?? -1, 2.5, "撤销 removeVoiceover 恢复起点")
+        model.prepareForClose()
+    }
+}
