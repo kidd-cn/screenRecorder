@@ -656,12 +656,18 @@ final class ZoomEditorModel: ObservableObject {
     }
 
     /// 单轴对齐（Task 13a Ruling Z；剪映 02.png 六向对齐）：**只动一个轴，另一轴不变**。
-    /// `margin = max((1 − scale) / 2, 0)`（同旧算法，scale 取静态 `transform.scale`）：
+    /// `margin = (1 − scale) / 2`，scale 取**播放头处的生效缩放**（`effectiveTransform(atOutputTime:
+    /// playhead).scale`——缩放已有关键帧、播放头在帧间时静态值 ≠ 用户所见，按静态算会偏离画面）。
+    /// **不带 `max(…, 0)` 钳位**：带符号 margin 同时覆盖两个区间——缩小（scale < 1）margin 为正，
+    /// 放大（scale > 1）margin 为负；内容居中时占 `[(1 − s)/2, (1 + s)/2]`，左缘移到 0 的位移 =
+    /// `(s − 1)/2`、右缘移到 1 的位移 = `(1 − s)/2`，故左 → `−margin`、右 → `+margin` 恒定成立。
+    /// （旧公式 `max((1 − s)/2, 0)` 在 scale ≥ 1 时恒为 0，放大溢出画布时对齐反而失效——既有缺陷，
+    /// 本任务就地修复；导出与预览都会体现。）
     /// left → offsetX = −margin、right → +margin、centerHorizontally → 0；
     /// top → offsetY = +margin、bottom → −margin、centerVertically → 0（CI y 向上）。
     /// 写入走 `setTransformValue`：偏移已有关键帧时直接改静态字段会被关键帧盖住，看起来像按钮没反应。
     func alignTransform(_ alignment: InspectorAlignment) {
-        let margin = max((1 - transform.scale) / 2, 0)
+        let margin = (1 - effectiveTransform(atOutputTime: playhead).scale) / 2
         switch alignment {
         case .left: setTransformValue(.offsetX, -margin)
         case .centerHorizontally: setTransformValue(.offsetX, 0)

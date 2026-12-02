@@ -334,19 +334,78 @@ final class InspectorPanelModelTests: XCTestCase {
         }
     }
 
-    /// 缩放 ≥ 1（画面填满/超出画布）时 margin 为 0：贴边无意义，对齐即归零——与既有公式一致。
-    /// 注：brief 写「缩放 < 1 时 margin 为 0」把不等号写反了：`max((1 − scale)/2, 0)` 在 scale < 1 时
-    /// 为正（既有钉测：0.5 → 0.25），≥ 1 时才为 0。本条按公式与现状钉。
-    func testAlignTransformMarginIsZeroWhenScaleExceedsOne() async throws {
+    /// margin 取播放头处**生效**缩放，不是静态 `transform.scale`（控制者裁定：影响所见效果的量一律
+    /// 取生效值——scale 有关键帧、播放头在帧间时静态值 ≠ 用户所见，按静态算对齐会偏离画面）。
+    /// 静态 0.5；scale 帧 @1 = 0.4、@3 = 0.8 → @2 插值 0.6 → margin = (1 − 0.6)/2 = 0.2；
+    /// 若按静态 0.5 算则是 0.25。两值都在 1 以下、都不被钳位影响，口径差异可见。
+    func testAlignTransformMarginUsesEffectiveScaleAtPlayhead() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 0.5) // 静态 0.5（无帧 → 静态路径）
+        model.seek(to: 1); model.toggleTransformKeyframe(.scale) // @1 = 生效 0.5
+        model.setTransformValue(.scale, 0.4) // @1 = 0.4
+        model.seek(to: 3); model.toggleTransformKeyframe(.scale) // 帧间无帧 → 落帧 @3 = 生效 0.4
+        model.setTransformValue(.scale, 0.8) // @3 = 0.8
+        XCTAssertEqual(model.transformKeyframeTimes(.scale), [1, 3])
+        XCTAssertEqual(model.transform.scale, 0.5, accuracy: 1e-9, "静态仍是 0.5（帧不改写静态）")
+        model.seek(to: 2)
+        XCTAssertEqual(model.effectiveTransform(atOutputTime: 2).scale, 0.6, accuracy: 1e-9, "@2 插值生效 0.6")
+
+        model.alignTransform(.left)
+        XCTAssertEqual(model.transform.offsetX, -0.2, accuracy: 1e-9,
+                       "margin 按生效 0.6 算 = 0.2（按静态 0.5 会是 0.25）")
+        model.alignTransform(.right)
+        XCTAssertEqual(model.transform.offsetX, 0.2, accuracy: 1e-9)
+        model.alignTransform(.top)
+        XCTAssertEqual(model.transform.offsetY, 0.2, accuracy: 1e-9, "垂直向同一 margin")
+        model.alignTransform(.bottom)
+        XCTAssertEqual(model.transform.offsetY, -0.2, accuracy: 1e-9)
+    }
+
+    /// 带符号 margin = `(1 − 生效 scale) / 2`，**不钳位**（控制者裁定：修复既有缺陷——旧
+    /// `max(…, 0)` 在 scale ≥ 1 时恒为 0，放大溢出画布时对齐反而无效/回中）。
+    /// 内容居中时占 `[(1 − s)/2, (1 + s)/2]`：左缘移到 0 的位移 = `(s − 1)/2`，右缘移到 1 的位移 =
+    /// `(1 − s)/2` = margin；故左 → `−margin`、右 → `+margin` 同时覆盖两个区间。
+    /// - scale 0.5：margin = +0.25 → 左 −0.25、右 +0.25（与旧口径一致）
+    /// - scale 1.5：margin = −0.25 → 左 +0.25、右 −0.25（旧口径给 0 = 回中，错误）
+    func testAlignTransformSignedMarginCoversBothScaleRegions() async throws {
+        let (model, _) = try await makeModel()
+        // 缩小（内容小于画布）：margin 正
+        model.setTransformValue(.scale, 0.5)
+        model.alignTransform(.left)
+        XCTAssertEqual(model.transform.offsetX, -0.25, accuracy: 1e-9, "scale 0.5 左对齐 → −0.25")
+        model.alignTransform(.right)
+        XCTAssertEqual(model.transform.offsetX, 0.25, accuracy: 1e-9, "scale 0.5 右对齐 → +0.25")
+        model.alignTransform(.top)
+        XCTAssertEqual(model.transform.offsetY, 0.25, accuracy: 1e-9, "scale 0.5 顶对齐 → +0.25（y 向上）")
+        model.alignTransform(.bottom)
+        XCTAssertEqual(model.transform.offsetY, -0.25, accuracy: 1e-9, "scale 0.5 底对齐 → −0.25")
+
+        // 放大（内容超出画布）：margin 负——贴边方向与缩小态相反，且不再被钳成 0
+        model.setTransformValue(.offsetX, 0)
+        model.setTransformValue(.offsetY, 0)
+        model.setTransformValue(.scale, 1.5)
+        model.alignTransform(.left)
+        XCTAssertEqual(model.transform.offsetX, 0.25, accuracy: 1e-9, "scale 1.5 左对齐 → +0.25")
+        model.alignTransform(.right)
+        XCTAssertEqual(model.transform.offsetX, -0.25, accuracy: 1e-9, "scale 1.5 右对齐 → −0.25")
+        model.alignTransform(.top)
+        XCTAssertEqual(model.transform.offsetY, -0.25, accuracy: 1e-9, "scale 1.5 顶对齐 → −0.25")
+        model.alignTransform(.bottom)
+        XCTAssertEqual(model.transform.offsetY, 0.25, accuracy: 1e-9, "scale 1.5 底对齐 → +0.25")
+    }
+
+    /// scale = 2.0：margin = −0.5；左 → +0.5、右 → −0.5（旧钳位口径为 0，内容回中）。
+    func testAlignTransformWorksWhenScaleDoubled() async throws {
         let (model, _) = try await makeModel()
         model.setTransformValue(.scale, 2.0)
-        model.setTransformValue(.offsetX, 0.3)
-        model.setTransformValue(.offsetY, -0.3)
+        model.setTransformValue(.offsetX, 0.1)
+        model.setTransformValue(.offsetY, -0.1)
         model.alignTransform(.left)
-        XCTAssertEqual(model.transform.offsetX, 0, accuracy: 1e-9, "scale > 1 → margin 0")
-        XCTAssertEqual(model.transform.offsetY, -0.3, accuracy: 1e-9, "另一轴不动")
-        model.alignTransform(.top)
-        XCTAssertEqual(model.transform.offsetY, 0, accuracy: 1e-9, "scale > 1 → margin 0")
+        XCTAssertEqual(model.transform.offsetX, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(model.transform.offsetY, -0.1, accuracy: 1e-9, "另一轴不动")
+        model.alignTransform(.bottom)
+        XCTAssertEqual(model.transform.offsetY, 0.5, accuracy: 1e-9, "bottom = −margin = +0.5")
+        XCTAssertEqual(model.transform.offsetX, 0.5, accuracy: 1e-9, "另一轴不动")
     }
 
     /// 偏移已有关键帧且播放头在帧上 → 改的是该帧（不是被关键帧盖住的静态字段）；帧间 → 落新帧。
