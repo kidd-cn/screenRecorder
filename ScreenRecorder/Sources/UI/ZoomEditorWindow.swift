@@ -1801,9 +1801,14 @@ struct ZoomEditorView: View {
                 // 不再直读静态 transform——播放头 0.25s tick + 编辑实时刷新共同驱动预览。
                 let t = model.effectiveTransform(atOutputTime: model.playhead)
                 PlayerPreview(player: model.player)
-                    // 非等比缩放（评审 round 1）：与导出同口径 `scaleY ?? scale`——
-                    // 等比关闭后「缩放 Y」行写 scaleY，且顶/底对齐的 offsetY 也按 scaleY 算；
-                    // 只做均匀 scaleEffect 会让预览对缩放 Y 零反馈、上下贴边看起来错位。
+                    // 复合顺序与导出对齐（评审 round 2；以导出实现为准）：
+                    // `OfflineZoomRenderer.applyingFrameTransform` 依次 `affine.rotated(by:)`、
+                    // `affine.scaledBy(x:y:)`；CoreGraphics 的 rotated / scaledBy 是**前乘**，
+                    // 其点映射实际是「先沿画布轴缩放、再旋转」（实测 θ=10°、1.5/0.6 →
+                    // a=1.477, b=0.260, c=-0.104, d=0.591）。SwiftUI 修饰符由内向外复合，
+                    // 故此处先 scaleEffect、后 rotationEffect 才得到同一矩阵；反序得到
+                    // (1.477, 0.104, -0.260, 0.591)，非等比 + 旋转时与成片不同形。
+                    // 非等比缩放（评审 round 1）：与导出同口径 `scaleY ?? scale`。
                     .scaleEffect(x: t.scale, y: t.scaleY ?? t.scale)
                     .rotationEffect(.degrees(t.rotationDegrees))
                     .offset(

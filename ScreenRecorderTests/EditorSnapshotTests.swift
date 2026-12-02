@@ -421,6 +421,71 @@ final class EditorSnapshotTests: XCTestCase {
         XCTAssertEqual(proportional.a, proportional.d, accuracy: 0.05, "等比时 a == d")
     }
 
+    /// 非等比 + 旋转的复合顺序（评审 round 2）：期望值直接复刻导出
+    /// `applyingFrameTransform` 的构造顺序（translation → `rotated(by:)` → `scaledBy(x:y:)`），
+    /// 不手抄常量。CoreGraphics 的 rotated / scaledBy 是**前乘**，故其点映射实际是
+    /// 「先缩放、再旋转」；预览的 `scaleEffect → rotationEffect` 顺序必须得到同一线性矩阵
+    /// （反序得到另一矩阵——非等比 + 旋转时预览与成片不同形）。
+    @MainActor
+    func testPreviewMatchesExportCompositionOrder() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PreviewComposition-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("复合顺序.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        var transform = EditTransform()
+        transform.scale = 1.5
+        transform.scaleY = 0.6
+        transform.rotationDegrees = 10
+        model.setTransform(transform)
+        XCTAssertEqual(model.transform.scale, 1.5, accuracy: 1e-9)
+        XCTAssertEqual(model.transform.scaleY ?? 0, 0.6, accuracy: 1e-9)
+        XCTAssertEqual(model.transform.rotationDegrees, 10, accuracy: 1e-9)
+        XCTAssertFalse(model.isProportionalScale)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.isReleasedWhenClosed = false
+        let hostingView = NSHostingView(rootView: ZoomEditorView(model: model, viewModel: vm))
+        window.contentView = hostingView
+        window.setContentSize(CGSize(width: 1440, height: 900))
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        spin(0.5)
+        hostingView.layoutSubtreeIfNeeded()
+
+        let hostLayer = try XCTUnwrap(playerHostView(in: hostingView)?.layer,
+                                      "找到承载播放器的宿主层（AVPlayerView 的父视图）")
+        let actual = hostLayer.affineTransform()
+        // 期望值完全复刻导出实现（OfflineZoomRenderer.applyingFrameTransform）的构造顺序：
+        // 起点 translation → rotated(by:) → scaledBy(x:y:)。CoreGraphics 这两个方法是前乘，
+        // 点映射实际是「先缩放、再旋转」；平移只影响 tx/ty，不影响 a/b/c/d。
+        let radians = CGFloat(10.0 * Double.pi / 180)
+        var expected = CGAffineTransform(translationX: 720, y: 450)
+        expected = expected.rotated(by: radians)
+        expected = expected.scaledBy(x: 1.5, y: 0.6)
+        print("PREVIEW_COMPOSITION actual=\(actual) expected=\(expected) "
+            + "actual(a,b,c,d)=(\(actual.a), \(actual.b), \(actual.c), \(actual.d)) "
+            + "expected=(\(expected.a), \(expected.b), \(expected.c), \(expected.d))")
+        XCTAssertEqual(actual.a, expected.a, accuracy: 0.01, "a 分量与导出口径一致")
+        XCTAssertEqual(actual.b, expected.b, accuracy: 0.01, "b 分量与导出口径一致")
+        XCTAssertEqual(actual.c, expected.c, accuracy: 0.01, "c 分量与导出口径一致")
+        XCTAssertEqual(actual.d, expected.d, accuracy: 0.01, "d 分量与导出口径一致")
+    }
+
     /// 小步推进主运行循环（探针是同步函数，不能 await）。
     private func spin(_ seconds: TimeInterval) {
         let deadline = Date().addingTimeInterval(seconds)
