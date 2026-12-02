@@ -32,8 +32,8 @@ enum ZoomInspectorSymbols {
     static let keyframeFill = symbol(["rhombus.fill", "suit.diamond.fill"], fallback: "circle.fill")
     static let keyframeOutline = symbol(["rhombus", "suit.diamond"], fallback: "circle")
 
-    /// 水平 / 垂直居中图标：模型口径下二者都是 (0, 0)，`alignmentSymbol(horizontal:vertical:)`
-    /// 单参区分不开，由 `AlignmentButtonRow` 按项指定。
+    /// 水平 / 垂直居中图标：`alignmentSymbol(for:)` 按 `InspectorAlignment` 单参区分
+    ///（旧 `(Int, Int)` 口径下二者都是 (0, 0)，分不开——Ruling Z）。
     static let alignHorizontalCenter = symbol(["align.horizontal.center", "arrow.left.and.right"],
                                               fallback: "dot.squareshape.split.2x2")
     static let alignVerticalCenter = symbol(["align.vertical.center", "arrow.up.and.down"],
@@ -45,19 +45,26 @@ enum ZoomInspectorSymbols {
     static let distributeVertical = symbol(["distribute.vertical.center", "arrow.up.and.down"],
                                            fallback: "square.grid.2x2")
 
-    /// 六向对齐图标（自 ZoomEditorView 的私有同名函数搬来，原处改为调用这里）。
-    /// 口径与 `ZoomEditorModel.alignTransform(horizontal:vertical:)` 一致：水平 −1 左 / 0 中 / 1 右，
-    /// 垂直 −1 下 / 0 中 / 1 上。字形改用 `align.*` 家族（SF Symbols 2.0，macOS 11+），原
-    /// `arrow.*.to.line` 退为兜底——那两枚与底部工具栏「向左 / 向右裁剪」同形，易混。
-    static func alignmentSymbol(horizontal: Int, vertical: Int) -> String {
-        switch (horizontal, vertical) {
-        case (-1, 0): return symbol(["align.horizontal.left", "arrow.left.to.line"], fallback: "arrow.left")
-        case (1, 0): return symbol(["align.horizontal.right", "arrow.right.to.line"], fallback: "arrow.right")
-        case (0, 1): return symbol(["align.vertical.top", "arrow.up.to.line"], fallback: "arrow.up")
-        case (0, -1): return symbol(["align.vertical.bottom", "arrow.down.to.line"], fallback: "arrow.down")
-        default: return "dot.squareshape.split.2x2"
+    /// 六向对齐图标，与 `ZoomEditorModel.alignTransform(_:)` 同口径（单轴：每项只动一个轴）。
+    /// 字形用 `align.*` 家族（SF Symbols 2.0，macOS 11+），`arrow.*.to.line` 退为兜底——
+    /// 那两枚与底部工具栏「向左 / 向右裁剪」同形，易混。
+    static func alignmentSymbol(for alignment: InspectorAlignment) -> String {
+        switch alignment {
+        case .left: return symbol(["align.horizontal.left", "arrow.left.to.line"], fallback: "arrow.left")
+        case .centerHorizontally: return alignHorizontalCenter
+        case .right: return symbol(["align.horizontal.right", "arrow.right.to.line"], fallback: "arrow.right")
+        case .top: return symbol(["align.vertical.top", "arrow.up.to.line"], fallback: "arrow.up")
+        case .centerVertically: return alignVerticalCenter
+        case .bottom: return symbol(["align.vertical.bottom", "arrow.down.to.line"], fallback: "arrow.down")
         }
     }
+}
+
+/// 六向对齐（Task 13a Ruling Z）：**单轴**语义——每项只动一个轴，另一轴不变。
+/// Task 12 的 `onAlign: (Int, Int) -> Void` 里水平居中与垂直居中都发 (0, 0)，分不开；
+/// 组件先算出本枚举再回调，模型 `alignTransform(_:)` 据此只写一个轴。
+enum InspectorAlignment: CaseIterable {
+    case left, centerHorizontally, right, top, centerVertically, bottom
 }
 
 // MARK: - 共用小图标钮
@@ -321,34 +328,31 @@ struct PropertyRow<Content: View>: View {
 // MARK: - 六向对齐条
 
 /// 02.png 对齐条：一条圆角底上左起六向对齐（左 / 水平居中 / 右 / 顶 / 垂直居中 / 底）+ 竖分隔 +
-/// 右端两颗置灰「分布」钮（保留占位，`.help` 注明未实现）。`onAlign(水平, 垂直)` 口径同
-/// `ZoomEditorModel.alignTransform(horizontal:vertical:)`。
-///
-/// 注意：模型口径下两轴都要给值，「水平居中」与「垂直居中」都只发出 (0, 0)（= 居中），不是
-/// 「只动一轴」——若要保留另一轴，需 Task 13 扩模型接口。
+/// 右端两颗置灰「分布」钮（保留占位，`.help` 注明未实现）。
+/// `onAlign` 回调 `InspectorAlignment`（Ruling Z，单轴语义）：组件先算出枚举再回调，
+/// 模型 `alignTransform(_:)` 只写一个轴。分布钮的 `alignment` 为 nil、动作留空——与 `onAlign`
+/// 解耦，免得日后有人把置灰翻开后静默变成「居中」。
 struct AlignmentButtonRow: View {
-    let onAlign: (Int, Int) -> Void
+    let onAlign: (InspectorAlignment) -> Void
 
     private struct Item: Identifiable {
         let symbol: String
         let help: String
-        var horizontal: Int = 0
-        var vertical: Int = 0
+        /// 对齐方向；nil = 不接 `onAlign`（分布占位钮，动作留空）。
+        var alignment: InspectorAlignment? = nil
         var isEnabled = true
         var id: String { help }
     }
 
     private static let items: [Item] = [
-        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(horizontal: -1, vertical: 0), help: "左对齐",
-             horizontal: -1, vertical: 0),
-        Item(symbol: ZoomInspectorSymbols.alignHorizontalCenter, help: "水平居中"),
-        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(horizontal: 1, vertical: 0), help: "右对齐",
-             horizontal: 1, vertical: 0),
-        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(horizontal: 0, vertical: 1), help: "顶对齐",
-             vertical: 1),
-        Item(symbol: ZoomInspectorSymbols.alignVerticalCenter, help: "垂直居中"),
-        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(horizontal: 0, vertical: -1), help: "底对齐",
-             vertical: -1),
+        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(for: .left), help: "左对齐", alignment: .left),
+        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(for: .centerHorizontally),
+             help: "水平居中", alignment: .centerHorizontally),
+        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(for: .right), help: "右对齐", alignment: .right),
+        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(for: .top), help: "顶对齐", alignment: .top),
+        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(for: .centerVertically),
+             help: "垂直居中", alignment: .centerVertically),
+        Item(symbol: ZoomInspectorSymbols.alignmentSymbol(for: .bottom), help: "底对齐", alignment: .bottom),
     ]
 
     private static let distributeItems: [Item] = [
@@ -360,7 +364,7 @@ struct AlignmentButtonRow: View {
 
     private static let height: CGFloat = 22
 
-    init(onAlign: @escaping (Int, Int) -> Void) {
+    init(onAlign: @escaping (InspectorAlignment) -> Void) {
         self.onAlign = onAlign
     }
 
@@ -384,7 +388,11 @@ struct AlignmentButtonRow: View {
     }
 
     private func alignButton(_ item: Item) -> some View {
-        Button { onAlign(item.horizontal, item.vertical) } label: {
+        Button {
+            // 分布钮 alignment 为 nil → 动作留空（即便日后被翻开也不会误触对齐）
+            guard let alignment = item.alignment else { return }
+            onAlign(alignment)
+        } label: {
             Image(systemName: item.symbol)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(OmiStyle.subtleText)

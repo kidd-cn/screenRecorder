@@ -1,0 +1,448 @@
+import XCTest
+
+@testable import Hummingbird
+
+/// 画面面板模型层钉测（Task 13a）：Y 关键帧写接口加固 / T 写入口合并 / U 行级重置 /
+/// V 等比缩放开关 / Z 单轴对齐。全部逻辑在模型层，不碰面板 UI。
+/// 装配同 `TransformKeyframeModelTests`（真实影片夹具，4s——播放头落点 1/2/3s 需在成片时长内）。
+@MainActor
+final class InspectorPanelModelTests: XCTestCase {
+    private func makeModel() async throws -> (model: ZoomEditorModel, listViewModel: RecordingListViewModel) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("InspectorPanel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("画面面板夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        return (model, vm)
+    }
+
+    /// 草稿修改时间（`loadMediaInfo` 已写过一次草稿 → 非 nil）。
+    private func draftModificationDate(of model: ZoomEditorModel) -> Date? {
+        let url = RecordingListViewModel.draftURL(for: model.item.url)
+        return (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+
+    /// 与上一次草稿落盘拉开时间戳（保证其后的重写 mtime 严格更晚）。
+    private func separateDraftTimestamp() async {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+
+    /// 断言草稿 mtime 严格晚于基准（两者皆须非 nil）。
+    private func assertDraftRewritten(after baseline: Date?, of model: ZoomEditorModel, _ message: String,
+                                      file: StaticString = #filePath, line: UInt = #line) {
+        let now = draftModificationDate(of: model)
+        XCTAssertNotNil(now, "草稿存在", file: file, line: line)
+        XCTAssertNotNil(baseline, "基准 mtime 非 nil", file: file, line: line)
+        guard let now, let baseline else { return }
+        XCTAssertGreaterThan(now, baseline, message, file: file, line: line)
+    }
+
+    // MARK: Ruling T（写入口合并：一次手势 = 一条撤销 + 一次落盘）
+
+    /// 合并期内连续 3 次改缩放 → undo() 一次回到手势前的值（栈里只有一条）。
+    func testCoalescedEditUndoesWholeGestureInOneStep() async throws {
+        let (model, _) = try await makeModel()
+        model.beginCoalescedEdit()
+        model.setTransformValue(.scale, 1.1)
+        model.setTransformValue(.scale, 1.2)
+        model.setTransformValue(.scale, 1.3)
+        model.endCoalescedEdit()
+        XCTAssertEqual(model.transform.scale, 1.3, accuracy: 1e-9, "期内每次写都落到模型（预览实时）")
+        model.undo()
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9, "一次 undo 回到手势前")
+        XCTAssertFalse(model.canUndo, "整段手势只压了一条撤销记录")
+        model.redo()
+        XCTAssertEqual(model.transform.scale, 1.3, accuracy: 1e-9, "redo 回到手势末态")
+    }
+
+    /// 合并期内草稿不被重写（mtime 不变、盘上仍是手势前的值），结束后重写一次。
+    func testCoalescedEditDefersDraftWriteUntilEnd() async throws {
+        let (model, vm) = try await makeModel()
+        // 与 loadMediaInfo 的那次落盘拉开时间戳，保证 end 的重写严格更晚
+        await separateDraftTimestamp()
+        let before = draftModificationDate(of: model)
+        XCTAssertNotNil(before, "loadMediaInfo 已写过草稿")
+
+        model.beginCoalescedEdit()
+        model.setTransformValue(.scale, 2.0)
+        model.setTransformValue(.scale, 2.5)
+        XCTAssertEqual(draftModificationDate(of: model), before, "合并期内草稿不被重写")
+        XCTAssertEqual(loadDraft(model, vm).transform.scale, 1.0, accuracy: 1e-9, "盘上仍是手势前的值")
+
+        model.endCoalescedEdit()
+        assertDraftRewritten(after: before, of: model, "结束后草稿被重写一次")
+        XCTAssertEqual(loadDraft(model, vm).transform.scale, 2.5, accuracy: 1e-9, "盘上是手势末态")
+    }
+
+    /// 合并期内的无变化编辑：不压栈、也不算「期内已有变化」——其后的首次真变化仍按首次压栈。
+    func testCoalescedNoOpBeforeFirstRealChangeStillPushesOnce() async throws {
+        let (model, _) = try await makeModel()
+        model.beginCoalescedEdit()
+        model.setTransformValue(.scale, 1.0) // 无变化（Task 10a 直接返回）
+        model.setTransformValue(.scale, 1.5) // 首次真变化 → 压栈
+        model.setTransformValue(.scale, 1.5) // 无变化
+        model.endCoalescedEdit()
+        XCTAssertTrue(model.canUndo)
+        model.undo()
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9)
+        XCTAssertFalse(model.canUndo, "恰一条：无变化编辑没压栈、也没抢走「首次」名额")
+    }
+
+    /// 整个合并期只有无变化编辑 → end 什么都不做：不存草稿（mtime 不变）、不压栈。
+    func testCoalescedSessionWithoutChangesDoesNothing() async throws {
+        let (model, _) = try await makeModel()
+        await separateDraftTimestamp()
+        let before = draftModificationDate(of: model)
+        XCTAssertNotNil(before)
+        model.beginCoalescedEdit()
+        model.setTransformValue(.scale, 1.0)
+        model.setTransformValue(.offsetX, 0)
+        model.endCoalescedEdit()
+        XCTAssertEqual(draftModificationDate(of: model), before, "无变化 → 结束时不存草稿")
+        XCTAssertFalse(model.canUndo, "无变化 → 不压栈")
+    }
+
+    /// 未合并时逐次压栈（现状不变）。
+    func testUncoalescedEditsPushUndoPerEdit() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 1.1)
+        model.setTransformValue(.scale, 1.2)
+        model.setTransformValue(.scale, 1.3)
+        model.undo()
+        XCTAssertEqual(model.transform.scale, 1.2, accuracy: 1e-9)
+        model.undo()
+        XCTAssertEqual(model.transform.scale, 1.1, accuracy: 1e-9)
+        model.undo()
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9)
+        XCTAssertFalse(model.canUndo)
+    }
+
+    /// 嵌套（begin 两次 end 两次）：口径为计数——最外层 end 才收口；内层 end 不存草稿、
+    /// 内层 end 之后到外层 end 之间的编辑仍并入同一手势。
+    func testNestedCoalescedEditClosesAtOutermostEnd() async throws {
+        let (model, vm) = try await makeModel()
+        await separateDraftTimestamp()
+        let before = draftModificationDate(of: model)
+        XCTAssertNotNil(before)
+        model.beginCoalescedEdit()
+        model.beginCoalescedEdit()
+        model.setTransformValue(.scale, 1.5)
+        model.endCoalescedEdit() // 内层：仍在合并期
+        XCTAssertEqual(draftModificationDate(of: model), before, "内层 end 不收口、不存草稿")
+        XCTAssertEqual(loadDraft(model, vm).transform.scale, 1.0, accuracy: 1e-9)
+        model.setTransformValue(.scale, 1.8)
+        model.endCoalescedEdit() // 外层：收口
+        assertDraftRewritten(after: before, of: model, "外层 end 收口存草稿")
+        XCTAssertEqual(loadDraft(model, vm).transform.scale, 1.8, accuracy: 1e-9)
+        model.undo()
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9, "两次编辑同属一条撤销记录")
+        XCTAssertFalse(model.canUndo)
+    }
+
+    /// 未 begin 就 end：不崩、不错位——什么都不做，其后的 begin/end 照常工作。
+    func testEndCoalescedEditWithoutBeginIsNoOp() async throws {
+        let (model, _) = try await makeModel()
+        await separateDraftTimestamp()
+        let before = draftModificationDate(of: model)
+        XCTAssertNotNil(before)
+        model.endCoalescedEdit()
+        XCTAssertEqual(draftModificationDate(of: model), before, "多余的 end 不存草稿")
+        XCTAssertFalse(model.canUndo)
+
+        model.beginCoalescedEdit()
+        model.setTransformValue(.scale, 1.5)
+        model.endCoalescedEdit()
+        assertDraftRewritten(after: before, of: model, "多余的 end 没有吞掉下一次合并期")
+        model.undo()
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9)
+    }
+
+    private func loadDraft(_ model: ZoomEditorModel, _ vm: RecordingListViewModel) -> EditDocument {
+        vm.loadDraft(for: model.item, sourceDuration: 4)
+    }
+
+    // MARK: Ruling U（行级重置）
+
+    /// 有关键帧时重置 → 摘掉该属性全部关键帧（全 nil 帧删除）+ 静态值回默认；前后 false / true。
+    func testResetTransformPropertyClearsKeyframesAndRestoresDefault() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 1.5) // 静态
+        model.seek(to: 1); model.toggleTransformKeyframe(.scale) // 帧 @1 = 1.5
+        model.seek(to: 3); model.toggleTransformKeyframe(.scale) // 帧 @3 = 1.5
+        XCTAssertEqual(model.transformKeyframeTimes(.scale), [1, 3])
+        XCTAssertFalse(model.isTransformPropertyDefault(.scale), "有关键帧 → 非默认")
+
+        model.resetTransformProperty(.scale)
+        XCTAssertTrue(model.transformKeyframeTimes(.scale).isEmpty, "关键帧清空")
+        XCTAssertTrue(model.keyframes.isEmpty, "帧因此全 nil → 整帧删除")
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9, "静态值回默认")
+        XCTAssertTrue(model.isTransformPropertyDefault(.scale))
+    }
+
+    /// 其它属性的关键帧不受影响：同帧上的音量保留（scale 置 nil）、他属性的帧原样。
+    func testResetTransformPropertyKeepsOtherPropertiesKeyframes() async throws {
+        let (model, _) = try await makeModel()
+        model.addKeyframe(at: 1, volume: 0.5)
+        model.seek(to: 1); model.toggleTransformKeyframe(.scale) // 并入 @1：scale + volume
+        model.seek(to: 2); model.toggleTransformKeyframe(.offsetX) // @2：offsetX
+        model.seek(to: 3); model.toggleTransformKeyframe(.scale) // @3：scale
+        XCTAssertEqual(model.keyframes.count, 3)
+
+        model.resetTransformProperty(.scale)
+        XCTAssertTrue(model.transformKeyframeTimes(.scale).isEmpty)
+        XCTAssertEqual(model.transformKeyframeTimes(.offsetX), [2], "他属性关键帧不受影响")
+        XCTAssertEqual(model.keyframes.count, 2, "@3 全 nil 删除；@1（volume）、@2（offsetX）留")
+        XCTAssertEqual(model.keyframes[0].outputTime, 1, accuracy: 1e-9)
+        XCTAssertNil(model.keyframes[0].scale, "@1 只摘 scale")
+        XCTAssertEqual(model.keyframes[0].volume ?? 0, 0.5, accuracy: 1e-9, "同帧音量保留")
+        XCTAssertEqual(model.keyframes[1].outputTime, 2, accuracy: 1e-9)
+        XCTAssertNotNil(model.keyframes[1].offsetX)
+    }
+
+    /// 六个变换属性逐一：恒等 → true；静态非默认 → false；重置 → true；静态默认但有关键帧 → false。
+    /// scaleY 的默认是 nil（等比）。
+    func testIsTransformPropertyDefaultAndResetPerProperty() async throws {
+        let (model, _) = try await makeModel()
+        let nonDefault: [(EditKeyframe.Property, Double)] = [
+            (.scale, 1.5), (.scaleY, 1.2), (.offsetX, 0.1), (.offsetY, -0.2),
+            (.rotationDegrees, 15), (.cornerRadius, 0.1),
+        ]
+        for (property, value) in nonDefault {
+            XCTAssertTrue(model.isTransformPropertyDefault(property), "\(property) 恒等为默认")
+            model.setTransformValue(property, value)
+            XCTAssertFalse(model.isTransformPropertyDefault(property), "\(property) 静态非默认 → false")
+            model.resetTransformProperty(property)
+            XCTAssertTrue(model.isTransformPropertyDefault(property), "\(property) 重置后 → true")
+            // 静态已是默认、但该属性有帧 → 仍非默认；重置摘帧
+            model.seek(to: 1)
+            model.toggleTransformKeyframe(property)
+            XCTAssertFalse(model.isTransformPropertyDefault(property), "\(property) 有关键帧 → false")
+            model.resetTransformProperty(property)
+            XCTAssertTrue(model.isTransformPropertyDefault(property))
+        }
+        XCTAssertTrue(model.transform.isIdentity)
+        XCTAssertNil(model.transform.scaleY, "scaleY 默认 nil（等比）")
+        XCTAssertTrue(model.keyframes.isEmpty)
+    }
+
+    /// 已是默认且无关键帧 → 重置是无变化编辑：不压栈。
+    func testResetTransformPropertyWhenAlreadyDefaultIsNoOp() async throws {
+        let (model, _) = try await makeModel()
+        model.resetTransformProperty(.scale)
+        XCTAssertFalse(model.canUndo, "无变化不压栈")
+    }
+
+    // MARK: Ruling V（等比缩放开关）
+
+    /// 等比下关 → scaleY = 播放头处**生效** scale（插值，非静态）且画面不变；再开 → scaleY nil。
+    func testProportionalScaleOffWritesEffectiveScaleAndKeepsPicture() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 1.5) // 静态 1.5
+        model.seek(to: 1); model.toggleTransformKeyframe(.scale)
+        model.setTransformValue(.scale, 1.0) // 帧 @1 = 1.0
+        model.seek(to: 3); model.setTransformValue(.scale, 3.0) // 帧间 → 落帧 @3 = 3.0
+        model.seek(to: 2) // @2 插值 = 2.0
+        XCTAssertTrue(model.isProportionalScale)
+        let before = model.effectiveTransform(atOutputTime: 2)
+        XCTAssertEqual(before.scale, 2.0, accuracy: 1e-9)
+
+        model.setProportionalScale(false)
+        XCTAssertEqual(model.transform.scaleY ?? 0, 2.0, accuracy: 1e-9, "scaleY = 播放头处生效 scale")
+        XCTAssertNotEqual(model.transform.scaleY ?? 0, model.transform.scale, "不取静态 1.5")
+        XCTAssertFalse(model.isProportionalScale)
+        // 画面不变：nil scaleY 在渲染侧解析为跟随 scale（OfflineZoomRenderer `scaleY ?? scale`）；
+        // 结构体的 scaleY 由 nil → 2.0 本身不等，故比较解析后的纵向缩放及其余字段。
+        let after = model.effectiveTransform(atOutputTime: 2)
+        XCTAssertEqual(after.scale, before.scale, accuracy: 1e-9)
+        XCTAssertEqual(after.scaleY ?? after.scale, before.scaleY ?? before.scale, accuracy: 1e-9, "纵向缩放所见不变")
+        XCTAssertEqual(after.offsetX, before.offsetX, accuracy: 1e-9)
+        XCTAssertEqual(after.offsetY, before.offsetY, accuracy: 1e-9)
+        XCTAssertEqual(after.rotationDegrees, before.rotationDegrees, accuracy: 1e-9)
+        XCTAssertEqual(after.cornerRadius, before.cornerRadius, accuracy: 1e-9)
+        XCTAssertEqual(after.flipH, before.flipH)
+
+        model.setProportionalScale(true)
+        XCTAssertNil(model.transform.scaleY)
+        XCTAssertTrue(model.isProportionalScale)
+    }
+
+    /// 关时 scaleY 已有值 → 不改动（也不压栈）。
+    func testProportionalScaleOffKeepsExistingScaleY() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scaleY, 1.2) // 显式非等比（静态）
+        XCTAssertFalse(model.isProportionalScale)
+        XCTAssertTrue(model.canUndo)
+        model.setProportionalScale(false)
+        XCTAssertEqual(model.transform.scaleY ?? 0, 1.2, accuracy: 1e-9, "已有值不改动")
+        model.undo()
+        XCTAssertNil(model.transform.scaleY, "只有 setTransformValue 那一条——setProportionalScale(false) 没压栈")
+    }
+
+    /// scaleY 有关键帧 → isProportionalScale == false；开启后关键帧被摘掉。已等比时开启是无变化。
+    func testProportionalScaleOnRemovesScaleYKeyframes() async throws {
+        let (model, _) = try await makeModel()
+        XCTAssertTrue(model.isProportionalScale)
+        model.setProportionalScale(true)
+        XCTAssertFalse(model.canUndo, "已等比 → 无变化不压栈")
+
+        model.seek(to: 1); model.toggleTransformKeyframe(.scaleY) // @1：scaleY = 生效 scale 1.0
+        model.seek(to: 3); model.toggleTransformKeyframe(.scaleY)
+        XCTAssertEqual(model.transformKeyframeTimes(.scaleY), [1, 3])
+        XCTAssertFalse(model.isProportionalScale, "scaleY 有关键帧 → 非等比（静态 scaleY 仍 nil）")
+        XCTAssertNil(model.transform.scaleY)
+
+        model.setProportionalScale(true)
+        XCTAssertTrue(model.transformKeyframeTimes(.scaleY).isEmpty, "scaleY 关键帧被摘掉")
+        XCTAssertTrue(model.keyframes.isEmpty, "帧因此全 nil → 删除")
+        XCTAssertNil(model.transform.scaleY)
+        XCTAssertTrue(model.isProportionalScale)
+    }
+
+    // MARK: Ruling Z（单轴对齐）
+
+    /// 六个方向各自只动一个轴，另一轴保持原值。scale 0.5 → margin 0.25。
+    func testAlignTransformMovesOnlyOneAxis() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 0.5)
+        let margin = 0.25
+        let horizontal: [(InspectorAlignment, Double)] = [
+            (.left, -margin), (.centerHorizontally, 0), (.right, margin),
+        ]
+        for (alignment, expectedX) in horizontal {
+            model.setTransformValue(.offsetX, 0.1)
+            model.setTransformValue(.offsetY, 0.2)
+            model.alignTransform(alignment)
+            XCTAssertEqual(model.transform.offsetX, expectedX, accuracy: 1e-9, "\(alignment) 只动 X")
+            XCTAssertEqual(model.transform.offsetY, 0.2, accuracy: 1e-9, "\(alignment) 不动 Y")
+        }
+        let vertical: [(InspectorAlignment, Double)] = [
+            (.top, margin), (.centerVertically, 0), (.bottom, -margin),
+        ]
+        for (alignment, expectedY) in vertical {
+            model.setTransformValue(.offsetX, 0.1)
+            model.setTransformValue(.offsetY, 0.2)
+            model.alignTransform(alignment)
+            XCTAssertEqual(model.transform.offsetY, expectedY, accuracy: 1e-9, "\(alignment) 只动 Y")
+            XCTAssertEqual(model.transform.offsetX, 0.1, accuracy: 1e-9, "\(alignment) 不动 X")
+        }
+    }
+
+    /// 缩放 ≥ 1（画面填满/超出画布）时 margin 为 0：贴边无意义，对齐即归零——与既有公式一致。
+    /// 注：brief 写「缩放 < 1 时 margin 为 0」把不等号写反了：`max((1 − scale)/2, 0)` 在 scale < 1 时
+    /// 为正（既有钉测：0.5 → 0.25），≥ 1 时才为 0。本条按公式与现状钉。
+    func testAlignTransformMarginIsZeroWhenScaleExceedsOne() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 2.0)
+        model.setTransformValue(.offsetX, 0.3)
+        model.setTransformValue(.offsetY, -0.3)
+        model.alignTransform(.left)
+        XCTAssertEqual(model.transform.offsetX, 0, accuracy: 1e-9, "scale > 1 → margin 0")
+        XCTAssertEqual(model.transform.offsetY, -0.3, accuracy: 1e-9, "另一轴不动")
+        model.alignTransform(.top)
+        XCTAssertEqual(model.transform.offsetY, 0, accuracy: 1e-9, "scale > 1 → margin 0")
+    }
+
+    /// 偏移已有关键帧且播放头在帧上 → 改的是该帧（不是被关键帧盖住的静态字段）；帧间 → 落新帧。
+    func testAlignTransformEditsKeyframeWhenOffsetHasKeyframesAtPlayhead() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 0.5)
+        model.seek(to: 1); model.toggleTransformKeyframe(.offsetX) // @1 = 0
+        model.seek(to: 3); model.toggleTransformKeyframe(.offsetX) // @3 = 0
+        XCTAssertEqual(model.transformKeyframeTimes(.offsetX), [1, 3])
+
+        model.seek(to: 1)
+        model.alignTransform(.right)
+        XCTAssertEqual(model.transformKeyframeTimes(.offsetX), [1, 3], "播放头在帧上 → 不增帧")
+        XCTAssertEqual(model.keyframes.first { $0.outputTime == 1 }?.offsetX ?? 0, 0.25, accuracy: 1e-9,
+                       "改的是 @1 那一帧")
+        XCTAssertEqual(model.transform.offsetX, 0, accuracy: 1e-9, "静态字段不被改写")
+        XCTAssertEqual(model.effectiveTransform(atOutputTime: 1).offsetX, 0.25, accuracy: 1e-9,
+                       "播放头处所见 = 对齐后（按钮不是没反应）")
+
+        model.seek(to: 2)
+        model.alignTransform(.left)
+        XCTAssertEqual(model.transformKeyframeTimes(.offsetX), [1, 2, 3], "帧间 → 落新帧")
+        XCTAssertEqual(model.keyframes.first { $0.outputTime == 2 }?.offsetX ?? 0, -0.25, accuracy: 1e-9)
+    }
+
+    /// 对齐只动一个轴：另一轴若有关键帧也不受波及。
+    func testAlignTransformLeavesOtherAxisKeyframesIntact() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 0.5)
+        model.seek(to: 1); model.toggleTransformKeyframe(.offsetY) // @1：offsetY = 0
+        model.alignTransform(.right)
+        XCTAssertEqual(model.transformKeyframeTimes(.offsetY), [1], "Y 轴帧原样")
+        XCTAssertEqual(model.keyframes.first?.offsetY ?? 0, 0, accuracy: 1e-9)
+        XCTAssertEqual(model.transform.offsetX, 0.25, accuracy: 1e-9)
+    }
+
+    // MARK: Ruling Z（组件侧：对齐条签名）
+
+    /// 六 case、顺序同 brief；两个「居中」的符号可区分（旧 (0, 0) 口径分不开——Ruling Z 的起因）。
+    /// 纯函数钉：`AlignmentButtonRow` 的回调本身是 SwiftUI 视图内部，无法在模型层测试里触达。
+    func testInspectorAlignmentCasesAndSymbols() {
+        XCTAssertEqual(InspectorAlignment.allCases,
+                       [.left, .centerHorizontally, .right, .top, .centerVertically, .bottom])
+        let symbols = InspectorAlignment.allCases.map { ZoomInspectorSymbols.alignmentSymbol(for: $0) }
+        XCTAssertEqual(Set(symbols).count, 6, "六向符号互不相同（水平居中 ≠ 垂直居中）")
+    }
+
+    // MARK: Ruling Y（关键帧写接口加固）
+
+    /// 非有限值入口守卫：NaN 经「并入同刻帧」会让 validate 把整帧丢掉，连带丢掉该帧上的音量。
+    func testNonFiniteValueIsIgnoredAndKeepsSameTimeVolumeFrame() async throws {
+        let (model, _) = try await makeModel()
+        model.addKeyframe(at: 0, volume: 0.5) // 播放头 @0
+        model.toggleTransformKeyframe(.scale) // 并入同刻帧：scale 1.0 + volume 0.5
+        XCTAssertEqual(model.keyframes.count, 1)
+        let before = model.clipsDocument
+
+        model.setTransformValue(.scale, .nan)
+        XCTAssertEqual(model.keyframes.count, 1, "同刻帧未被 validate 丢掉")
+        guard let frame = model.keyframes.first else { return }
+        XCTAssertEqual(model.clipsDocument, before, "NaN 不改文档（落帧路径）")
+        XCTAssertEqual(frame.volume ?? 0, 0.5, accuracy: 1e-9, "同刻已有的音量帧还在")
+        XCTAssertEqual(frame.scale ?? 0, 1.0, accuracy: 1e-9, "帧上 scale 原值不动")
+        // 非有限值不压栈：一次 undo 回到的是 toggle 之前（scale 帧尚无、volume 帧已在），
+        // 而不是停在原地——若 NaN 压了栈，undo 只会回到 == before 的现状。
+        model.undo()
+        XCTAssertNotEqual(model.clipsDocument, before, "undo 越过了 NaN 之前的那条记录")
+        XCTAssertEqual(model.keyframes.first?.scale, nil, "回到 toggle 之前：帧上无 scale")
+        XCTAssertEqual(model.keyframes.first?.volume ?? 0, 0.5, accuracy: 1e-9, "volume 帧仍在")
+
+        // 静态路径（该属性现已无帧）同样拒收 ±∞：不写静态字段、不算一次编辑（redo 未清）
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9)
+        XCTAssertTrue(model.canRedo)
+        model.setTransformValue(.scale, .infinity)
+        model.setTransformValue(.scale, -.infinity)
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9, "±∞ 不写静态字段")
+        XCTAssertTrue(model.canRedo, "±∞ 未被当作编辑")
+    }
+
+    /// keyframeKeyPaths 表完整性的行为钉（表与断言皆私有、无法直接单测）：六个变换属性都必须能经
+    /// 「落帧」路径写到帧上——漏配 keyPath 的属性会静默无操作。每轮只留一帧，轮末删掉。
+    func testEveryTransformPropertyWritesThroughKeyframePath() async throws {
+        let (model, _) = try await makeModel()
+        let cases: [(EditKeyframe.Property, Double)] = [
+            (.scale, 1.5), (.scaleY, 1.2), (.offsetX, 0.1), (.offsetY, -0.2),
+            (.rotationDegrees, 15), (.cornerRadius, 0.1),
+        ]
+        for (property, value) in cases {
+            model.seek(to: 1)
+            model.toggleTransformKeyframe(property) // 先落一帧 → 该属性进入「已有关键帧」
+            model.setTransformValue(property, value)
+            // nil → NaN：accuracy 比较恒假，等价于「必须写上了」
+            XCTAssertEqual(model.keyframes.first?.value(of: property) ?? .nan, value, accuracy: 1e-9,
+                           "\(property) 经 keyPath 写入帧")
+            XCTAssertEqual(model.keyframes.count, 1)
+            model.removeKeyframe(at: 0)
+        }
+    }
+}

@@ -1642,9 +1642,9 @@ final class AdjustModelTests: XCTestCase {
         model.resetAdjust()
         XCTAssertTrue(model.adjust.isIdentity)
 
-        // 对齐：缩放 0.5 时右对齐 → offsetX = 0.25
+        // 对齐：缩放 0.5 时右对齐 → offsetX = 0.25（Task 13a：改单轴签名，期望值不变）
         model.setTransform(EditTransform(scale: 0.5))
-        model.alignTransform(horizontal: 1, vertical: 0)
+        model.alignTransform(.right)
         XCTAssertEqual(model.transform.offsetX, 0.25, accuracy: 1e-9)
         XCTAssertEqual(model.transform.offsetY, 0, accuracy: 1e-9)
     }

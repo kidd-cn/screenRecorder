@@ -655,14 +655,60 @@ final class ZoomEditorModel: ObservableObject {
         applyClipEdit { $0.transform = .identity }
     }
 
-    /// 对齐预设（剪映 02.png 六向对齐）：按当前缩放把内容贴到画布边。
-    func alignTransform(horizontal: Int, vertical: Int) {
-        // horizontal: -1 左 / 0 中 / 1 右；vertical: -1 下 / 0 中 / 1 上（CI y 向上）
-        var next = transform
-        let margin = max((1 - next.scale) / 2, 0)
-        next.offsetX = Double(horizontal) * margin
-        next.offsetY = Double(vertical) * margin
-        setTransform(next)
+    /// 单轴对齐（Task 13a Ruling Z；剪映 02.png 六向对齐）：**只动一个轴，另一轴不变**。
+    /// `margin = max((1 − scale) / 2, 0)`（同旧算法，scale 取静态 `transform.scale`）：
+    /// left → offsetX = −margin、right → +margin、centerHorizontally → 0；
+    /// top → offsetY = +margin、bottom → −margin、centerVertically → 0（CI y 向上）。
+    /// 写入走 `setTransformValue`：偏移已有关键帧时直接改静态字段会被关键帧盖住，看起来像按钮没反应。
+    func alignTransform(_ alignment: InspectorAlignment) {
+        let margin = max((1 - transform.scale) / 2, 0)
+        switch alignment {
+        case .left: setTransformValue(.offsetX, -margin)
+        case .centerHorizontally: setTransformValue(.offsetX, 0)
+        case .right: setTransformValue(.offsetX, margin)
+        case .top: setTransformValue(.offsetY, margin)
+        case .centerVertically: setTransformValue(.offsetY, 0)
+        case .bottom: setTransformValue(.offsetY, -margin)
+        }
+    }
+
+    /// 行级重置（Task 13a Ruling U）：经 `applyClipEdit`，**摘掉该属性的全部关键帧**（帧因此
+    /// 全 nil 的整帧删除）并把静态字段写回默认（scale → 1、scaleY → nil、offsetX / offsetY /
+    /// rotationDegrees / cornerRadius → 0）。不能走 `setTransformValue` 同语义——该属性已有
+    /// 关键帧时那会在播放头处落一个关键帧，而不是重置。`.volume` → 不操作。
+    func resetTransformProperty(_ property: EditKeyframe.Property) {
+        guard property != .volume else { Self.assertNotVolume(property, caller: #function); return }
+        applyClipEdit { document in
+            document.keyframes = Self.removingAllKeyframes(of: property, from: document.keyframes)
+            Self.writeDefault(of: property, to: &document.transform)
+        }
+    }
+
+    /// 该属性是否为默认（行尾 ↺ 置灰口径）：**没有任何关键帧**且静态值为默认（scaleY 的默认是 nil）。
+    func isTransformPropertyDefault(_ property: EditKeyframe.Property) -> Bool {
+        !hasAnyKeyframe(property)
+            && Self.staticValue(of: property, in: transform) == Self.defaultValue(of: property)
+    }
+
+    /// 等比缩放开关状态（Task 13a Ruling V）：没有 scaleY 关键帧且 `transform.scaleY == nil`。
+    var isProportionalScale: Bool {
+        !hasAnyKeyframe(.scaleY) && transform.scaleY == nil
+    }
+
+    /// 等比缩放开关：开 → 摘掉 scaleY 的全部关键帧 + `transform.scaleY = nil`；
+    /// 关 → `transform.scaleY = 当前生效的 scale`（`effectiveTransform(atOutputTime: playhead).scale`），
+    /// **除非它已有值**（已有值时不改动）。
+    func setProportionalScale(_ on: Bool) {
+        if on {
+            applyClipEdit { document in
+                document.keyframes = Self.removingAllKeyframes(of: .scaleY, from: document.keyframes)
+                document.transform.scaleY = nil
+            }
+            return
+        }
+        guard transform.scaleY == nil else { return }
+        let effectiveScale = clipsDocument.effectiveTransform(atOutputTime: playhead).scale
+        applyClipEdit { $0.transform.scaleY = effectiveScale }
     }
 
     // MARK: 变换关键帧（剪映自动落帧手感）+ 混合 / 旋转 90° / 翻转（02.png 复刻 Task 9）
@@ -670,10 +716,24 @@ final class ZoomEditorModel: ObservableObject {
     // addKeyframe/moveKeyframe/removeKeyframe/setSourceVolume），读接口按属性泛化天然可用。
 
     /// 属性 ↔ `EditKeyframe` 字段（七属性皆 `Double?`，单表统一读写）。
-    private static let keyframeKeyPaths: [EditKeyframe.Property: WritableKeyPath<EditKeyframe, Double?>] = [
-        .volume: \.volume, .scale: \.scale, .scaleY: \.scaleY, .offsetX: \.offsetX,
-        .offsetY: \.offsetY, .rotationDegrees: \.rotationDegrees, .cornerRadius: \.cornerRadius,
-    ]
+    /// 表完整性断言（Task 9 评审）：新增 `Property` 而漏配 keyPath → 该属性的写接口静默无操作，
+    /// 首次触表即断（静态存储属性惰性初始化，闭包内断言恰在首次读表时执行一次）。
+    private static let keyframeKeyPaths: [EditKeyframe.Property: WritableKeyPath<EditKeyframe, Double?>] = {
+        let table: [EditKeyframe.Property: WritableKeyPath<EditKeyframe, Double?>] = [
+            .volume: \.volume, .scale: \.scale, .scaleY: \.scaleY, .offsetX: \.offsetX,
+            .offsetY: \.offsetY, .rotationDegrees: \.rotationDegrees, .cornerRadius: \.cornerRadius,
+        ]
+        assert(table.count == EditKeyframe.Property.allCases.count,
+               "keyframeKeyPaths 须覆盖 EditKeyframe.Property 全部 case（漏配 = 写接口静默无操作）")
+        return table
+    }()
+
+    /// `.volume` 误入变换写接口：DEBUG 下断言（测试宿主亦 DEBUG——钉测不要真传）；RELEASE 静默无操作。
+    private static func assertNotVolume(_ property: EditKeyframe.Property, caller: StaticString) {
+        #if DEBUG
+        assertionFailure("\(caller)：\(property) 非变换属性，写接口不操作（音量走 addKeyframe / setSourceVolume）")
+        #endif
+    }
 
     /// 该属性是否已有任何关键帧（「已有关键帧」口径：存在该属性非 nil 的帧；只有 volume
     /// 的帧不算任何变换属性的关键帧）。
@@ -695,8 +755,11 @@ final class ZoomEditorModel: ObservableObject {
     /// 写 `Double?` 字段 = 显式脱离等比）；**已有关键帧** → 播放头 ±1e-6 内有带该属性的帧
     /// 则改该帧，否则落帧（并入同刻既有帧）。经 `applyClipEdit`（撤销栈/草稿）。
     /// `.volume` 非变换属性 → 不操作（音量走 addKeyframe/moveKeyframe/setSourceVolume）。
+    /// 非有限值入口拒收（Ruling Y）：NaN 经「并入同刻帧」会让 validate 把整帧丢掉，连带丢掉
+    /// 该帧上的音量。
     func setTransformValue(_ property: EditKeyframe.Property, _ value: Double) {
-        guard property != .volume else { return }
+        guard property != .volume else { Self.assertNotVolume(property, caller: #function); return }
+        guard value.isFinite else { return }
         guard hasAnyKeyframe(property) else {
             applyClipEdit { document in
                 Self.writeStatic(value, of: property, to: &document.transform)
@@ -715,7 +778,7 @@ final class ZoomEditorModel: ObservableObject {
     /// 的对应属性（scaleY 等比 nil → 回落**生效** `scale`——所见即所落，打帧瞬间画面不变；
     /// 属性不能落 nil）。
     func toggleTransformKeyframe(_ property: EditKeyframe.Property) {
-        guard property != .volume else { return }
+        guard property != .volume else { Self.assertNotVolume(property, caller: #function); return }
         let time = playhead
         if hasTransformKeyframe(atPlayhead: property) {
             applyClipEdit { document in
@@ -724,7 +787,8 @@ final class ZoomEditorModel: ObservableObject {
             return
         }
         let effective = clipsDocument.effectiveTransform(atOutputTime: time)
-        guard let value = currentValue(of: property, in: effective) else { return }
+        // 非有限值守卫（Ruling Y，防御性：生效值已过 validated 收口，公开路径实际到不了非有限）
+        guard let value = currentValue(of: property, in: effective), value.isFinite else { return }
         applyClipEdit { document in
             document.keyframes = Self.upsertingKeyframe(
                 property, value: value, at: time, in: document.keyframes)
@@ -807,6 +871,53 @@ final class ZoomEditorModel: ObservableObject {
         var result = keyframes
         result[index][keyPath: keyPath] = nil
         return EditKeyframe.validate(result)
+    }
+
+    /// 摘除某属性的全部关键帧（行级重置 / 等比开关用）：逐帧该属性置 nil，帧因此全 nil →
+    /// validate 整帧丢弃；同帧上的其它属性（如 volume）原样保留。
+    private static func removingAllKeyframes(of property: EditKeyframe.Property,
+                                             from keyframes: [EditKeyframe]) -> [EditKeyframe] {
+        guard let keyPath = keyframeKeyPaths[property] else { return keyframes }
+        var result = keyframes
+        for index in result.indices { result[index][keyPath: keyPath] = nil }
+        return EditKeyframe.validate(result)
+    }
+
+    /// 属性的静态默认值（行级重置与 isTransformPropertyDefault 共用；scaleY 的默认是 nil = 等比）。
+    private static func defaultValue(of property: EditKeyframe.Property) -> Double? {
+        switch property {
+        case .scale: return 1
+        case .scaleY: return nil
+        case .offsetX, .offsetY, .rotationDegrees, .cornerRadius: return 0
+        case .volume: return nil // 非变换属性（写入口已排除；读口径下「无帧」即默认）
+        }
+    }
+
+    /// 属性的静态值（isTransformPropertyDefault 用；与 defaultValue 同为 `Double?` 便于比较）。
+    private static func staticValue(of property: EditKeyframe.Property, in transform: EditTransform) -> Double? {
+        switch property {
+        case .scale: return transform.scale
+        case .scaleY: return transform.scaleY
+        case .offsetX: return transform.offsetX
+        case .offsetY: return transform.offsetY
+        case .rotationDegrees: return transform.rotationDegrees
+        case .cornerRadius: return transform.cornerRadius
+        case .volume: return nil // 非变换属性
+        }
+    }
+
+    /// 静态字段写回默认（行级重置；调用方已排除 `.volume`）。scaleY 走 nil——`writeStatic` 收
+    /// `Double`、对 scaleY 是「显式脱离等比」，两者语义不同，故分开。
+    private static func writeDefault(of property: EditKeyframe.Property, to transform: inout EditTransform) {
+        switch property {
+        case .scale: transform.scale = 1
+        case .scaleY: transform.scaleY = nil
+        case .offsetX: transform.offsetX = 0
+        case .offsetY: transform.offsetY = 0
+        case .rotationDegrees: transform.rotationDegrees = 0
+        case .cornerRadius: transform.cornerRadius = 0
+        case .volume: break // 非变换属性（入口已排除）
+        }
     }
 
     /// 写静态字段（该属性无关键帧分支）。scaleY 是 `Double?`（nil = 等比），与其余 `Double`
@@ -1149,13 +1260,14 @@ final class ZoomEditorModel: ObservableObject {
     /// 便利持久化，写失败不阻断编辑，失败形态归真机验收观察）。
     /// 无变化去重（Task 10a）：先在副本上算出 validate 后结果，与编辑前文档（本就是
     /// validate 形态）`==` → 直接返回——不压撤销栈、不清 redo、不落库、不存草稿。
+    /// 合并期内（Ruling T）：压栈 / 落盘改走 `commitUndoSnapshot` / `commitDraftSave`。
     private func applyEdit(_ edit: (inout [ZoomSegment]) -> Void) {
         let before = clipsDocument
         var document = before
         edit(&document.zoomSegments)
         let validated = EditDocument.validate(document)
         guard validated != before else { return }
-        pushUndo()
+        commitUndoSnapshot()
         segments = validated.zoomSegments
         clips = validated.clips
         sourceVolume = validated.sourceVolume
@@ -1166,7 +1278,7 @@ final class ZoomEditorModel: ObservableObject {
         adjust = validated.adjust
         blendMode = validated.blendMode
         voiceover = validated.voiceover
-        saveDocument()
+        commitDraftSave()
     }
 
     /// 剪除段统一闸：修改 → `CutSegment.validate` → 落库 → 草稿即时存盘（同 applyEdit 纪律）
@@ -1232,6 +1344,45 @@ final class ZoomEditorModel: ObservableObject {
         canRedo = !redoStack.isEmpty
     }
 
+    // MARK: 写入口合并（Task 13a Ruling T：一次手势 = 一条撤销 + 一次落盘）
+
+    /// 合并期深度。口径：**计数**——`beginCoalescedEdit` +1、`endCoalescedEdit` −1、减到 0 收口。
+    /// 嵌套（begin 两次 end 两次）由最外层 end 收口（不错位）；未 begin 就 end → 深度已 0，
+    /// 直接返回（不崩、不吞掉下一次合并期）。
+    private var coalescedEditDepth = 0
+    /// 本次合并期内是否已有过真变化（无变化编辑直接返回、不置位；end 收口时据此决定是否存草稿）。
+    private var coalescedEditChanged = false
+
+    /// 进入合并期（滑杆 `onEditingChanged` 开始拖动时调）：期内首次真变化照常压一条撤销栈
+    ///（快照 = 手势开始前），其后不再压栈、不存草稿、不清 redo；`@Published` 字段仍逐次更新
+    ///（预览实时）。未合并时两个写入口行为与之前逐位一致。
+    func beginCoalescedEdit() {
+        coalescedEditDepth += 1
+    }
+
+    /// 退出合并期（最外层）：期内有过变化 → 存一次草稿并同步撤销标志；没有变化 → 什么都不做。
+    func endCoalescedEdit() {
+        guard coalescedEditDepth > 0 else { return }
+        coalescedEditDepth -= 1
+        guard coalescedEditDepth == 0 else { return }
+        guard coalescedEditChanged else { return }
+        coalescedEditChanged = false
+        saveDocument()
+        syncUndoFlags()
+    }
+
+    /// 写入口压栈决策（两闸共用；无变化已在调用方提前返回）：未合并 → 每次压栈（现状）；
+    /// 合并期内 → 仅首次真变化压栈，其后不压、不清 redo。
+    private func commitUndoSnapshot() {
+        if coalescedEditDepth == 0 || !coalescedEditChanged { pushUndo() }
+        if coalescedEditDepth > 0 { coalescedEditChanged = true }
+    }
+
+    /// 写入口落盘决策：未合并 → 每次存草稿（现状）；合并期内 → 不存，`endCoalescedEdit` 收口时存一次。
+    private func commitDraftSave() {
+        if coalescedEditDepth == 0 { saveDocument() }
+    }
+
     // MARK: 键盘工作流（空格/←→/Home/End 路由在 opener；步进动作在此）
 
     /// 逐帧步进（缺省帧率 1/30s）。
@@ -1251,13 +1402,14 @@ final class ZoomEditorModel: ObservableObject {
     /// 片段流写入口（无变化去重同 applyEdit：validate 后结果 == 编辑前文档 → 直接返回，
     /// 不压撤销栈、不清 redo、不落库、不存草稿——Task 10a；frozen 邻接缝拖拽每个鼠标事件
     /// 一次 moveSeam 曾逐次压栈落盘）。
+    /// 合并期内（Ruling T）：压栈 / 落盘改走 `commitUndoSnapshot` / `commitDraftSave`。
     private func applyClipEdit(_ edit: (inout EditDocument) -> Void) {
         let before = clipsDocument
         var document = before
         edit(&document)
         let validated = EditDocument.validate(document)
         guard validated != before else { return }
-        pushUndo()
+        commitUndoSnapshot()
         clips = validated.clips
         segments = validated.zoomSegments
         sourceVolume = validated.sourceVolume
@@ -1270,7 +1422,7 @@ final class ZoomEditorModel: ObservableObject {
         voiceover = validated.voiceover
         clampTimelineOffset() // 时长可能变短（波纹删除）——平移不得越界
         clampSelections() // 过期选中下标置 nil（防 SwiftUI Binding 越界）
-        saveDocument()
+        commitDraftSave()
     }
 
     /// 草稿落盘（两段表合一文档；尽力而为）。
@@ -1738,14 +1890,13 @@ struct ZoomEditorView: View {
                     .disabled(current.isIdentity)
                     .font(.caption)
             }
-            // 六向对齐（剪映 02.png 对齐按钮组）
+            // 六向对齐（单轴语义，Task 13a Ruling Z）——旧双轴版已删；面板 13b 整体替换，此处仅最小适配
             HStack(spacing: 6) {
-                ForEach(Array([(-1, 1), (0, 1), (1, 1), (-1, 0), (1, -1), (0, -1)].enumerated()),
-                        id: \.offset) { _, pair in
+                ForEach(InspectorAlignment.allCases, id: \.self) { alignment in
                     Button {
-                        model.alignTransform(horizontal: pair.0, vertical: pair.1)
+                        model.alignTransform(alignment)
                     } label: {
-                        Image(systemName: ZoomInspectorSymbols.alignmentSymbol(horizontal: pair.0, vertical: pair.1))
+                        Image(systemName: ZoomInspectorSymbols.alignmentSymbol(for: alignment))
                             .font(.caption)
                     }
                     .help("对齐")
