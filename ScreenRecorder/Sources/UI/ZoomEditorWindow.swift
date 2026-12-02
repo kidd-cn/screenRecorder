@@ -656,25 +656,30 @@ final class ZoomEditorModel: ObservableObject {
     }
 
     /// 单轴对齐（Task 13a Ruling Z；剪映 02.png 六向对齐）：**只动一个轴，另一轴不变**。
-    /// `margin = (1 − scale) / 2`，scale 取**播放头处的生效缩放**（`effectiveTransform(atOutputTime:
-    /// playhead).scale`——缩放已有关键帧、播放头在帧间时静态值 ≠ 用户所见，按静态算会偏离画面）。
-    /// **不带 `max(…, 0)` 钳位**：带符号 margin 同时覆盖两个区间——缩小（scale < 1）margin 为正，
-    /// 放大（scale > 1）margin 为负；内容居中时占 `[(1 − s)/2, (1 + s)/2]`，左缘移到 0 的位移 =
+    /// `margin = (1 − 缩放) / 2`，缩放取**播放头处的生效值**（`effectiveTransform(atOutputTime:
+    /// playhead)`——缩放已有关键帧、播放头在帧间时静态值 ≠ 用户所见，按静态算会偏离画面）。
+    /// **横向用 `scale`、纵向用 `scaleY ?? scale`**（Task 13b 控制者裁定）：非等比模式
+    /// （scaleY 显式设值或有关键帧）下纵向内容尺寸由 scaleY 决定，上下贴边必须按 scaleY 算，
+    /// 否则贴不到边（等比模式 scaleY 为 nil → 回落 scale，与横向同一原则）。
+    /// **不带 `max(…, 0)` 钳位**：带符号 margin 同时覆盖两个区间——缩小（s < 1）margin 为正，
+    /// 放大（s > 1）margin 为负；内容居中时占 `[(1 − s)/2, (1 + s)/2]`，左缘移到 0 的位移 =
     /// `(s − 1)/2`、右缘移到 1 的位移 = `(1 − s)/2`，故左 → `−margin`、右 → `+margin` 恒定成立。
-    /// （旧公式 `max((1 − s)/2, 0)` 在 scale ≥ 1 时恒为 0，放大溢出画布时对齐反而失效——既有缺陷，
+    /// （旧公式 `max((1 − s)/2, 0)` 在 s ≥ 1 时恒为 0，放大溢出画布时对齐反而失效——既有缺陷，
     /// 本任务就地修复；导出与预览都会体现。）
     /// left → offsetX = −margin、right → +margin、centerHorizontally → 0；
     /// top → offsetY = +margin、bottom → −margin、centerVertically → 0（CI y 向上）。
     /// 写入走 `setTransformValue`：偏移已有关键帧时直接改静态字段会被关键帧盖住，看起来像按钮没反应。
     func alignTransform(_ alignment: InspectorAlignment) {
-        let margin = (1 - effectiveTransform(atOutputTime: playhead).scale) / 2
+        let effective = effectiveTransform(atOutputTime: playhead)
+        let horizontalMargin = (1 - effective.scale) / 2
+        let verticalMargin = (1 - (effective.scaleY ?? effective.scale)) / 2
         switch alignment {
-        case .left: setTransformValue(.offsetX, -margin)
+        case .left: setTransformValue(.offsetX, -horizontalMargin)
         case .centerHorizontally: setTransformValue(.offsetX, 0)
-        case .right: setTransformValue(.offsetX, margin)
-        case .top: setTransformValue(.offsetY, margin)
+        case .right: setTransformValue(.offsetX, horizontalMargin)
+        case .top: setTransformValue(.offsetY, verticalMargin)
         case .centerVertically: setTransformValue(.offsetY, 0)
-        case .bottom: setTransformValue(.offsetY, -margin)
+        case .bottom: setTransformValue(.offsetY, -verticalMargin)
         }
     }
 
@@ -1335,6 +1340,10 @@ final class ZoomEditorModel: ObservableObject {
         guard let previous = undoStack.popLast() else { return }
         redoStack.append(currentDocument())
         applyDocument(previous)
+        // 合并期标记复位（Task 13b 控制者裁定）：begin → 编辑（压一条、置「已变化」）→ undo
+        // 弹掉该条 → 若不复位，其后的编辑因「期内已变化」不再压栈（那次编辑不可撤销），且
+        // undo 残留的 redo 不会被清（事后 redo 会跳走新状态）。撤销语义本身不动。
+        coalescedEditChanged = false
         syncUndoFlags()
     }
 
@@ -1342,6 +1351,8 @@ final class ZoomEditorModel: ObservableObject {
         guard let next = redoStack.popLast() else { return }
         undoStack.append(currentDocument())
         applyDocument(next)
+        // 与 undo 同口径复位合并期标记（防御性：undo 已复位，此处保证 redo 后同样从干净态续编）。
+        coalescedEditChanged = false
         syncUndoFlags()
     }
 
@@ -1531,22 +1542,33 @@ struct ZoomEditorView: View {
     @ObservedObject var model: ZoomEditorModel
     @ObservedObject var viewModel: RecordingListViewModel
 
-    /// 右侧检查器页签（剪映 02.png：画面/变速/动画/音频）。
+    /// 右侧检查器页签（Task 13b：按 02.png 自绘页签条——AI 编辑 / 画面 / 音频 / 变速 /
+    /// 动画 / 调整 / AI 效果；AI 编辑与 AI 效果为置灰占位）。`allCases` 顺序 = 条上顺序，
+    /// 与五个面板的内容映射无关（`inspectorContent` 按 case 分派）。
     enum InspectorTab: String, CaseIterable, Identifiable {
-        case video, adjust, speed, animation, audio
+        case video, audio, speed, animation, adjust
         var id: String { rawValue }
         var title: String {
             switch self {
             case .video: return NSLocalizedString("画面", comment: "Inspector tab")
-            case .adjust: return NSLocalizedString("调整", comment: "Inspector tab")
+            case .audio: return NSLocalizedString("音频", comment: "Inspector tab")
             case .speed: return NSLocalizedString("变速", comment: "Inspector tab")
             case .animation: return NSLocalizedString("动画", comment: "Inspector tab")
-            case .audio: return NSLocalizedString("音频", comment: "Inspector tab")
+            case .adjust: return NSLocalizedString("调整", comment: "Inspector tab")
             }
         }
     }
 
-    @State private var inspectorTab: InspectorTab = .video
+    @State private var inspectorTab: InspectorTab
+
+    /// 初始页签注入（Task 13b：快照夹具要拍指定页签；`inspectorTab` 是 `@State private`，
+    /// 外部不可写）。默认 `nil` → 画面，生产行为逐位不变——本段唯一允许的「为了测试」生产改动。
+    init(model: ZoomEditorModel, viewModel: RecordingListViewModel,
+         initialInspectorTab: InspectorTab? = nil) {
+        _model = ObservedObject(wrappedValue: model)
+        _viewModel = ObservedObject(wrappedValue: viewModel)
+        _inspectorTab = State(initialValue: initialInspectorTab ?? .video)
+    }
 
     private var panelBackground: Color { Color(nsColor: .controlBackgroundColor) }
     private var dividerColor: Color { Color(nsColor: .separatorColor) }
@@ -1775,14 +1797,17 @@ struct ZoomEditorView: View {
             }
             .padding(.horizontal, 4)
             GeometryReader { geo in
+                // Ruling W / 预览联动（Task 13b）：读播放头处的**生效**变换（关键帧插值），
+                // 不再直读静态 transform——播放头 0.25s tick + 编辑实时刷新共同驱动预览。
+                let t = model.effectiveTransform(atOutputTime: model.playhead)
                 PlayerPreview(player: model.player)
-                    .scaleEffect(model.transform.scale)
-                    .rotationEffect(.degrees(model.transform.rotationDegrees))
+                    .scaleEffect(t.scale)
+                    .rotationEffect(.degrees(t.rotationDegrees))
                     .offset(
-                        x: model.transform.offsetX * geo.size.width,
-                        y: -model.transform.offsetY * geo.size.height)
+                        x: t.offsetX * geo.size.width,
+                        y: -t.offsetY * geo.size.height)
                     .clipShape(RoundedRectangle(
-                        cornerRadius: CGFloat(model.transform.cornerRadius) * min(geo.size.width, geo.size.height)))
+                        cornerRadius: CGFloat(t.cornerRadius) * min(geo.size.width, geo.size.height)))
                     .brightness(model.adjust.brightness)
                     .contrast(model.adjust.contrast)
                     .saturation(model.adjust.saturation)
@@ -1831,20 +1856,8 @@ struct ZoomEditorView: View {
 
     private var inspector: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("AI编辑").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 6)
-            Picker("", selection: $inspectorTab) {
-                ForEach(InspectorTab.allCases) { tab in
-                    Text(tab.title).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(8)
+            inspectorTabBar
+            Divider().overlay(dividerColor)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     inspectorContent
@@ -1853,6 +1866,55 @@ struct ZoomEditorView: View {
             }
         }
         .background(panelBackground)
+    }
+
+    /// 02.png 顶页签条（Task 13b）：`HStack` + `Button(.plain)` 自绘，替换 segmented `Picker`。
+    /// 两端 `AI 编辑` / `AI 效果` 为置灰占位（`.help` 注明暂未实现）；选中态绿底胶囊。
+    /// 只用 Button（手建窗口族手势层不响应；Button 激活通道有先例）。
+    private var inspectorTabBar: some View {
+        HStack(spacing: 3) {
+            disabledInspectorTab("AI 编辑")
+            ForEach(InspectorTab.allCases) { tab in
+                Button {
+                    inspectorTab = tab
+                } label: {
+                    Text(tab.title)
+                        .font(.system(size: 11, weight: tab == inspectorTab ? .semibold : .regular))
+                        .foregroundStyle(tab == inspectorTab ? OmiStyle.accent : OmiStyle.subtleText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(tab == inspectorTab
+                                           ? OmiStyle.accent.opacity(0.16) : Color.clear))
+                }
+                .buttonStyle(.plain)
+                .help(tab.title)
+            }
+            disabledInspectorTab("AI 效果")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func disabledInspectorTab(_ title: String) -> some View {
+        Button {
+            // 占位：AI 编辑 / AI 效果暂未实现
+        } label: {
+            Text(title)
+                .font(.system(size: 11))
+                .foregroundStyle(OmiStyle.subtleText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 4)
+                .opacity(0.35)
+        }
+        .buttonStyle(.plain)
+        .disabled(true)
+        .help("\(title)：暂未实现")
     }
 
     @ViewBuilder
@@ -1872,66 +1934,356 @@ struct ZoomEditorView: View {
         }
     }
 
-    // MARK: 画面变换面板（缩放/位置/旋转/圆角）
+    // MARK: 画面变换面板（剪映 02.png「画面 › 基础」重构：位置大小节 + 行式控件）
 
+    /// 控件显示的回读值（Ruling W）：有该属性关键帧时 = 播放头处插值
+    ///（`effectiveTransform(atOutputTime: playhead)`），否则 = 静态值。越界输入会被下游钳制，
+    /// 回显原始值会与实际不符。
+    private var effectiveTransformReadback: EditTransform {
+        model.effectiveTransform(atOutputTime: model.playhead)
+    }
+
+    /// 画面面板根：子页签（基础 / 抠像 / 蒙版 / 美颜媒体——后三个置灰占位，保持现状）
+    /// + 「位置大小」节。
     private var transformPanel: some View {
-        let current = model.transform
-        return VStack(alignment: .leading, spacing: 12) {
-            // 子页签（剪映 02.png：基础/抠像/蒙版/美颜媒体——仅基础已实现，其余置灰占位）
-            HStack(spacing: 6) {
-                Text("基础")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Capsule().fill(OmiStyle.accent.opacity(0.2)))
-                ForEach(["抠像", "蒙版", "美颜媒体"], id: \.self) { title in
-                    Text(title)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Capsule().fill(Color.secondary.opacity(0.1)))
-                        .help("\(title)：暂未实现")
-                }
-                Spacer()
-                Button("重置") { model.resetTransform() }
-                    .disabled(current.isIdentity)
+        VStack(alignment: .leading, spacing: 12) {
+            videoSubTabRow
+            positionSizeSection
+        }
+    }
+
+    private var videoSubTabRow: some View {
+        HStack(spacing: 6) {
+            Text("基础")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Capsule().fill(OmiStyle.accent.opacity(0.2)))
+            ForEach(["抠像", "蒙版", "美颜媒体"], id: \.self) { title in
+                Text(title)
                     .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().fill(Color.secondary.opacity(0.1)))
+                    .help("\(title)：暂未实现")
             }
-            // 六向对齐（单轴语义，Task 13a Ruling Z）——旧双轴版已删；面板 13b 整体替换，此处仅最小适配
-            HStack(spacing: 6) {
-                ForEach(InspectorAlignment.allCases, id: \.self) { alignment in
-                    Button {
-                        model.alignTransform(alignment)
-                    } label: {
-                        Image(systemName: ZoomInspectorSymbols.alignmentSymbol(for: alignment))
-                            .font(.caption)
-                    }
-                    .help("对齐")
-                }
-            }
-            transformSlider("缩放",
-                            value: current.scale * 100, range: 10...400, suffix: "%") {
-                var next = current; next.scale = $0 / 100; model.setTransform(next)
-            }
-            transformSlider("位置 X",
-                            value: current.offsetX * 100, range: -100...100, suffix: "%") {
-                var next = current; next.offsetX = $0 / 100; model.setTransform(next)
-            }
-            transformSlider("位置 Y",
-                            value: current.offsetY * 100, range: -100...100, suffix: "%") {
-                var next = current; next.offsetY = $0 / 100; model.setTransform(next)
-            }
-            transformSlider("旋转",
-                            value: current.rotationDegrees, range: -180...180, suffix: "°") {
-                var next = current; next.rotationDegrees = $0; model.setTransform(next)
-            }
-            transformSlider("圆角",
-                            value: current.cornerRadius * 100, range: 0...50, suffix: "%") {
-                var next = current; next.cornerRadius = $0 / 100; model.setTransform(next)
-            }
-            Text("位置单位为画布比例；圆角为短边比例。导出时按此应用。")
+            Spacer()
+        }
+    }
+
+    /// 「位置大小」节：标题行（置灰折叠钮 + 面板级重置）+ 缩放 / 等比 / 位置 / 旋转 /
+    /// 圆角 / 对齐 / 混合各行。
+    private var positionSizeSection: some View {
+        let t = effectiveTransformReadback
+        return VStack(alignment: .leading, spacing: 10) {
+            sectionHeaderRow
+            scaleRows(t)
+            proportionToggleRow
+            positionRow(t)
+            rotationRow(t)
+            cornerRadiusRow(t)
+            AlignmentButtonRow { model.alignTransform($0) }
+            blendRow
+            Text("位置单位为画布比例；圆角为短边比例。混合模式在导出的成片中生效。")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
+    }
+
+    /// 节标题行：标题 + 置灰折叠箭头（占位）+ 右侧面板级重置（既有 `resetTransform()`）。
+    private var sectionHeaderRow: some View {
+        HStack(spacing: 6) {
+            Button {
+                // 折叠占位：暂未实现
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(OmiStyle.faintText)
+                    .frame(width: 16, height: 16)
+            }
+            .buttonStyle(.plain)
+            .disabled(true)
+            .help("折叠（暂未实现）")
+            Text("位置大小")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(OmiStyle.subtleText)
+            Spacer()
+            Button {
+                model.resetTransform()
+            } label: {
+                Image(systemName: "arrow.uturn.backward.circle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(OmiStyle.faintText)
+                    .frame(width: 18, height: 18)
+                    .opacity(model.transform.isIdentity ? 0.35 : 1)
+            }
+            .buttonStyle(.plain)
+            .disabled(model.transform.isIdentity)
+            .help("重置画面变换（缩放 / 位置 / 旋转 / 圆角）")
+        }
+    }
+
+    // MARK: 位置大小各行
+
+    /// 缩放：等比 = 一行「缩放」；非等比 = 「缩放 X」「缩放 Y」两行（02.png 等比开关关闭态）。
+    /// Y 无值（等比遗留）时以生效 scale 初值显示——`scaleY ?? scale` 与渲染侧同口径。
+    @ViewBuilder
+    private func scaleRows(_ t: EditTransform) -> some View {
+        if model.isProportionalScale {
+            transformPropertyRow(.scale, label: "缩放") {
+                scaleSlider(value: t.scale * 100, property: .scale)
+                CapcutNumberField(value: t.scale * 100, range: 10...400, step: 1, format: "%.0f%%") {
+                    model.setTransformValue(.scale, $0 / 100)
+                }
+            }
+        } else {
+            transformPropertyRow(.scale, label: "缩放 X") {
+                scaleSlider(value: t.scale * 100, property: .scale)
+                CapcutNumberField(value: t.scale * 100, range: 10...400, step: 1, format: "%.0f%%") {
+                    model.setTransformValue(.scale, $0 / 100)
+                }
+            }
+            transformPropertyRow(.scaleY, label: "缩放 Y") {
+                scaleSlider(value: (t.scaleY ?? t.scale) * 100, property: .scaleY)
+                CapcutNumberField(value: (t.scaleY ?? t.scale) * 100, range: 10...400, step: 1,
+                                  format: "%.0f%%") {
+                    model.setTransformValue(.scaleY, $0 / 100)
+                }
+            }
+        }
+    }
+
+    /// 横贯缩放滑杆：拖动实时写值，`onEditingChanged` 进出合并期
+    ///（一次手势 = 一条撤销 + 一次落盘——Ruling T）。
+    private func scaleSlider(value: Double, property: EditKeyframe.Property) -> some View {
+        Slider(value: Binding(
+            get: { value },
+            set: { model.setTransformValue(property, $0 / 100) }
+        ), in: 10...400) { editing in
+            if editing { model.beginCoalescedEdit() } else { model.endCoalescedEdit() }
+        }
+    }
+
+    /// 等比缩放开关（Ruling V）：开 → 摘掉 scaleY 关键帧并回 nil；关 → scaleY 取生效 scale。
+    private var proportionToggleRow: some View {
+        HStack(spacing: 8) {
+            Text("等比缩放")
+                .font(.caption)
+                .foregroundStyle(OmiStyle.subtleText)
+            Spacer()
+            Toggle("", isOn: Binding(
+                get: { model.isProportionalScale },
+                set: { model.setProportionalScale($0) }))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .help("等比缩放：开启后 X / Y 同比例缩放（scaleY 跟随 scale）")
+        }
+        .frame(minHeight: CapcutNumberField.height)
+    }
+
+    /// 位置行：X / Y 两个数值域。该行同时代表两个轴属性——重置 / 打删帧成对执行，
+    /// 跳帧取两轴关键帧时间的并集（Ruling W 的严格小于 / 严格大于口径）。
+    private func positionRow(_ t: EditTransform) -> some View {
+        let times = positionKeyframeTimes
+        return PropertyRow(
+            label: "位置",
+            isDefault: model.isTransformPropertyDefault(.offsetX)
+                && model.isTransformPropertyDefault(.offsetY),
+            keyframeAtPlayhead: model.hasTransformKeyframe(atPlayhead: .offsetX)
+                || model.hasTransformKeyframe(atPlayhead: .offsetY),
+            hasPrevious: times.contains { $0 < model.playhead },
+            hasNext: times.contains { $0 > model.playhead },
+            onReset: { resetPositionProperties() },
+            onToggleKeyframe: { togglePositionKeyframes() },
+            onPreviousKeyframe: { jumpPositionKeyframe(direction: -1) },
+            onNextKeyframe: { jumpPositionKeyframe(direction: 1) }
+        ) {
+            positionFields(t)
+        }
+    }
+
+    private func positionFields(_ t: EditTransform) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 3) {
+                Text("X").font(.caption2).foregroundStyle(OmiStyle.subtleText)
+                CapcutNumberField(value: t.offsetX * 100, range: -100...100, step: 1,
+                                  format: "%.0f%%") {
+                    model.setTransformValue(.offsetX, $0 / 100)
+                }
+            }
+            HStack(spacing: 3) {
+                Text("Y").font(.caption2).foregroundStyle(OmiStyle.subtleText)
+                CapcutNumberField(value: t.offsetY * 100, range: -100...100, step: 1,
+                                  format: "%.0f%%") {
+                    model.setTransformValue(.offsetY, $0 / 100)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var positionKeyframeTimes: [TimeInterval] {
+        Array(Set(model.transformKeyframeTimes(.offsetX)
+                  + model.transformKeyframeTimes(.offsetY))).sorted()
+    }
+
+    /// 位置行重置：两轴各自摘帧 + 静态回默认，包在一个合并期里（一条撤销记录）。
+    private func resetPositionProperties() {
+        model.beginCoalescedEdit()
+        model.resetTransformProperty(.offsetX)
+        model.resetTransformProperty(.offsetY)
+        model.endCoalescedEdit()
+    }
+
+    /// 位置行 ◇：播放头处任一轴有帧 → 该轴逐帧摘除；都没有 → 成对落帧
+    /// （两次 upsert 在 1e-6 内并入同一帧，X + Y 同一关键帧）。
+    private func togglePositionKeyframes() {
+        let xAtPlayhead = model.hasTransformKeyframe(atPlayhead: .offsetX)
+        let yAtPlayhead = model.hasTransformKeyframe(atPlayhead: .offsetY)
+        model.beginCoalescedEdit()
+        if xAtPlayhead || yAtPlayhead {
+            if xAtPlayhead { model.toggleTransformKeyframe(.offsetX) }
+            if yAtPlayhead { model.toggleTransformKeyframe(.offsetY) }
+        } else {
+            model.toggleTransformKeyframe(.offsetX)
+            model.toggleTransformKeyframe(.offsetY)
+        }
+        model.endCoalescedEdit()
+    }
+
+    private func jumpPositionKeyframe(direction: Int) {
+        let times = positionKeyframeTimes
+        let target: TimeInterval?
+        if direction > 0 {
+            target = times.first { $0 > model.playhead }
+        } else if direction < 0 {
+            target = times.last { $0 < model.playhead }
+        } else {
+            target = nil
+        }
+        if let target { model.seek(to: target) }
+    }
+
+    /// 旋转行：数值域（±0.1 步）+「90°」顺时针按钮（`rotate90Clockwise`，自动落帧路径）。
+    private func rotationRow(_ t: EditTransform) -> some View {
+        transformPropertyRow(.rotationDegrees, label: "旋转") {
+            HStack(spacing: 6) {
+                CapcutNumberField(value: t.rotationDegrees, range: -180...180, step: 0.1,
+                                  format: "%.1f°") {
+                    model.setTransformValue(.rotationDegrees, $0)
+                }
+                Button {
+                    model.rotate90Clockwise()
+                } label: {
+                    Text("90°")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(OmiStyle.subtleText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.primary.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+                .help("顺时针旋转 90°")
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    /// 圆角行：数值域（0…50%）+ 样式下拉（圆角矩形 / 胶囊）。
+    private func cornerRadiusRow(_ t: EditTransform) -> some View {
+        transformPropertyRow(.cornerRadius, label: "圆角") {
+            HStack(spacing: 6) {
+                CapcutNumberField(value: t.cornerRadius * 100, range: 0...50, step: 1,
+                                  format: "%.0f%%") {
+                    model.setTransformValue(.cornerRadius, $0 / 100)
+                }
+                cornerStyleMenu(isCapsule: t.cornerRadius >= 0.499)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    /// 圆角样式下拉：胶囊 = 圆角钳到模型上限 0.5；圆角矩形 = 归零（中间比例用数值域自定义）。
+    private func cornerStyleMenu(isCapsule: Bool) -> some View {
+        Menu {
+            Button("圆角矩形") { model.setTransformValue(.cornerRadius, 0) }
+            Button("胶囊") { model.setTransformValue(.cornerRadius, 0.5) }
+        } label: {
+            Image(systemName: isCapsule ? "capsule" : "rectangle")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(OmiStyle.subtleText)
+                .frame(width: 26, height: CapcutNumberField.height)
+                .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(Color.primary.opacity(0.08)))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(isCapsule ? "圆角样式：胶囊（当前）" : "圆角样式：圆角矩形（当前）")
+    }
+
+    /// 混合行：`Toggle("混合")` + 六模式 Picker + ↺（Ruling X：不做预览近似——预览是
+    /// AppKit `AVPlayerView`，SwiftUI 混合修饰作用不到；混合在导出的成片中生效）。
+    private var blendRow: some View {
+        HStack(spacing: 8) {
+            Toggle("混合", isOn: Binding(
+                get: { model.blendMode != .normal },
+                set: { on in model.setBlendMode(on ? .screen : .normal) }))
+            .toggleStyle(.checkbox)
+            .foregroundStyle(OmiStyle.subtleText)
+
+            Spacer(minLength: 0)
+
+            Picker("", selection: Binding(
+                get: { model.blendMode },
+                set: { model.setBlendMode($0) })) {
+                ForEach(EditBlendMode.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .frame(width: 92)
+            .disabled(model.blendMode == .normal)
+            .help("混合模式在导出的成片中生效")
+
+            Button {
+                model.resetBlendMode()
+            } label: {
+                Image(systemName: "arrow.uturn.backward.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(OmiStyle.faintText)
+                    .frame(width: 18, height: 18)
+                    .opacity(model.blendMode == .normal ? 0.35 : 1)
+            }
+            .buttonStyle(.plain)
+            .disabled(model.blendMode == .normal)
+            .help("重置混合模式")
+        }
+        .frame(minHeight: CapcutNumberField.height)
+        .help("混合模式在导出的成片中生效")
+    }
+
+    /// 行级控件接线（Ruling W）：↺ → `resetTransformProperty`；‹ / ◇ / › →
+    /// `jumpTransformKeyframe` / `toggleTransformKeyframe`；◇ 状态用
+    /// `hasTransformKeyframe(atPlayhead:)`，‹ / › 可用性按关键帧时间与播放头严格比较。
+    private func transformPropertyRow<Content: View>(
+        _ property: EditKeyframe.Property,
+        label: String,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        let times = model.transformKeyframeTimes(property)
+        return PropertyRow(
+            label: label,
+            isDefault: model.isTransformPropertyDefault(property),
+            keyframeAtPlayhead: model.hasTransformKeyframe(atPlayhead: property),
+            hasPrevious: times.contains { $0 < model.playhead },
+            hasNext: times.contains { $0 > model.playhead },
+            onReset: { model.resetTransformProperty(property) },
+            onToggleKeyframe: { model.toggleTransformKeyframe(property) },
+            onPreviousKeyframe: { model.jumpTransformKeyframe(property, direction: -1) },
+            onNextKeyframe: { model.jumpTransformKeyframe(property, direction: 1) },
+            content: content)
     }
 
     private func transformSlider(_ title: String, value: Double,

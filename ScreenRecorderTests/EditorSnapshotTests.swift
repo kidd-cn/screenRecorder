@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import AVKit
 import SwiftUI
 
 @testable import Hummingbird
@@ -34,7 +35,9 @@ enum EditorSnapshot {
     }
 
     /// 整窗 PNG。建窗方式与生产一致，窗口**不出现在屏幕上**（不 orderFront）。
+    /// `initialInspectorTab` 注入检查器初始页签（Task 13b；默认 nil = 画面，生产行为不变）。
     static func render(model: ZoomEditorModel, viewModel: RecordingListViewModel,
+                       initialInspectorTab: ZoomEditorView.InspectorTab? = nil,
                        size: CGSize = CGSize(width: 1440, height: 900)) throws -> Data {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: size.width, height: size.height),
@@ -43,7 +46,8 @@ enum EditorSnapshot {
             defer: false)
         window.appearance = NSAppearance(named: .darkAqua)
         window.isReleasedWhenClosed = false
-        let hostingView = NSHostingView(rootView: ZoomEditorView(model: model, viewModel: viewModel))
+        let hostingView = NSHostingView(rootView: ZoomEditorView(
+            model: model, viewModel: viewModel, initialInspectorTab: initialInspectorTab))
         window.contentView = hostingView
         // NSHostingView 的固有尺寸会把窗口缩成内容理想大小（探针实证：100×100 的探针视图
         // 把 200×200 的窗缩成 100×100）——按请求尺寸钉住内容区。
@@ -172,9 +176,11 @@ final class EditorSnapshotTests: XCTestCase {
         let elapsed = Date().timeIntervalSince(started)
 
         let outputDirectory = Self.outputDirectory
-        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        // 尽力写入（Task 13b）：测试宿主带 App Sandbox，`HUMMINGBIRD_SNAPSHOT_DIR` 指向容器外
+        // 时写入会被拒——不能因此让环境变量弄红全量。可靠取图仍走 xcresult 附件（keepAlways）。
+        try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         let outputURL = outputDirectory.appendingPathComponent("editor-smoke.png")
-        try png.write(to: outputURL)
+        try? png.write(to: outputURL)
         print("EDITOR_SNAPSHOT_PNG=\(outputURL.path) bytes=\(png.count) "
             + "render=\(String(format: "%.2f", elapsed))s filmstripWait=\(String(format: "%.2f", filmstripWait))s")
 
@@ -208,5 +214,145 @@ final class EditorSnapshotTests: XCTestCase {
             print("EDITOR_SNAPSHOT region \(name): distinct=\(summary.distinctColors) sampled=\(summary.sampled)")
             XCTAssertGreaterThan(summary.distinctColors, 16, "\(name) 有内容（纯背景 = 1 种颜色）")
         }
+    }
+
+    /// Task 13b 画面面板快照：缩放 1.5、旋转 10°、缩放有播放头处关键帧、等比缩放关闭
+    /// → 面板应显示「位置大小」节 + 缩放 X / 缩放 Y 两行 + 位置 / 旋转 / 圆角 / 对齐 / 混合。
+    /// 附件（keepAlways）经 `xcresulttool export attachments` 取出后拷到 `.superpowers/…`
+    /// 的 `task-13b-inspector-video.png` 供评审看图。
+    @MainActor
+    func testInspectorVideoPanelSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditorSnapshot-VideoPanel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("画面面板快照.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        var transform = EditTransform()
+        transform.scale = 1.5
+        transform.rotationDegrees = 10
+        model.setTransform(transform)
+        // 缩放打一个播放头处关键帧 + 等比关闭（scaleY = 播放头处生效 scale）。
+        model.seek(to: 1)
+        model.toggleTransformKeyframe(.scale)
+        model.setProportionalScale(false)
+        XCTAssertEqual(model.transform.scale, 1.5, accuracy: 1e-9)
+        XCTAssertEqual(model.transform.scaleY ?? 0, 1.5, accuracy: 1e-9)
+        XCTAssertFalse(model.isProportionalScale)
+        XCTAssertEqual(model.transformKeyframeTimes(.scale), [1])
+        XCTAssertTrue(model.hasTransformKeyframe(atPlayhead: .scale), "播放头在帧上 → 菱形实心")
+
+        // 时间线缩略图是后台抽帧——渲染前在模型上 await 到位（同冒烟测试）。
+        let pending = Date()
+        model.loadFilmstrip()
+        while model.filmstrip == nil, Date().timeIntervalSince(pending) < 5 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let png = try EditorSnapshot.render(model: model, viewModel: vm, initialInspectorTab: .video)
+        let outputDirectory = Self.outputDirectory
+        try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let outputURL = outputDirectory.appendingPathComponent("task-13b-inspector-video.png")
+        try? png.write(to: outputURL)
+        print("INSPECTOR_SNAPSHOT_PNG=\(outputURL.path) bytes=\(png.count)")
+
+        let attachment = XCTAttachment(
+            uniformTypeIdentifier: "public.png", name: "task-13b-inspector-video.png", payload: png)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
+        XCTAssertGreaterThanOrEqual(rep.pixelsWide, 1440)
+        XCTAssertGreaterThanOrEqual(rep.pixelsHigh, 900)
+        let scaleX = CGFloat(rep.pixelsWide) / 1440, scaleY = CGFloat(rep.pixelsHigh) / 900
+        let region = CGRect(x: 1440 * 0.71 * scaleX, y: 43 * scaleY,
+                            width: 1440 * 0.29 * scaleX, height: 526 * scaleY)
+        let summary = PixelStats.summarize(rep, region: region, step: 2)
+        print("INSPECTOR_SNAPSHOT region right distinct=\(summary.distinctColors)")
+        XCTAssertGreaterThan(summary.distinctColors, 16, "右检查器有内容（纯背景 = 1 种颜色）")
+    }
+
+    /// 预览探针（Task 13b）：`.scaleEffect` / `.rotationEffect` 对 AppKit 宿主的 `AVPlayerView`
+    /// 到底有没有几何效果，目前没有证据。打印恒等 / scale=0.5 / rotation=45° 三种状态下
+    /// player.frame、父视图 frame 与 layer.affineTransform。**不下断言**——没变就是没变，
+    /// 结论原样写进报告，不为得到「变了」的结论调整探针。
+    @MainActor
+    func testPreviewProbeReportsAVPlayerViewGeometry() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PreviewProbe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("预览探针.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.isReleasedWhenClosed = false
+        let hostingView = NSHostingView(rootView: ZoomEditorView(model: model, viewModel: vm))
+        window.contentView = hostingView
+        window.setContentSize(CGSize(width: 1440, height: 900))
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        spin(0.5)
+        hostingView.layoutSubtreeIfNeeded()
+
+        func report(_ label: String) {
+            guard let playerView = firstSubview(of: AVPlayerView.self, in: hostingView) else {
+                print("PREVIEW_PROBE[\(label)] AVPlayerView 未找到")
+                return
+            }
+            let superFrame = playerView.superview.map { "\($0.frame)" } ?? "nil"
+            let affine = playerView.layer.map { "\($0.affineTransform())" } ?? "nil（layer 不存在）"
+            print("PREVIEW_PROBE[\(label)] player.frame=\(playerView.frame) "
+                + "superview.frame=\(superFrame) layer.affineTransform=\(affine) "
+                + "wantsLayer=\(playerView.wantsLayer) hasLayer=\(playerView.layer != nil)")
+        }
+
+        report("①恒等")
+        var transform = EditTransform()
+        transform.scale = 0.5
+        model.setTransform(transform)
+        spin(0.3)
+        report("②scale=0.5")
+        transform.scale = 1
+        transform.rotationDegrees = 45
+        model.setTransform(transform)
+        spin(0.3)
+        report("③rotation=45°")
+    }
+
+    /// 小步推进主运行循环（探针是同步函数，不能 await）。
+    private func spin(_ seconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+    }
+
+    /// 深度优先找第一个指定类型的子视图。
+    private func firstSubview<T: NSView>(of type: T.Type, in root: NSView) -> T? {
+        if let match = root as? T { return match }
+        for sub in root.subviews {
+            if let match = firstSubview(of: type, in: sub) { return match }
+        }
+        return nil
     }
 }

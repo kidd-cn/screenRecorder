@@ -146,6 +146,28 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertFalse(model.canUndo)
     }
 
+    /// 合并期内手滑 ⌘Z（undo 弹掉本手势唯一那条记录）后继续编辑：标记必须复位，
+    /// 否则其后编辑因「期内已变化」不再压栈（不可撤销）、且 undo 残留的 redo 不会被清
+    ///（事后 redo 会跳走新状态）。修法：undo / redo 里复位合并期标记，撤销语义本身不动。
+    func testUndoInsideCoalescedEditResetsMarkerSoNextEditIsUndoableAndClearsRedo() async throws {
+        let (model, _) = try await makeModel()
+        model.beginCoalescedEdit()
+        model.setTransformValue(.scale, 1.5) // 期内首次真变化 → 压一条
+        XCTAssertTrue(model.canUndo)
+        model.undo() // 手势走到一半被撤销
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9, "撤销回到手势前")
+        XCTAssertTrue(model.canRedo, "撤销留下 redo")
+
+        model.setTransformValue(.scale, 2.0) // 复位后必须重新压栈
+        model.endCoalescedEdit()
+        XCTAssertFalse(model.canRedo, "新编辑清掉 undo 残留的 redo（不再可能事后跳走新状态）")
+        XCTAssertTrue(model.canUndo)
+        model.undo()
+        XCTAssertEqual(model.transform.scale, 1.0, accuracy: 1e-9,
+                       "第二次编辑可被单独撤销（标记没卡在「已变化」，没有漏压栈）")
+        XCTAssertFalse(model.canUndo, "恰一条：undo 后新编辑又压了一条")
+    }
+
     /// 未 begin 就 end：不崩、不错位——什么都不做，其后的 begin/end 照常工作。
     func testEndCoalescedEditWithoutBeginIsNoOp() async throws {
         let (model, _) = try await makeModel()
@@ -359,6 +381,48 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertEqual(model.transform.offsetY, 0.2, accuracy: 1e-9, "垂直向同一 margin")
         model.alignTransform(.bottom)
         XCTAssertEqual(model.transform.offsetY, -0.2, accuracy: 1e-9)
+    }
+
+    /// 顶/底对齐用**生效的纵向缩放**（`scaleY ?? scale`），不是恒取 scale——非等比模式
+    /// （scaleY ≠ scale）下按 scale 算上下贴不到边。scale = 1.0、scaleY = 2.0 时：
+    /// top → offsetY = (1 − 2.0)/2 = −0.5（方向与数值都按 scaleY），bottom → +0.5；
+    /// 横向仍按 scale（= 1.0 → margin 0）。
+    func testAlignTransformVerticalUsesScaleYWhenNonProportional() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 1.0)
+        model.setTransformValue(.scaleY, 2.0)
+        model.setTransformValue(.offsetX, 0.1)
+
+        model.alignTransform(.top)
+        XCTAssertEqual(model.transform.offsetY, -0.5, accuracy: 1e-9,
+                       "top = (1 − scaleY)/2 = −0.5（不是按 scale=1 得到的 0）")
+        XCTAssertEqual(model.transform.offsetX, 0.1, accuracy: 1e-9, "横向不动")
+
+        model.alignTransform(.bottom)
+        XCTAssertEqual(model.transform.offsetY, 0.5, accuracy: 1e-9, "bottom = +0.5")
+
+        model.alignTransform(.left)
+        XCTAssertEqual(model.transform.offsetX, 0.0, accuracy: 1e-9,
+                       "横向仍按 scale=1 → margin 0（不取 scaleY）")
+        XCTAssertEqual(model.transform.offsetY, 0.5, accuracy: 1e-9, "纵向不动")
+    }
+
+    /// 纵向 margin 同样取播放头处**生效**的 `scaleY`（有 scaleY 关键帧、播放头在帧间时插值）。
+    /// scaleY 帧 @1 = 1.0、@3 = 2.0 → @2 插值 1.5 → margin = (1 − 1.5)/2 = −0.25。
+    func testAlignTransformVerticalUsesEffectiveScaleYAtPlayhead() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 1.0)
+        model.seek(to: 1); model.toggleTransformKeyframe(.scaleY) // @1 = 生效 1.0
+        model.seek(to: 3); model.setTransformValue(.scaleY, 2.0) // 落帧 @3 = 2.0
+        model.seek(to: 2)
+        XCTAssertEqual(model.effectiveTransform(atOutputTime: 2).scaleY ?? 0, 1.5,
+                       accuracy: 1e-9, "@2 纵向插值 1.5")
+
+        model.alignTransform(.top)
+        XCTAssertEqual(model.transform.offsetY, -0.25, accuracy: 1e-9,
+                       "margin 按生效 scaleY 1.5 算 = −0.25")
+        model.alignTransform(.bottom)
+        XCTAssertEqual(model.transform.offsetY, 0.25, accuracy: 1e-9)
     }
 
     /// 带符号 margin = `(1 − 生效 scale) / 2`，**不钳位**（控制者裁定：修复既有缺陷——旧
