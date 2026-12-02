@@ -552,6 +552,7 @@ final class InspectorPanelModelTests: XCTestCase {
     /// keyframeKeyPaths 表完整性的行为钉（表与断言皆私有、无法直接单测）：六个变换属性都必须能经
     /// 「落帧」路径写到帧上——漏配 keyPath 的属性会静默无操作。每轮只留一帧，轮末删掉。
     func testEveryTransformPropertyWritesThroughKeyframePath() async throws {
+
         let (model, _) = try await makeModel()
         let cases: [(EditKeyframe.Property, Double)] = [
             (.scale, 1.5), (.scaleY, 1.2), (.offsetX, 0.1), (.offsetY, -0.2),
@@ -567,5 +568,121 @@ final class InspectorPanelModelTests: XCTestCase {
             XCTAssertEqual(model.keyframes.count, 1)
             model.removeKeyframe(at: 0)
         }
+    }
+}
+
+/// Task 15 播放时钟钉测：`PlayheadTick`（源时间 → 成品播放头 + 纠偏）与
+/// `SynthPlaybackClock`（合成窗虚拟时钟 / 半开窗判定）。纯结构，无需模型装配。
+final class PlaybackClockTests: XCTestCase {
+    // MARK: PlayheadTick 四情形
+
+    /// 单段恒等：源 3.0 → 播放头 3.0，无需 seek。
+    func testPlayheadTickIdentityOnSingleClip() {
+        let document = EditDocument.initial(duration: 10)
+        let tick = PlayheadTick.update(
+            sourceTime: 3.0, actualPlayerTime: 3.0, document: document)
+        XCTAssertEqual(tick.playhead, 3.0, accuracy: 1e-9)
+        XCTAssertNil(tick.seekToSource)
+    }
+
+    /// 有剪切点：clips [0,2)+[4,6)，源 5.0 在第二段 → 播放头 = 2 + (5−4) = 3.0。
+    func testPlayheadTickMapsSourceInsideSecondClip() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 4, sourceEnd: 6)],
+            zoomSegments: [])
+        let tick = PlayheadTick.update(
+            sourceTime: 5.0, actualPlayerTime: 5.0, document: document)
+        XCTAssertEqual(tick.playhead, 3.0, accuracy: 1e-9)
+        XCTAssertNil(tick.seekToSource, "源在保留片段内 → 不 seek")
+    }
+
+    /// 落在剪掉区间：源 3.0 ∈ [2,4)（映射 nil）→ 播放头 = 第二段成品起点 2.0，
+    /// seek 到其源起点 4.0。
+    func testPlayheadTickJumpsCutRegionToNextClipStart() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 4, sourceEnd: 6)],
+            zoomSegments: [])
+        let tick = PlayheadTick.update(
+            sourceTime: 3.0, actualPlayerTime: 3.0, document: document)
+        XCTAssertEqual(tick.playhead, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(tick.seekToSource ?? .nan, 4.0, accuracy: 1e-9)
+    }
+
+    /// 变速段（speed 2）：源 3.0 → 成品 1.5。
+    func testPlayheadTickMapsSpeed() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 4, speed: 2)],
+            zoomSegments: [])
+        let tick = PlayheadTick.update(
+            sourceTime: 3.0, actualPlayerTime: 3.0, document: document)
+        XCTAssertEqual(tick.playhead, 1.5, accuracy: 1e-9)
+        XCTAssertNil(tick.seekToSource)
+    }
+
+    /// 接缝纠偏（沿用既有 0.15s 阈值）：实际播放器位置偏离期望源位置 → seek 回期望。
+    func testPlayheadTickSeeksWhenActualPositionDrifts() {
+        let document = EditDocument.initial(duration: 10)
+        let aligned = PlayheadTick.update(
+            sourceTime: 2.0, actualPlayerTime: 2.1, document: document)
+        XCTAssertNil(aligned.seekToSource, "0.1s < 0.15s 阈值 → 不纠偏")
+        let drifted = PlayheadTick.update(
+            sourceTime: 2.0, actualPlayerTime: 2.5, document: document)
+        XCTAssertEqual(drifted.playhead, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(drifted.seekToSource ?? .nan, 2.0, accuracy: 1e-9,
+                       "偏离 > 0.15s → seek 回映射源位置")
+    }
+
+    /// 末尾剪掉区（源越过最后保留片段）→ 播放头停在成片末尾、无需 seek（播放结束）。
+    func testPlayheadTickStopsAtOutputEndBeyondLastClip() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2)],
+            zoomSegments: [])
+        let tick = PlayheadTick.update(
+            sourceTime: 2.5, actualPlayerTime: 2.5, document: document)
+        XCTAssertEqual(tick.playhead, 2.0, accuracy: 1e-9)
+        XCTAssertNil(tick.seekToSource)
+    }
+
+    // MARK: SynthPlaybackClock
+
+    /// 墙钟线性推进（自锚点起，不回退）。
+    func testSynthClockAdvancesLinearly() {
+        let clock = SynthPlaybackClock(anchorWall: 100, anchorOutput: 3)
+        XCTAssertEqual(clock.advanced(nowWall: 100), 3, accuracy: 1e-9)
+        XCTAssertEqual(clock.advanced(nowWall: 101.5), 4.5, accuracy: 1e-9)
+        XCTAssertEqual(clock.advanced(nowWall: 99), 3, accuracy: 1e-9, "墙钟回退不回退播放头")
+    }
+
+    /// 窗判定：定格段命中（reversed == false）、倒放段命中（reversed == true）、
+    /// 窗外 / 成片末尾（半开 [start, end)）→ nil。
+    func testSynthClockWindowHitFrozenReversedAndOutside() {
+        let frozenDoc = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 1.5),
+                    EditClip(sourceStart: 2, sourceEnd: 4)],
+            zoomSegments: [])
+        let frozen = SynthPlaybackClock.window(containing: 2.0, document: frozenDoc)
+        XCTAssertEqual(frozen?.start ?? .nan, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(frozen?.end ?? .nan, 3.5, accuracy: 1e-9)
+        XCTAssertEqual(frozen?.reversed, false)
+        XCTAssertNotNil(SynthPlaybackClock.window(containing: 3.49, document: frozenDoc),
+                        "窗内尾侧仍命中")
+        XCTAssertNil(SynthPlaybackClock.window(containing: 3.5, document: frozenDoc),
+                     "右边界半开 → 不命中")
+        XCTAssertNil(SynthPlaybackClock.window(containing: 1.0, document: frozenDoc),
+                     "普通段不命中")
+
+        let reversedDoc = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 2, sourceEnd: 4, reversed: true)],
+            zoomSegments: [])
+        let reversed = SynthPlaybackClock.window(containing: 3.0, document: reversedDoc)
+        XCTAssertEqual(reversed?.start ?? .nan, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(reversed?.end ?? .nan, 4.0, accuracy: 1e-9)
+        XCTAssertEqual(reversed?.reversed, true)
+        XCTAssertNil(SynthPlaybackClock.window(containing: 4.0, document: reversedDoc),
+                     "成片末尾（半开）→ 不命中")
     }
 }

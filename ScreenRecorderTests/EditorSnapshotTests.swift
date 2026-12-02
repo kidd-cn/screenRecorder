@@ -535,6 +535,75 @@ final class EditorSnapshotTests: XCTestCase {
         XCTAssertEqual(actual.d, expected.d, accuracy: 0.01, "d 分量与导出口径一致")
     }
 
+    /// Task 15 合成窗快照：4s 夹具在 2s 处分割、右半段（[2,4)）倒放，播放头停在 3s
+    /// （倒放窗中间）。离屏预览区是黑的、覆盖层多半也不出帧（不为此改造生产代码）——
+    /// 本快照只确认时间线/检查器没被播放时钟改动弄坏。PNG 经 xcresult 附件
+    /// （keepAlways）导出后拷到 `.superpowers/…/task-15-synth.png` 供评审看图。
+    @MainActor
+    func testSynthWindowSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditorSnapshot-Synth-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("合成窗快照.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.sourceDuration, 4, accuracy: 0.1, "4 秒夹具装载")
+
+        // 2s 处分割 → 右半段倒放；播放头停在 3s（倒放窗 [2,4) 的正中）。
+        model.seek(to: 2)
+        model.splitAtPlayhead()
+        XCTAssertEqual(model.clips.count, 2, "分割成两段")
+        model.seek(to: 3)
+        model.toggleReversedAtPlayhead()
+        XCTAssertTrue(model.clips[1].reversed, "右半段倒放")
+        XCTAssertEqual(model.playhead, 3, accuracy: 1e-9, "播放头停在倒放窗中间")
+        XCTAssertEqual(
+            SynthPlaybackClock.window(containing: model.playhead, document: model.clipsDocument)?.reversed,
+            true, "播放头落在倒放合成窗内")
+
+        // 时间线缩略图是后台抽帧——渲染前在模型上 await 到位（同其它快照）。
+        let pending = Date()
+        model.loadFilmstrip()
+        while model.filmstrip == nil, Date().timeIntervalSince(pending) < 5 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let png = try EditorSnapshot.render(model: model, viewModel: vm)
+        let outputDirectory = Self.outputDirectory
+        try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let outputURL = outputDirectory.appendingPathComponent("task-15-synth.png")
+        try? png.write(to: outputURL)
+        print("SYNTH_SNAPSHOT_PNG=\(outputURL.path) bytes=\(png.count)")
+
+        let attachment = XCTAttachment(
+            uniformTypeIdentifier: "public.png", name: "task-15-synth.png", payload: png)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
+        XCTAssertGreaterThanOrEqual(rep.pixelsWide, 1440)
+        XCTAssertGreaterThanOrEqual(rep.pixelsHigh, 900)
+        let scaleX = CGFloat(rep.pixelsWide) / 1440, scaleY = CGFloat(rep.pixelsHigh) / 900
+        let regions: [(String, CGRect)] = [
+            ("右侧检查器", CGRect(x: 1440 * 0.71, y: 43, width: 1440 * 0.29, height: 526)),
+            ("底部时间线", CGRect(x: 0, y: 570, width: 1440, height: 330)),
+        ]
+        for (name, rect) in regions {
+            let summary = PixelStats.summarize(
+                rep, region: CGRect(x: rect.minX * scaleX, y: rect.minY * scaleY,
+                                    width: rect.width * scaleX, height: rect.height * scaleY),
+                step: 2)
+            print("SYNTH_SNAPSHOT region \(name): distinct=\(summary.distinctColors) sampled=\(summary.sampled)")
+            XCTAssertGreaterThan(summary.distinctColors, 16, "\(name) 有内容（纯背景 = 1 种颜色）")
+        }
+    }
+
     /// 小步推进主运行循环（探针是同步函数，不能 await）。
     private func spin(_ seconds: TimeInterval) {
         let deadline = Date().addingTimeInterval(seconds)
@@ -565,9 +634,17 @@ final class EditorSnapshotTests: XCTestCase {
         return result
     }
 
-    /// 承载 `PlayerPreview` 的 SwiftUI representable 宿主视图（AVPlayerView 的直接父视图）：
-    /// `.scaleEffect` / `.rotationEffect` 的 layer.affineTransform 落在这层（探针实证）。
+    /// 承载 `PlayerPreview` 的 SwiftUI representable 宿主视图：`.scaleEffect` /
+    /// `.rotationEffect` 的 layer.affineTransform 落在这层（探针实证）。Task 15 把预览改为
+    /// 容器后，AVPlayerView 的直接父视图是容器本身——变换仍在 SwiftUI 的
+    /// `AppKitPlatformViewHost` 上（容器之上），故沿祖先链按层名定位。
     private func playerHostView(in root: NSView) -> NSView? {
-        firstSubview(of: AVPlayerView.self, in: root)?.superview
+        guard let playerView = firstSubview(of: AVPlayerView.self, in: root) else { return nil }
+        for ancestor in ancestorChain(from: playerView, upTo: root).dropFirst() {
+            if String(describing: type(of: ancestor)).contains("AppKitPlatformViewHost") {
+                return ancestor
+            }
+        }
+        return playerView.superview?.superview // 兜底：容器之上的一层
     }
 }

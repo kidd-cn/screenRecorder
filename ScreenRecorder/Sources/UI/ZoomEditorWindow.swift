@@ -96,6 +96,84 @@ enum ZoomEditorLogic {
     }
 }
 
+// MARK: - 播放时钟纯逻辑（Task 15：无头钉测面）
+
+/// 播放头单拍推导（Task 15 修复既有缺陷）：periodic 观察器/播放 ticker 拿到的是
+/// **播放器源时间**，而播放头在**成品时间轴**——两者在有剪切点 / 变速 / 倒放时不等。
+/// 本函数把源时间经文档映射成播放头，并给出必要的 seek（被剪掉区间跳过、接缝纠偏）。
+enum PlayheadTick {
+    /// 纠偏阈值（秒）：实际播放器位置与期望源位置偏差超过此值才 seek（沿用既有逻辑）。
+    static let seekTolerance: TimeInterval = 0.15
+
+    static func update(sourceTime: TimeInterval, actualPlayerTime: TimeInterval,
+                       document: EditDocument) -> (playhead: TimeInterval, seekToSource: TimeInterval?) {
+        let outputDuration = max(document.outputDuration, 0)
+        guard sourceTime.isFinite else { return (0, nil) }
+
+        // 源时间被某个保留片段认领 → 成品播放头 = 文档映射（钳进成片时长）。
+        if let mappedOutput = document.outputTime(forSourceTime: sourceTime) {
+            let playhead = min(max(mappedOutput, 0), outputDuration)
+            // 期望源位置由成品播放头反查（映射真源；正常片段上往返恒等）。
+            let expectedSource = document.sourceTime(forOutputTime: playhead) ?? sourceTime
+            let needsSeek = actualPlayerTime.isFinite
+                && abs(actualPlayerTime - expectedSource) > seekTolerance
+            return (playhead, needsSeek ? expectedSource : nil)
+        }
+
+        // 源落在被剪掉的区间：跳到「最近的后续保留片段」起点（含定格段的冻结点——
+        // 定格段不认领源时间，但它的冻结点是下一个可播放的画面）。
+        var outputCursor: TimeInterval = 0
+        for clip in document.clips {
+            let clipOutputStart = outputCursor
+            outputCursor += clip.displayDuration
+            if clip.sourceStart >= sourceTime {
+                return (min(max(clipOutputStart, 0), outputDuration), clip.sourceStart)
+            }
+        }
+        // 源越过最后一个保留片段（尾部剪掉区 / 越界）→ 停在成片末尾，由调用方收播。
+        return (outputDuration, nil)
+    }
+}
+
+/// 合成段（定格 / 倒放）播放时钟（Task 15）：进入合成窗后播放器暂停，播放头由墙钟
+/// 虚拟推进；`window(containing:)` 判定成品时间是否落在合成窗内（半开区间）。
+struct SynthPlaybackClock {
+    /// 进入合成窗时的墙钟与成品时间锚点。
+    let anchorWall: TimeInterval
+    let anchorOutput: TimeInterval
+
+    /// 墙钟 `nowWall` 对应的成品时间（自锚点线性推进，不回退）。
+    func advanced(nowWall: TimeInterval) -> TimeInterval {
+        anchorOutput + max(nowWall - anchorWall, 0)
+    }
+
+    /// 成品时间 `t` 所在的合成窗（定格段 → `reversed == false`——定格是静帧，即使旧草稿
+    /// 残留 reversed 标记也按定格处理；倒放段 → 其 reversed 标记）；`[start, end)` 半开
+    /// 口径（与 `mutedOutputWindows()` 同类区间），窗外 / 非合成段 → nil。
+    static func window(containing t: TimeInterval, document: EditDocument)
+        -> (start: TimeInterval, end: TimeInterval, reversed: Bool)? {
+        guard t.isFinite, t >= 0 else { return nil }
+        var outputCursor: TimeInterval = 0
+        for clip in document.clips {
+            let start = outputCursor
+            let end = outputCursor + clip.displayDuration
+            outputCursor = end
+            let isFrozen = clip.frozenDuration != nil
+            guard isFrozen || clip.reversed else { continue }
+            if t >= start, t < end {
+                return (start, end, isFrozen ? false : true)
+            }
+        }
+        return nil
+    }
+}
+
+/// 倒放覆盖层帧缓存值（NSCache 只收 class；CGImage 为 CoreFoundation 类型）。
+private final class OverlayFrame: NSObject {
+    let image: CGImage
+    init(_ image: CGImage) { self.image = image }
+}
+
 // MARK: - 编辑器模型（时间线窗状态真源）
 
 /// 时间线窗状态（P9/T18）：源片 AVPlayer 预览 + 播放头 + 分段表（全部修改经
@@ -112,6 +190,37 @@ final class ZoomEditorModel: ObservableObject {
     let player: AVPlayer
     private let listViewModel: RecordingListViewModel
     private var timeObserver: Any?
+
+    // MARK: 播放时钟状态（Task 15：定格/倒放合成窗 + 30Hz ticker）
+
+    /// 播放 ticker（主运行循环 `.common` 模式，1/30s）。CADisplayLink 自 macOS 14 才有，
+    /// 部署目标 13.0 → 用 Timer。播放期间**唯一**写 `playhead` 的地方（关键帧动画 30Hz
+    /// 平滑，替代前 0.25s 观察器的 4Hz 顿挫）。
+    private var playbackTicker: Timer?
+    /// 合成窗（定格/倒放）虚拟时钟：非 nil = 播放器已暂停、播放头由墙钟推进。
+    private var synthClock: SynthPlaybackClock?
+    /// 当前所在合成窗（与 synthClock 同生命周期）。
+    private var synthWindow: (start: TimeInterval, end: TimeInterval, reversed: Bool)?
+    /// 倒放预览覆盖层投帧回调（`PlayerPreview` 容器在 updateNSView 挂载；传 nil = 隐藏）。
+    /// 非 @Published：容器挂载不应触发 SwiftUI 重绘循环。
+    var previewOverlayHandler: ((CGImage?) -> Void)?
+    /// 倒放预览抽帧器（懒建；容差 1/30s）。
+    private var overlayGenerator: AVAssetImageGenerator?
+    /// 倒放覆盖层帧缓存（0.1s 源时间桶 → CGImage；NSCache 自动回收）。除帧数上限外
+    /// 按像素字节记 cost——4K 帧单张可达 ~33MB，只限 300 张会吃掉数 GB。
+    private let overlayFrameCache: NSCache<NSNumber, OverlayFrame> = {
+        let cache = NSCache<NSNumber, OverlayFrame>()
+        cache.countLimit = 300
+        cache.totalCostLimit = 256 * 1024 * 1024 // 256MB
+        return cache
+    }()
+    /// 覆盖层请求代次（丢弃过期异步帧，防倒放时帧序错乱）。
+    private var overlayRequestToken = 0
+    /// 最近请求/投递的源时间桶（同一桶不重复抽帧）。
+    private var lastOverlayBucket: Int?
+    /// 模型发起、尚未落定的 seek 目标源时间（观察器在此期间不反写播放头，
+    /// 防 seek 未完成时旧时间把播放头顶回原处）。
+    private var pendingSeekSource: TimeInterval?
 
     /// 分段表（已过 validate：有序、档位/中心合法、无重叠）——唯一写入口是 `applyEdit`。
     @Published private(set) var segments: [ZoomSegment] = []
@@ -334,6 +443,12 @@ final class ZoomEditorModel: ObservableObject {
     func prepareForClose() {
         if isRecordingVoiceover { stopVoiceoverRecording() }
         player.pause()
+        isPlaying = false
+        stopPlaybackTicker()
+        resetSynthPlaybackState()
+        overlayGenerator?.cancelAllCGImageGeneration()
+        previewOverlayHandler = nil
+        pendingSeekSource = nil
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
             self.timeObserver = nil
@@ -356,12 +471,10 @@ final class ZoomEditorModel: ObservableObject {
 
     func togglePlay() {
         if isPlaying {
-            player.pause()
-            isPlaying = false
+            endPlayback()
         } else {
             settlePlayhead() // 起播落位：播放头落在剪除段内则先跳到段尾
-            player.play()
-            isPlaying = true
+            beginPlayback()
         }
     }
 
@@ -369,9 +482,29 @@ final class ZoomEditorModel: ObservableObject {
         let clamped = outputDuration > 0 ? min(max(0, outputTime), outputDuration) : max(0, outputTime)
         // 成品时间 → 源时间 seek（预览「所见即导出所得」——时间线即成品轨）。
         if let source = clipsDocument.sourceTime(forOutputTime: clamped) {
-            player.seek(to: CMTime(seconds: source, preferredTimescale: 600))
+            seekPlayer(toSource: source) // 落定前观察器不反写播放头
+        } else {
+            pendingSeekSource = nil
         }
         playhead = clamped
+    }
+
+    /// 播放器 seek 到源时间。`tracksPending` = 模型发起的落位（起播/窗尾恢复/暂停
+    /// 倒放窗）——落定前观察器与 ticker 都不反写播放头，防未完成的 seek 用旧位置
+    /// 把播放头顶回原处（合成窗尤甚：旧位置会把播放头重新映回窗内）。
+    private func seekPlayer(toSource source: TimeInterval, tracksPending: Bool = true) {
+        guard tracksPending else {
+            player.seek(to: CMTime(seconds: source, preferredTimescale: 600))
+            return
+        }
+        pendingSeekSource = source
+        player.seek(to: CMTime(seconds: source, preferredTimescale: 600)) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let pending = self.pendingSeekSource,
+                      abs(pending - source) < 1e-9 else { return }
+                self.pendingSeekSource = nil
+            }
+        }
     }
 
     /// 原始跳转（片段流下与 seek 同义——时间线无空洞；保留名号供画布拖拽扫查）。
@@ -518,8 +651,7 @@ final class ZoomEditorModel: ObservableObject {
         voiceoverRecordingStart = start
         if !isPlaying {
             settlePlayhead() // 起播落位（与 togglePlay 同款）
-            player.play()
-            isPlaying = true
+            beginPlayback()
         }
         isRecordingVoiceover = true
     }
@@ -528,8 +660,7 @@ final class ZoomEditorModel: ObservableObject {
     ///（文件名 = 正式文件名、音量承旧配音 ?? 1、起点 = 本次播放头）；无结果 → 文档不动。
     func stopVoiceoverRecording() {
         guard isRecordingVoiceover else { return }
-        player.pause()
-        isPlaying = false
+        endPlayback()
         if let url = voiceoverRecorder.stop() {
             let start = voiceoverRecordingStart
             let volume = voiceover?.volume ?? 1
@@ -1485,31 +1616,280 @@ final class ZoomEditorModel: ObservableObject {
         }
     }
 
-    /// 播放头驱动：主队列 periodic 观察器（0.25s 步进）。回调为 AVFoundation @Sendable
-    /// 缝（主队列投递）——写回经 `Task { @MainActor }` hop（willSet sink 裁定同款纪律：
-    /// 异步缝闭包不直写主 actor 状态）。
+    // MARK: 播放时钟（Task 15：定格/倒放合成窗 + 30Hz ticker）
+
+    /// 起播：合成窗内直接进入虚拟时钟（播放器保持暂停），否则正常起播；统一挂 ticker。
+    private func beginPlayback() {
+        isPlaying = true
+        let now = ProcessInfo.processInfo.systemUptime
+        if let window = SynthPlaybackClock.window(containing: playhead, document: clipsDocument) {
+            enterSynthWindow(window, nowWall: now)
+        } else {
+            player.play()
+        }
+        startPlaybackTicker()
+    }
+
+    /// 停播：暂停在倒放窗中间时先把播放器钉到当前镜像源帧（覆盖层随即隐藏，
+    /// 暂停态预览仍是当前画面）；定格窗播放器本就在冻结点，无需处理。
+    private func endPlayback() {
+        if let window = synthWindow, window.reversed,
+           let source = clipsDocument.sourceTime(forOutputTime: playhead) {
+            // 钉到当前镜像帧；落定前观察器不得用旧位置反写播放头。
+            seekPlayer(toSource: source)
+        }
+        player.pause()
+        isPlaying = false
+        stopPlaybackTicker()
+        resetSynthPlaybackState()
+    }
+
+    /// 1/30s ticker（主运行循环 `.common`：拖拽/菜单展开期间仍推进）。CADisplayLink
+    /// 自 macOS 14 才有，部署目标 13.0 故用 Timer。
+    private func startPlaybackTicker() {
+        guard playbackTicker == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.playbackTick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        playbackTicker = timer
+    }
+
+    private func stopPlaybackTicker() {
+        playbackTicker?.invalidate()
+        playbackTicker = nil
+    }
+
+    /// 播放单拍（播放期间**唯一**写 `playhead` 的地方）。
+    private func playbackTick() {
+        guard isPlaying else {
+            stopPlaybackTicker()
+            resetSynthPlaybackState()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // 合成窗：播放器已暂停，播放头由墙钟虚拟推进（定格静帧 / 倒放逐帧投覆盖层）。
+        if let clock = synthClock, let window = synthWindow {
+            let advanced = clock.advanced(nowWall: now)
+            if advanced >= window.end - 1e-9 {
+                exitSynthWindow(window)
+            } else {
+                playhead = min(max(advanced, 0), max(outputDuration, 0))
+                if window.reversed { requestReversedOverlayFrame(at: playhead) }
+                followPlayheadIfNeeded()
+                checkVoiceoverAutoStop()
+            }
+            return
+        }
+
+        // 模型发起的 seek 尚未落定：本拍不读播放器位置（旧位置会把播放头拉回、
+        // 甚至重新映回刚退出的合成窗）。落定后自然恢复。
+        if pendingSeekSource != nil {
+            followPlayheadIfNeeded()
+            checkVoiceoverAutoStop()
+            return
+        }
+
+        // 普通播放：源时间 → 成品播放头（Task 15 缺陷修复——此前把源时间直赋播放头，
+        // 有剪切点/变速/倒放时播放头跑偏并可能超出成片时长）。
+        let source = player.currentTime().seconds
+        if source.isFinite {
+            let tick = PlayheadTick.update(
+                sourceTime: source, actualPlayerTime: source, document: clipsDocument)
+            if let seekSource = tick.seekToSource {
+                player.seek(to: CMTime(seconds: seekSource, preferredTimescale: 600))
+            }
+            playhead = tick.playhead
+        }
+
+        // 播放头进入定格/倒放段 → 播放器暂停，虚拟时钟接管。
+        if let window = SynthPlaybackClock.window(containing: playhead, document: clipsDocument) {
+            enterSynthWindow(window, nowWall: now)
+            followPlayheadIfNeeded()
+            checkVoiceoverAutoStop()
+            return
+        }
+
+        // 到达成片末尾（含尾部剪掉区）：播放头停在末尾并收播。
+        if outputDuration > 0, playhead >= outputDuration - 0.05 {
+            finishPlaybackAtEnd()
+            return
+        }
+
+        followPlayheadIfNeeded()
+        checkVoiceoverAutoStop()
+    }
+
+    private func enterSynthWindow(_ window: (start: TimeInterval, end: TimeInterval, reversed: Bool),
+                                  nowWall: TimeInterval) {
+        synthWindow = window
+        // 锚点取当前播放头：tick 可能已越过窗首几分之一秒，从当前位置续推不回跳。
+        synthClock = SynthPlaybackClock(anchorWall: nowWall, anchorOutput: playhead)
+        player.pause()
+        overlayRequestToken += 1 // 窗外在途帧作废
+        lastOverlayBucket = nil
+        if window.reversed {
+            // 播放器先钉到当前镜像源帧作兜底底图；覆盖层帧到达后覆盖其上。
+            if let source = clipsDocument.sourceTime(forOutputTime: playhead) {
+                player.seek(to: CMTime(seconds: source, preferredTimescale: 600))
+            }
+            requestReversedOverlayFrame(at: playhead)
+        } else {
+            // 定格：播放器暂停在冻结源时刻 → 本身就是静帧，无需覆盖层。
+            previewOverlayHandler?(nil)
+            if let source = firstSourceTime(atOutputBoundary: window.start) {
+                player.seek(to: CMTime(seconds: source, preferredTimescale: 600))
+            }
+        }
+    }
+
+    private func exitSynthWindow(_ window: (start: TimeInterval, end: TimeInterval, reversed: Bool)) {
+        synthClock = nil
+        synthWindow = nil
+        overlayRequestToken += 1
+        lastOverlayBucket = nil
+        previewOverlayHandler?(nil)
+        playhead = min(max(window.end, 0), max(outputDuration, 0))
+
+        // 窗尾紧接另一合成窗（相邻定格/倒放）→ 直接进入，别让播放器在两者间乱跳。
+        if let next = SynthPlaybackClock.window(containing: window.end, document: clipsDocument) {
+            enterSynthWindow(next, nowWall: ProcessInfo.processInfo.systemUptime)
+            return
+        }
+        // 窗尾 = 成片末尾 / 窗后无可播放帧 → 收播。
+        guard outputDuration > 0, window.end < outputDuration - 1e-9,
+              let source = firstSourceTime(atOutputBoundary: window.end) else {
+            finishPlaybackAtEnd()
+            return
+        }
+        seekPlayer(toSource: source) // 落定前 ticker 不读旧暂停位置（防重入合成窗）
+        player.play()
+    }
+
+    private func finishPlaybackAtEnd() {
+        playhead = max(outputDuration, 0)
+        player.pause()
+        isPlaying = false
+        stopPlaybackTicker()
+        resetSynthPlaybackState()
+        // 配音片尾自动停（ticker 路径不经过周期观察器）。
+        if isRecordingVoiceover { stopVoiceoverRecording() }
+    }
+
+    private func resetSynthPlaybackState() {
+        synthClock = nil
+        synthWindow = nil
+        overlayRequestToken += 1
+        lastOverlayBucket = nil
+        previewOverlayHandler?(nil)
+    }
+
+    /// 配音片尾自动停（Task 11 遗留）：ticker 路径不经过周期观察器，须在此检查。
+    private func checkVoiceoverAutoStop() {
+        guard isRecordingVoiceover,
+              Self.shouldAutoStopVoiceover(playhead: playhead, outputDuration: outputDuration) else { return }
+        stopVoiceoverRecording()
+    }
+
+    /// 输出边界 `t`（某片段起点）处的**第一帧**源时间：正向 = sourceStart；倒放 = sourceEnd
+    ///（倒放段输出起点播源尾部）；定格 = sourceStart（冻结点）。`t` 不在片段起点
+    ///（含成片末尾）→ nil。窗尾恢复播放必须用这个口径：`sourceTime(forOutputTime:)` 在
+    /// 接缝处用 `<=` 把边界归前段（倒放段会返回 sourceStart，画面会跳回段首）。
+    private func firstSourceTime(atOutputBoundary t: TimeInterval) -> TimeInterval? {
+        guard t.isFinite, t >= 0 else { return nil }
+        var cursor: TimeInterval = 0
+        for clip in clips {
+            let start = cursor
+            cursor += clip.displayDuration
+            if abs(start - t) < 1e-6 {
+                if clip.frozenDuration != nil { return clip.sourceStart }
+                return clip.reversed ? clip.sourceEnd : clip.sourceStart
+            }
+            if start > t + 1e-6 { break }
+        }
+        return nil
+    }
+
+    // MARK: 倒放预览覆盖层（0.1s 源时间桶 + 1/30 容差抽帧缓存）
+
+    private func ensureOverlayGenerator() -> AVAssetImageGenerator {
+        if let overlayGenerator { return overlayGenerator }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: item.url))
+        generator.appliesPreferredTrackTransform = true
+        let tolerance = CMTime(seconds: 1.0 / 30.0, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = tolerance
+        generator.requestedTimeToleranceAfter = tolerance
+        overlayGenerator = generator
+        return generator
+    }
+
+    private func requestReversedOverlayFrame(at outputTime: TimeInterval) {
+        guard let source = clipsDocument.sourceTime(forOutputTime: outputTime) else {
+            previewOverlayHandler?(nil)
+            return
+        }
+        let bucket = Int((source * 10).rounded(.down))
+        guard bucket != lastOverlayBucket else { return }
+        lastOverlayBucket = bucket
+        if let cached = overlayFrameCache.object(forKey: NSNumber(value: bucket)) {
+            previewOverlayHandler?(cached.image)
+            return
+        }
+        let generator = ensureOverlayGenerator()
+        let time = CMTime(seconds: Double(bucket) / 10.0, preferredTimescale: 600)
+        overlayRequestToken += 1
+        let token = overlayRequestToken
+        // 继承主 actor 隔离的 Task：`image(at:)` 是 async（内部自行离主线程取帧），
+        // 回写在同一 actor 上，无需 detached + MainActor.run（也避免 Sendable 捕获告警）。
+        Task { [weak self, generator, time, token, bucket] in
+            guard let result = try? await generator.image(at: time) else { return }
+            guard let self, self.overlayRequestToken == token else { return } // 过期帧丢弃
+            let frame = OverlayFrame(result.image)
+            let cost = result.image.bytesPerRow * result.image.height
+            self.overlayFrameCache.setObject(frame, forKey: NSNumber(value: bucket), cost: cost)
+            self.previewOverlayHandler?(frame.image)
+        }
+    }
+
+    deinit {
+        playbackTicker?.invalidate()
+    }
+
+    /// 播放头驱动：主队列 periodic 观察器（0.25s 步进）。播放头**单一写者**：播放期间
+    /// ticker 写，本观察器不写；它只保留 `isPlaying` / 跟随 / 配音自动停职责。暂停态
+    ///（无 ticker）才用实际播放器位置反推播放头；合成窗内不反推（定格段源时间→成品
+    /// 多对一，反推会把窗中播放头吸回窗首）。
     private func mountTimeObserver() {
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
-        ) { [weak self] time in
+        ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                // 成品轴播放头：播放中把播放器实际位置校正到「成品时间映射的源时间」
-                //（clip 接缝处源跳变由此实现——映射连续、时间线无空洞）。
-                var seconds = time.seconds
-                if self.player.timeControlStatus == .playing,
-                   seconds <= self.outputDuration,
-                   let mappedSource = self.clipsDocument.sourceTime(forOutputTime: seconds) {
+                let status = self.player.timeControlStatus
+                if self.synthWindow == nil {
+                    self.isPlaying = status == .playing
+                    // 原生控件（AVPlayerView 悬浮播放键）起播：补挂 ticker。
+                    if self.isPlaying, self.playbackTicker == nil {
+                        self.startPlaybackTicker()
+                    }
+                } else {
+                    self.isPlaying = true // 合成窗内播放器故意暂停，播放仍在进行
+                }
+                if self.playbackTicker == nil, self.pendingSeekSource == nil,
+                   SynthPlaybackClock.window(containing: self.playhead,
+                                             document: self.clipsDocument) == nil {
                     let actual = self.player.currentTime().seconds
-                    if actual.isFinite, abs(actual - mappedSource) > 0.15 {
-                        self.player.seek(to: CMTime(seconds: mappedSource, preferredTimescale: 600))
+                    if actual.isFinite {
+                        let tick = PlayheadTick.update(
+                            sourceTime: actual, actualPlayerTime: actual,
+                            document: self.clipsDocument)
+                        self.playhead = tick.playhead
                     }
                 }
-                self.playhead = seconds
-                self.isPlaying = self.player.timeControlStatus == .playing
                 self.followPlayheadIfNeeded()
-                // 配音录制到片尾自动停（Task 11）——播放头每次更新处调用；Task 15 独立时钟路径也要调。
+                // 配音录制到片尾自动停（Task 11）——ticker 活跃时由 ticker 检查。
                 if self.isRecordingVoiceover,
                    Self.shouldAutoStopVoiceover(playhead: self.playhead, outputDuration: self.outputDuration) {
                     self.stopVoiceoverRecording()
@@ -1800,7 +2180,7 @@ struct ZoomEditorView: View {
                 // Ruling W / 预览联动（Task 13b）：读播放头处的**生效**变换（关键帧插值），
                 // 不再直读静态 transform——播放头 0.25s tick + 编辑实时刷新共同驱动预览。
                 let t = model.effectiveTransform(atOutputTime: model.playhead)
-                PlayerPreview(player: model.player)
+                PlayerPreview(model: model)
                     // 复合顺序与导出对齐（评审 round 2；以导出实现为准）：
                     // `OfflineZoomRenderer.applyingFrameTransform` 依次 `affine.rotated(by:)`、
                     // `affine.scaledBy(x:y:)`；CoreGraphics 的 rotated / scaledBy 是**前乘**，
@@ -2803,24 +3183,85 @@ struct ZoomEditorView: View {
     }
 }
 
-/// 源片预览（原生 AVPlayerView 桥接）：悬浮传输控件（悬停出现，近似原 VideoPlayer
-/// 交互）+ aspect-fit 视频；播放/跳播真源仍是 `ZoomEditorModel` 的 AVPlayer。
+/// 源片预览容器（Task 15）：底层原生 `AVPlayerView`（悬浮传输控件，悬停出现）+
+/// 顶层 `NSImageView` 覆盖层（倒放段逐帧 CGImage；默认隐藏）。播放/跳播真源仍是
+/// `ZoomEditorModel` 的 AVPlayer；覆盖层帧经 `previewOverlayHandler` 由模型投递。
 private struct PlayerPreview: NSViewRepresentable {
-    let player: AVPlayer
+    let model: ZoomEditorModel
 
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.player = player
-        view.controlsStyle = .floating
-        view.videoGravity = .resizeAspect
-        return view
+    /// 记录已挂载的容器：`updateNSView` 每次 SwiftUI 重绘都会调，只在容器更替时重挂
+    /// handler（重复赋值会层层累积闭包）。
+    final class Coordinator {
+        weak var container: PlayerPreviewContainerView?
     }
 
-    func updateNSView(_ view: AVPlayerView, context: Context) {
-        if view.player !== player {
-            view.player = player
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> PlayerPreviewContainerView {
+        let container = PlayerPreviewContainerView()
+        container.playerView.player = model.player
+        context.coordinator.container = container
+        model.previewOverlayHandler = { [weak container] image in
+            container?.setOverlay(image)
+        }
+        return container
+    }
+
+    func updateNSView(_ view: PlayerPreviewContainerView, context: Context) {
+        if view.playerView.player !== model.player {
+            view.playerView.player = model.player
+        }
+        if context.coordinator.container !== view {
+            context.coordinator.container = view
+            model.previewOverlayHandler = { [weak view] image in
+                view?.setOverlay(image)
+            }
         }
     }
+}
+
+/// 预览容器：AVPlayerView 铺满 + 覆盖层图像视图铺满（后加 = 在上层）。
+private final class PlayerPreviewContainerView: NSView {
+    let playerView = AVPlayerView()
+    private let overlayView = PassthroughImageView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        playerView.controlsStyle = .floating
+        playerView.videoGravity = .resizeAspect
+        overlayView.imageScaling = .scaleProportionallyUpOrDown
+        overlayView.isHidden = true
+        for subview in [playerView, overlayView] as [NSView] {
+            subview.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(subview)
+            NSLayoutConstraint.activate([
+                subview.leadingAnchor.constraint(equalTo: leadingAnchor),
+                subview.trailingAnchor.constraint(equalTo: trailingAnchor),
+                subview.topAnchor.constraint(equalTo: topAnchor),
+                subview.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("PlayerPreviewContainerView 只经代码创建")
+    }
+
+    /// 投递/清除覆盖帧（nil → 隐藏）。
+    func setOverlay(_ image: CGImage?) {
+        if let image {
+            overlayView.image = NSImage(cgImage: image, size: .zero)
+            overlayView.isHidden = false
+        } else {
+            overlayView.image = nil
+            overlayView.isHidden = true
+        }
+    }
+}
+
+/// 覆盖层图像视图：可见时仍放行鼠标（穿透到下层 AVPlayerView 的悬浮传输控件）。
+private final class PassthroughImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// 九宫格中心选择（3×3；当前中心所在格高亮，`ZoomEditorLogic.ninePatchCell` 逆映射）。
