@@ -95,6 +95,9 @@ private struct InspectorIconButton: View {
 /// - 步进：`value ± step`，越界钳到 `range`；不做按住连发。
 /// - 键入（增强）：点数值文本进入编辑态 → `TextField`（预填去掉单位后的数字），回车 / 失焦提交，
 ///   Esc 取消；解析不出的输入静默丢弃。能否在主面板拿到键盘焦点待 Task 13 真机验证。
+/// - 编辑态的两条不依赖焦点的出口（手建窗族里 `onAppear { isFocused = true }` 可能被静默丢弃——
+///   回车 / Esc / 失焦三条路都到不了，显示数值的 `Button` 又已被 if/else 拆掉）：「确定」钮用草稿提交
+///   并退出；步进钮丢弃草稿、退出，再按已提交的值步进。两条都只是 `Button`。
 struct CapcutNumberField: View {
     let value: Double
     let range: ClosedRange<Double>
@@ -143,6 +146,7 @@ struct CapcutNumberField: View {
                     .onChange(of: isFocused) { focused in if !focused { commitDraft() } }
                     .frame(width: Self.valueWidth, height: Self.height)
                     .background(fieldShape.fill(Self.fieldBackground))
+                confirmButton
             } else {
                 Button(action: beginEditing) {
                     Text(displayString)
@@ -155,8 +159,8 @@ struct CapcutNumberField: View {
                 .help("键入数值")
             }
             VStack(spacing: 0) {
-                stepperButton("chevron.up", help: "增加") { commit(stepped(+1)) }
-                stepperButton("chevron.down", help: "减少") { commit(stepped(-1)) }
+                stepperButton("chevron.up", help: "增加") { stepperStep(+1) }
+                stepperButton("chevron.down", help: "减少") { stepperStep(-1) }
             }
             .frame(width: Self.stepperWidth, height: Self.height)
             .background(fieldShape.fill(Self.stepperBackground))
@@ -194,6 +198,27 @@ struct CapcutNumberField: View {
 
     private func stepped(_ direction: Int) -> Double {
         Self.snap(value + Double(direction) * step)
+    }
+
+    /// 编辑态下点步进：先退出编辑态（丢弃草稿），再按**已提交的** `value` 步进。焦点请求落空时
+    /// （`isFocused` 恒 false，回车 / 失焦提交都到不了）这是数值域的出口；也免得留下「真实值已变、
+    /// 输入框还显示旧草稿、回车又覆盖回去」的状态。
+    private func stepperStep(_ direction: Int) {
+        cancelEditing()
+        commit(stepped(direction))
+    }
+
+    /// 「确定」钮（仅编辑态，输入框与步进器之间）：用草稿提交并退出——不依赖键盘焦点的提交路径。
+    private var confirmButton: some View {
+        Button(action: commitDraft) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(OmiStyle.accent)
+                .frame(width: Self.stepperWidth, height: Self.height)
+        }
+        .buttonStyle(.plain)
+        .background(fieldShape.fill(Self.stepperBackground))
+        .help("确定")
     }
 
     private func stepperButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
