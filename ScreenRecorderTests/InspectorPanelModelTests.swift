@@ -615,6 +615,30 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(model.playhead, 0.5 - 1e-9)
         model.togglePlay()
     }
+
+    /// 原生传输控件暂停（直接 `player.pause()`，不经过 `endPlayback`）：ticker 必须在
+    /// 下一拍接受暂停并停表，且**不得**把 `player.rate` 写回非 0（那会重新起播）。
+    /// 手动调一拍 `playbackTick()`（内部测试缝）而不是靠 Timer/0.25s 观察器赛跑——
+    /// 观察器先到会掩盖缺陷，手动一拍才是确定性的「下一拍」。
+    @MainActor
+    func testNativePauseIsAcceptedWithinOneTickAndRateNotRewritten() async throws {
+        let (model, _) = try await makeModel()
+        model.togglePlay()
+        XCTAssertTrue(model.isPlaying)
+        // 让播放器真正进入 playing。起播瞬间观察器可能把 `.waitingToPlayAtSpecifiedRate`
+        // 误记为暂停（既有 0.25s 观察器语义）——若模型已认为停播则重新起播，建立
+        // 「模型在播 + 播放器在播」的测试前提。
+        try await Task.sleep(for: .milliseconds(120))
+        if !model.isPlaying { model.togglePlay() }
+        XCTAssertTrue(model.isPlaying, "暂停前模型仍在播")
+        XCTAssertGreaterThan(model.player.rate, 0, "播放器确实在播（rate > 0）")
+        model.player.pause() // 模拟 AVPlayerView 悬浮控件暂停
+        XCTAssertEqual(model.player.rate, 0, accuracy: 1e-9, "原生暂停后 rate = 0")
+        model.playbackTick() // 确定性的「暂停后下一拍」
+        XCTAssertFalse(model.isPlaying, "一拍 tick 内接受原生暂停（不依赖 0.25s 观察器）")
+        XCTAssertEqual(model.player.rate, 0, accuracy: 1e-9,
+                       "ticker 不得把已暂停播放器的 rate 写回（否则暂停被抢回）")
+    }
 }
 
 /// Task 15 播放时钟钉测：`PlayheadTick`（源时间 → 成品播放头 + 纠偏）与
@@ -934,5 +958,18 @@ final class PlaybackClockTests: XCTestCase {
         XCTAssertEqual(
             PreviewPlaybackRate.desired(playhead: 0, document: .empty), 1, accuracy: 1e-6,
             "空文档 → 1")
+    }
+
+    /// 速率写入闸（Task 16 评审 Important）：只在**播放器确实在播**且速率不符时写。
+    /// 已暂停时写非 0 rate 会把原生暂停抢回成播放。
+    func testPreviewPlaybackRateShouldWriteDecision() {
+        XCTAssertTrue(PreviewPlaybackRate.shouldWrite(
+            playerRate: 1, desired: 2, isPlayerPlaying: true), "播放中且速率不符 → 写")
+        XCTAssertFalse(PreviewPlaybackRate.shouldWrite(
+            playerRate: 0, desired: 1, isPlayerPlaying: false), "已暂停 → 不写（否则重新起播）")
+        XCTAssertFalse(PreviewPlaybackRate.shouldWrite(
+            playerRate: 1, desired: 1, isPlayerPlaying: true), "播放中且速率相符 → 不写")
+        XCTAssertFalse(PreviewPlaybackRate.shouldWrite(
+            playerRate: 0, desired: 0.5, isPlayerPlaying: false), "暂停 + 变速目标 → 不写")
     }
 }

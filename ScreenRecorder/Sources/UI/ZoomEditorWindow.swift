@@ -169,6 +169,15 @@ enum PreviewPlaybackRate {
               speed.isFinite, speed > 0 else { return 1 }
         return Float(speed)
     }
+
+    /// 是否应把 `player.rate` 写成目标速率（Task 16 评审 Important 修复）。
+    /// **只在播放器确实在播时写**：对已暂停的 AVPlayer 赋非 0 rate 等于重新起播，
+    /// 原生悬浮控件暂停后会立刻被 30Hz ticker 抢回。暂停态只更新模型侧缓存。
+    static func shouldWrite(playerRate: Float, desired: Float,
+                            isPlayerPlaying: Bool) -> Bool {
+        guard isPlayerPlaying else { return false }
+        return abs(playerRate - desired) > 1e-6
+    }
 }
 
 /// 合成段（定格 / 倒放）播放时钟（Task 15）：进入合成窗后播放器暂停，播放头由墙钟
@@ -1795,8 +1804,9 @@ final class ZoomEditorModel: ObservableObject {
         playbackTicker = nil
     }
 
-    /// 播放单拍（播放期间**唯一**写 `playhead` 的地方）。
-    private func playbackTick() {
+    /// 播放单拍（播放期间**唯一**写 `playhead` 的地方）。internal 而非 private：测试
+    /// 需要确定性地模拟「原生暂停后的下一拍」（Timer/观察器赛跑会掩盖竞态）。
+    func playbackTick() {
         guard isPlaying else {
             stopPlaybackTicker()
             resetSynthPlaybackState()
@@ -1815,6 +1825,16 @@ final class ZoomEditorModel: ObservableObject {
                 followPlayheadIfNeeded()
                 checkVoiceoverAutoStop()
             }
+            return
+        }
+
+        // 原生传输控件暂停（`AVPlayerView` 悬浮键 / 原生拖动，不经过 `endPlayback`）：
+        // 一拍内接受，停表并清速率缓存。必须放在合成窗分支之后——合成窗内播放器是我
+        // 们主动 `pause()` 的，不能当成用户暂停（那会中断定格/倒放虚拟时钟）。
+        if player.timeControlStatus == .paused {
+            isPlaying = false
+            stopPlaybackTicker()
+            resetPreviewRateState()
             return
         }
 
@@ -1918,11 +1938,15 @@ final class ZoomEditorModel: ObservableObject {
     private func applyPreviewRate(for playhead: TimeInterval) {
         guard isPlaying, synthClock == nil, synthWindow == nil else { return }
         let desired = PreviewPlaybackRate.desired(playhead: playhead, document: clipsDocument)
-        // 缓存与播放器实际速率都校验：原生控件暂停/恢复会把 rate 归 1，缓存可能过期。
-        guard abs(desired - appliedPreviewRate) > 1e-6
-                || abs(player.rate - desired) > 1e-6 else { return }
+        // 「在播」判定：playing，或已请求播放但仍在缓冲（rate > 0）。paused 时 rate 为 0
+        // ——这正是原生暂停的形态，绝不能写回非 0 rate。
+        let isPlayerPlaying = player.timeControlStatus == .playing || player.rate > 0
+        if PreviewPlaybackRate.shouldWrite(
+            playerRate: player.rate, desired: desired, isPlayerPlaying: isPlayerPlaying) {
+            player.rate = desired
+        }
+        // 已暂停 / 正在缓冲：只更新缓存，绝不写非 0 rate（会把暂停的播放器起播）。
         appliedPreviewRate = desired
-        player.rate = desired
     }
 
     /// 暂停 / 进入合成窗时的速率缓存复位。**不写 `player.rate = 1`**——对已暂停的
