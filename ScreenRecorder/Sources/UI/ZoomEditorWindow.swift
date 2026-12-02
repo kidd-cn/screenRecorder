@@ -2403,7 +2403,11 @@ struct ZoomEditorView: View {
     }
 
     /// 时间线编辑工具栏（剪映 02.png 底部那一排，图标顺序逐一对齐）：
-    /// +（添加素材）/ 选择▾ / 撤销 / 重做 / 分割 / 向左裁剪 / 向右裁剪 / 删除。
+    /// +（添加素材）/ 选择▾ / 撤销 / 重做 / 分割 / 向左裁剪 / 向右裁剪 / 删除，
+    /// 随后按 02.png 的功能组（文本/遮挡/裁剪置灰；倒放/变速/定格/镜像/旋转/导出片段做活，
+    /// 复制片段因时间线暂不支持同素材重复出现而保持置灰），右端收编 − / 缩放滑杆 / ＋ / ⋮
+    /// （统计文本移入 ⋮ 菜单的 disabled 项）。窗口族为手建 NSHostingView：只用手势无关的
+    /// Button / Menu / Slider / `.help`。
     private var timelineToolbar: some View {
         HStack(spacing: 10) {
             Button {
@@ -2449,45 +2453,110 @@ struct ZoomEditorView: View {
             Button { model.deleteSelectedClip() } label: {
                 Image(systemName: "trash")
             }.help("删除选中片段（未选中 = 播放头所在片段）")
-            // 以下按 02.png 图标顺序保留占位（未实现，置灰 + 悬停注明）
-            ForEach(Array([
-                ("textformat", "文本"),
-                ("shield", "遮挡/马赛克"),
-                ("square.split.2x1", "分割删除"),
-                ("rotate.right", "旋转"),
-                ("arrow.left.and.right.square", "镜像"),
-                ("sparkles", "特效"),
-                ("crop", "裁剪"),
-                ("rectangle.dashed", "选中工具"),
-                ("rectangle.portrait.and.arrow.right", "导出片段"),
-                ("pencil", "编辑"),
-                ("square.on.square", "复制"),
-                ("scissors", "智能裁剪（限免）"),
-            ].enumerated()), id: \.offset) { _, item in
-                Button {} label: {
-                    Image(systemName: item.0)
+            Divider().frame(height: 16)
+
+            // —— 功能组（02.png 左起：文本 / 遮挡 / 裁剪 / 倒放 / 镜像 / 旋转 …） ——
+            // 未实现的仍置灰并写明原因（裁剪不复刻、复制片段需时间线支持同素材多次出现）。
+            disabledTool("textformat", "文本：未实现")
+            disabledTool("shield", "遮挡/马赛克：未实现")
+            disabledTool("crop", "裁剪：未实现")
+            // 倒放 / 变速 / 定格（Task 10b 模型接线）
+            Button { model.toggleReversedAtPlayhead() } label: {
+                Image(systemName: "gobackward")
+            }.help("倒放播放头所在片段（音频静音）")
+            Button {
+                // 选中片段是进入速度面板的前提；播放头处无片段时不改选择，只切页签。
+                if let index = model.clipIndex(atOutputTime: model.playhead) {
+                    model.selectedClipIndex = index
                 }
-                .disabled(true)
-                .help("\(item.1)：暂未实现")
-            }
+                inspectorTab = .speed
+            } label: {
+                Image(systemName: "speedometer")
+            }.help("变速")
+            Button { model.freezeAtPlayhead() } label: {
+                Image(systemName: "pause.rectangle")
+            }.help("在播放头处定格 3 秒（可在速度面板改时长）")
+            // 镜像 / 旋转 90°（Task 13 画面模型）
+            Button { model.toggleFlipH() } label: {
+                Image(systemName: "arrow.left.and.right.square")
+            }.help("水平镜像")
+            Button { model.rotate90Clockwise() } label: {
+                Image(systemName: "rotate.right")
+            }.help("顺时针旋转 90°")
+            // 其余未实现占位（保持置灰 + 悬停说明）。
+            disabledTool("pencil", "编辑：未实现")
+            disabledTool("rectangle.dashed", "选中工具：未实现")
+            disabledTool("square.split.2x1", "分割删除：未实现")
+            disabledTool("scissors", "智能裁剪：未实现")
+            disabledTool("sparkles", "特效：未实现")
+            disabledTool("square.on.square", "复制片段：需要时间线支持同一素材多次出现，本版未实现")
+            // 导出片段（Task 10c 独立入口：不删原片、不清草稿）。
+            Button { model.exportSelectedClip() } label: {
+                Image(systemName: "rectangle.portrait.and.arrow.right")
+            }.help("导出选中片段为独立文件（不删原片、不清草稿）")
             Spacer()
-            Text("共 \(model.clips.count) 段 · 源裁切 \(String(format: "%.1f", model.totalCutSeconds))s · 成片 ≈ \(String(format: "%.1f", model.exportDuration))s")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            // 配音（Task 11）：录制中切换为红色停止键。
+            Button {
+                if model.isRecordingVoiceover {
+                    model.stopVoiceoverRecording()
+                } else {
+                    Task { await model.startVoiceoverRecording() }
+                }
+            } label: {
+                Image(systemName: model.isRecordingVoiceover ? "stop.circle.fill" : "mic.circle")
+                    .foregroundStyle(model.isRecordingVoiceover ? Color.red : OmiStyle.accent)
+            }
+            .help(model.isRecordingVoiceover
+                ? "停止配音录制"
+                : "开始配音录制（从播放头所在位置开始，到片尾自动停止）")
+            Divider().frame(height: 16)
+            // 右端：缩小 / 既有滑杆 / 放大 / ⋮（1…200，×÷1.2；滑动与 ± 同步钳制）。
+            Button {
+                model.timelineZoom = min(200, max(1, model.timelineZoom / 1.2))
+            } label: {
+                Image(systemName: "minus")
+            }.help("缩小时间线（÷1.2）")
             Slider(
                 value: Binding(get: { model.timelineZoom }, set: { model.timelineZoom = $0 }),
                 in: 1...200)
                 .frame(width: 90)
                 .help("时间线缩放（⌘+滚轮）")
-            Button("适应") {
-                model.timelineZoom = 1
-                model.timelineOffset = 0
+            Button {
+                model.timelineZoom = min(200, max(1, model.timelineZoom * 1.2))
+            } label: {
+                Image(systemName: "plus")
+            }.help("放大时间线（×1.2）")
+            Menu {
+                Button("适应时间线") {
+                    model.timelineZoom = 1
+                    model.timelineOffset = 0
+                }
+                Divider()
+                // 统计文本从工具栏移入菜单（disabled，不可点）。
+                Button {
+                } label: {
+                    Text("共 \(model.clips.count) 段 · 源裁切 \(String(format: "%.1f", model.totalCutSeconds))s · 成片 ≈ \(String(format: "%.1f", model.exportDuration))s")
+                }
+                .disabled(true)
+            } label: {
+                Text("⋮").font(.callout)
             }
-            .font(.caption2)
-            .disabled(model.timelineZoom <= 1 && model.timelineOffset <= 0)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden) // 02.png 是纯 ⋮，不带下拉箭头
+            .fixedSize()
+            .help("更多：适应时间线 · 片段统计")
         }
         .buttonStyle(.plain)
         .font(.callout)
+    }
+
+    /// 工具栏置灰占位（未实现功能统一样式 + 悬停说明）。
+    private func disabledTool(_ symbol: String, _ help: String) -> some View {
+        Button {} label: {
+            Image(systemName: symbol)
+        }
+        .disabled(true)
+        .help(help)
     }
 
     // MARK: 播放行

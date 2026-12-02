@@ -499,6 +499,38 @@ final class OfflineZoomRendererTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: overrideFailed.path), "失败路径不留半截成片")
     }
 
+    /// 生产渲染缝真转发目标地址（Task 10c 评审留下的覆盖缺口）：`ZoomRendering` 的
+    /// destinationURL 变体在协议里是**要求**（存在 existential 调用须动态派发到具体
+    /// witness），`OfflineZoomRendererService` 覆写它并真转发到渲染器。这层覆写是
+    /// 「导出片段」在生产落到调用方地址（`<原名>_片段.mp4`）的唯一保障——被当成冗余
+    /// 删掉时既有测试全都不会红（它们直接调 `OfflineZoomRenderer.render`，绕过缝）。
+    /// 本钉测走 existential → 生产实现 → 真实夹具渲染，断言产物就在目标地址、且未回落
+    /// 到既有命名分流。
+    func testProductionSeamForwardsDestinationURL() async throws {
+        let sourceURL = directory.appendingPathComponent("缝转发夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let seam: ZoomRendering = OfflineZoomRendererService()
+        let destination = directory.appendingPathComponent("缝转发目标.mp4")
+
+        let output = try await seam.render(
+            sourceURL: sourceURL, segments: [],
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2.0)],
+            keyframes: [], transitions: [:], transform: .identity, adjust: .identity,
+            blendMode: .normal, destinationURL: destination,
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in })
+
+        XCTAssertEqual(output, destination, "生产缝必须把 destinationURL 真转发到渲染器")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path),
+                      "产物就在目标地址（不是既有命名地址）")
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: OfflineZoomRenderer.editedDestinationURL(for: sourceURL).path),
+            "未回落到既有 `_剪辑` 命名分流")
+        let duration = try await AVURLAsset(url: output).load(.duration).seconds
+        XCTAssertEqual(duration, 2.0, accuracy: 0.05, "转发目标地址不改渲染语义")
+    }
+
     // MARK: - R1 F2 看门狗（waitForInputReady 提参缝，headless 毫秒级档）
 
     /// isReady 即真 → 立即返回不 sleep 不抛（生产默认参数走同一主体）。

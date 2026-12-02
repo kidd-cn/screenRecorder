@@ -279,6 +279,55 @@ final class EditorSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(summary.distinctColors, 16, "右检查器有内容（纯背景 = 1 种颜色）")
     }
 
+    /// Task 14 时间线工具栏快照：模型建好即可（不需要特殊变换），离屏渲染整窗 → 导出
+    /// PNG（附件 keepAlways），控制者 Read 图核对图标顺序与置灰状态。导出方法见
+    /// `task-12b-report.md` §4：`xcrun xcresulttool export attachments`。
+    @MainActor
+    func testTimelineToolbarSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditorSnapshot-Toolbar-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("工具栏快照.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertFalse(model.clips.isEmpty, "夹具装载后应有片段（工具栏统计/按钮可用）")
+
+        // 时间线缩略图是后台抽帧——渲染前在模型上 await 到位（同冒烟测试）。
+        let pending = Date()
+        model.loadFilmstrip()
+        while model.filmstrip == nil, Date().timeIntervalSince(pending) < 5 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let png = try EditorSnapshot.render(model: model, viewModel: vm)
+        let outputDirectory = Self.outputDirectory
+        try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let outputURL = outputDirectory.appendingPathComponent("task-14-toolbar.png")
+        try? png.write(to: outputURL)
+        print("TOOLBAR_SNAPSHOT_PNG=\(outputURL.path) bytes=\(png.count)")
+
+        let attachment = XCTAttachment(
+            uniformTypeIdentifier: "public.png", name: "task-14-toolbar.png", payload: png)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
+        XCTAssertGreaterThanOrEqual(rep.pixelsWide, 1440)
+        XCTAssertGreaterThanOrEqual(rep.pixelsHigh, 900)
+        let scaleX = CGFloat(rep.pixelsWide) / 1440, scaleY = CGFloat(rep.pixelsHigh) / 900
+        // 时间线工具栏在底部时间线区顶部（窗高 900、时间线 330 → 约 y 570…620）。
+        let region = CGRect(x: 0, y: 570 * scaleY, width: 1440 * scaleX, height: 60 * scaleY)
+        let summary = PixelStats.summarize(rep, region: region, step: 2)
+        print("TOOLBAR_SNAPSHOT region distinct=\(summary.distinctColors) sampled=\(summary.sampled)")
+        XCTAssertGreaterThan(summary.distinctColors, 16, "工具栏有内容（纯背景 = 1 种颜色）")
+    }
+
     /// 预览探针（Task 13b 扩展）：`.scaleEffect` / `.rotationEffect` 是否真的作用于 AppKit 宿主的
     /// 视图树——单看 `AVPlayerView` 自身与直接父视图不够（变换可能落在更上层的 SwiftUI 包装层）。
     /// 沿 `superview` 链一路打印到 `contentView`（含）每一层的视图类名 / frame / bounds /
