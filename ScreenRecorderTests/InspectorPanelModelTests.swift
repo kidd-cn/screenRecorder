@@ -639,6 +639,38 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertEqual(model.player.rate, 0, accuracy: 1e-9,
                        "ticker 不得把已暂停播放器的 rate 写回（否则暂停被抢回）")
     }
+
+    // MARK: 配音落库（Task 17：模型缝——三字段携带 + 起点收口）
+
+    /// 落库缝三字段携带：文件名 / 音量 / 起点都写进文档，且经 `clipsDocument` 回读仍在
+    ///（本仓库两次踩过「加字段漏携带」）。
+    func testLandVoiceoverConstructionCarriesAllThreeFields() async throws {
+        let (model, _) = try await makeModel()
+        model.landVoiceover(fileName: "旁白.m4a", volume: 0.6, start: 2.5)
+        XCTAssertEqual(model.voiceover?.fileName, "旁白.m4a")
+        XCTAssertEqual(model.voiceover?.volume ?? -1, 0.6, accuracy: 1e-9)
+        XCTAssertEqual(model.voiceover?.startOutputTime ?? -1, 2.5, accuracy: 1e-9)
+
+        let document = model.clipsDocument
+        XCTAssertEqual(document.voiceover?.fileName, "旁白.m4a")
+        XCTAssertEqual(document.voiceover?.volume ?? -1, 0.6, accuracy: 1e-9)
+        XCTAssertEqual(document.voiceover?.startOutputTime ?? -1, 2.5, accuracy: 1e-9)
+    }
+
+    /// 起点直接写 `var` 会绕过 init 钳制——经写入口落库后应为 0（负值 / NaN / ∞）。
+    func testVoiceoverStartOutputTimeClampsWhenSet() async throws {
+        let (model, _) = try await makeModel()
+        for (index, invalid) in [-5.0, .nan, .infinity].enumerated() {
+            model.removeVoiceover() // 每次都从空槽起，确保真的走了一次落库（不被去重提前返回）
+            var voiceover = EditVoiceover(
+                fileName: "旁白-\(index).m4a", volume: 1, startOutputTime: 2.5)
+            voiceover.startOutputTime = invalid
+            model.landVoiceover(voiceover)
+            XCTAssertEqual(model.voiceover?.fileName, "旁白-\(index).m4a", "落库确实发生")
+            XCTAssertEqual(model.voiceover?.startOutputTime, 0, "\(invalid) → 0")
+            XCTAssertEqual(model.clipsDocument.voiceover?.startOutputTime, 0, "文档读面同样归一化")
+        }
+    }
 }
 
 /// Task 15 播放时钟钉测：`PlayheadTick`（源时间 → 成品播放头 + 纠偏）与

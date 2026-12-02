@@ -334,6 +334,58 @@ final class EditorSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(summary.distinctColors, 16, "右检查器有内容（纯背景 = 1 种颜色）")
     }
 
+    /// Task 17 音轨面板配音行快照：`initialInspectorTab: .audio` 注入音频页，模型预设一条配音
+    ///（音量 60%、起点 2.5s）→ 渲染整窗导出 PNG，供评审核对配音行布局 / 文案。
+    /// 录制中状态需要真录音（麦克风 + 权限），不在此拍——见任务报告。
+    @MainActor
+    func testVoiceoverRowSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditorSnapshot-Voiceover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("配音行快照.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        // 预设配音槽（文件名 / 音量 / 起点三字段）→ 面板应显示音量行、文件名 · 起点、删除 / 重录。
+        model.voiceover = EditVoiceover(
+            fileName: "旁白录音.m4a", volume: 0.6, startOutputTime: 2.5)
+
+        // 时间线缩略图是后台抽帧——渲染前在模型上 await 到位（同其他快照）。
+        let pending = Date()
+        model.loadFilmstrip()
+        while model.filmstrip == nil, Date().timeIntervalSince(pending) < 5 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let png = try EditorSnapshot.render(model: model, viewModel: vm, initialInspectorTab: .audio)
+        let outputDirectory = Self.outputDirectory
+        try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let outputURL = outputDirectory.appendingPathComponent("task-17-voiceover.png")
+        try? png.write(to: outputURL)
+        print("VOICEOVER_SNAPSHOT_PNG=\(outputURL.path) bytes=\(png.count)")
+
+        let attachment = XCTAttachment(
+            uniformTypeIdentifier: "public.png", name: "task-17-voiceover.png", payload: png)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
+        XCTAssertGreaterThanOrEqual(rep.pixelsWide, 1440)
+        XCTAssertGreaterThanOrEqual(rep.pixelsHigh, 900)
+        let scaleX = CGFloat(rep.pixelsWide) / 1440, scaleY = CGFloat(rep.pixelsHigh) / 900
+        // 音频页在右检查器（x ≈ 71%…100%）；音轨卡位于页签条下方上半区。
+        let region = CGRect(x: 1440 * 0.71 * scaleX, y: 100 * scaleY,
+                            width: 1440 * 0.29 * scaleX, height: 520 * scaleY)
+        let summary = PixelStats.summarize(rep, region: region, step: 2)
+        print("VOICEOVER_SNAPSHOT region distinct=\(summary.distinctColors)")
+        XCTAssertGreaterThan(summary.distinctColors, 16, "音频页有内容（纯背景 = 1 种颜色）")
+    }
+
     /// Task 14 时间线工具栏快照：模型建好即可（不需要特殊变换），离屏渲染整窗 → 导出
     /// PNG（附件 keepAlways），控制者 Read 图核对图标顺序与置灰状态。导出方法见
     /// `task-12b-report.md` §4：`xcrun xcresulttool export attachments`。

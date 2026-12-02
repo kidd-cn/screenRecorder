@@ -358,6 +358,9 @@ final class ZoomEditorModel: ObservableObject {
     @Published var voiceover: EditVoiceover?
     /// 配音录制中（Task 11；工具栏 🎤 按钮归 Task 14、音轨面板配音行归 Task 17）。
     @Published private(set) var isRecordingVoiceover = false
+    /// 配音启动失败提示（Task 17：权限被拒 / 无片段 / 录制器抛错时置一条中文消息，
+    /// 面板以红字显示；下一次成功启动清空。不弹窗——手建窗弹 alert 风险大）。
+    @Published private(set) var voiceoverStartFailure: String?
     /// 配音录制器（录制与落库；输入不监听、安全替换——Ruling N）。
     private let voiceoverRecorder = VoiceoverRecorder()
     /// 本次录制的起点（成品时间轴秒；start 时记播放头，stop 时随 EditVoiceover 落库——Ruling L）。
@@ -666,7 +669,7 @@ final class ZoomEditorModel: ObservableObject {
                      sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
                      keyframes: keyframes, transitions: transitions,
                      transform: transform, adjust: adjust,
-                     blendMode: blendMode, voiceover: voiceover)
+                     blendMode: blendMode, voiceover: Self.clampedVoiceover(voiceover))
     }
 
     // MARK: 分段编辑（唯一写入口：全部经 ZoomEditorLogic.applyEdit 统一闸）
@@ -769,17 +772,28 @@ final class ZoomEditorModel: ObservableObject {
 
     // MARK: 配音（Task 11：录制跟随播放头——Ruling L；安全替换归录制器——Ruling N）
 
-    /// 开始录制配音：已在录制 / 无片段 → 不操作；麦克风权限被拒 → 不操作（记日志；提示文案归 Task 17）。
+    /// 开始录制配音：已在录制 → 不操作；无片段 / 麦克风权限被拒 / 录制器抛错 → 只置
+    /// `voiceoverStartFailure`（面板红字提示，不弹窗）；成功启动后清空旧失败提示。
     /// 播放头已在片尾 → 先 seek 到 0；记下播放头为本次起点 → 开录（成片同目录 `<原名>_配音.m4a`）
     /// → 起播。已知限制（Ruling M）：录完后再剪辑时间线，配音不跟随平移。
     func startVoiceoverRecording() async {
-        guard !isRecordingVoiceover, !clips.isEmpty else { return }
+        guard !isRecordingVoiceover else { return }
+        guard !clips.isEmpty else {
+            voiceoverStartFailure = "没有可录制的片段——请先导入视频"
+            return
+        }
         guard await VoiceoverRecorder.requestMicrophonePermission() else {
             NSLog("Editor: 麦克风权限未授权，配音录制未启动")
+            voiceoverStartFailure =
+                "麦克风权限未授权——请在系统设置 › 隐私与安全性 › 麦克风 中允许「蜂鸟录屏」"
             return
         }
         // 授权对话框期间的重复点击 / 文档被清空：重验前置条件
-        guard !isRecordingVoiceover, !clips.isEmpty else { return }
+        guard !isRecordingVoiceover else { return }
+        guard !clips.isEmpty else {
+            voiceoverStartFailure = "没有可录制的片段——请先导入视频"
+            return
+        }
         if Self.shouldAutoStopVoiceover(playhead: playhead, outputDuration: outputDuration) { seek(to: 0) }
         let start = playhead
         do {
@@ -787,6 +801,7 @@ final class ZoomEditorModel: ObservableObject {
                 directory: item.url.deletingLastPathComponent(), sourceName: item.name)
         } catch {
             NSLog("Editor: 配音录制启动失败：\(error)")
+            voiceoverStartFailure = "配音录制启动失败：\(error.localizedDescription)"
             return
         }
         voiceoverRecordingStart = start
@@ -795,6 +810,7 @@ final class ZoomEditorModel: ObservableObject {
             beginPlayback()
         }
         isRecordingVoiceover = true
+        voiceoverStartFailure = nil // 成功启动 → 清掉上一次失败提示
     }
 
     /// 停止录制配音：暂停播放 → 录制器收尾（时长达标才替换正式文件，否则 nil）→ 有结果则落库
@@ -803,13 +819,34 @@ final class ZoomEditorModel: ObservableObject {
         guard isRecordingVoiceover else { return }
         endPlayback()
         if let url = voiceoverRecorder.stop() {
-            let start = voiceoverRecordingStart
-            let volume = voiceover?.volume ?? 1
-            applyClipEdit {
-                $0.voiceover = EditVoiceover(fileName: url.lastPathComponent, volume: volume, startOutputTime: start)
-            }
+            landVoiceover(fileName: url.lastPathComponent,
+                          volume: voiceover?.volume ?? 1,
+                          start: voiceoverRecordingStart)
         }
         isRecordingVoiceover = false
+    }
+
+    /// 配音落库（Task 17 模型缝）：stop 路径的唯一落库口。文件名 / 音量 / 起点三字段在此
+    /// 构造——本仓库两次踩过「加字段漏携带」，抽成可钉测的缝。经 `applyClipEdit` 统一闸
+    ///（撤销 / 落盘 / validate 一致）。
+    func landVoiceover(fileName: String, volume: Double, start: TimeInterval) {
+        landVoiceover(EditVoiceover(
+            fileName: fileName, volume: volume, startOutputTime: start))
+    }
+
+    /// 同上（已构造槽）：`EditVoiceover.startOutputTime` 是 `var`，直接改会绕过 init 钳制；
+    /// 落库前统一经 `clampedVoiceover` 归一化。
+    func landVoiceover(_ voiceover: EditVoiceover) {
+        applyClipEdit { $0.voiceover = Self.clampedVoiceover(voiceover) }
+    }
+
+    /// 配音槽归一化（纯函数；Task 17）：起点负值 / NaN / ∞ → 0。
+    /// `startOutputTime` 是 `var`，读写面（`clipsDocument` / `applyClipEdit`）都经此收口，
+    /// 防直接赋值绕过 `EditVoiceover.init` 的钳制。
+    static func clampedVoiceover(_ voiceover: EditVoiceover?) -> EditVoiceover? {
+        guard var copy = voiceover else { return nil }
+        copy.startOutputTime = EditVoiceover.clampedStart(copy.startOutputTime)
+        return copy
     }
 
     /// 移除配音槽（经 applyClipEdit：撤销可恢复；不删文件）。
@@ -1696,7 +1733,9 @@ final class ZoomEditorModel: ObservableObject {
         let before = clipsDocument
         var document = before
         edit(&document)
-        let validated = EditDocument.validate(document)
+        var validated = EditDocument.validate(document)
+        // 配音起点在写入口收口（Task 17）：startOutputTime 是 var，防绕过 init 钳制。
+        validated.voiceover = Self.clampedVoiceover(validated.voiceover)
         guard validated != before else { return }
         commitUndoSnapshot()
         clips = validated.clips
@@ -3431,7 +3470,86 @@ struct ZoomEditorView: View {
                 Text("配乐音量建议 ≤50%——盖过人声是常见事故。")
                     .font(.caption2)
                     .foregroundStyle(OmiStyle.faintText)
+                voiceoverRow
             }
+        }
+    }
+
+    /// 配音行（Task 17）：四态 = 无配音未录制 / 录制中 / 已有配音 / 启动失败提示。
+    /// 录制中整行只留红点 +「录制中…」+ 停止：删除 / 音量 / 重录一律不渲染——`removeVoiceover()`
+    /// 不中止录制，录制结束会把新录音以音量 1 落库，等于把用户的删除又撤销了（Task 11 评审发现）。
+    @ViewBuilder
+    private var voiceoverRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if model.isRecordingVoiceover {
+                HStack(spacing: 8) {
+                    Text("配音").frame(width: 44, alignment: .leading)
+                        .font(.callout)
+                    Circle().fill(Color.red).frame(width: 7, height: 7)
+                    Text("录制中…")
+                        .font(.caption)
+                        .foregroundStyle(Color.red)
+                    Spacer()
+                    Button {
+                        model.stopVoiceoverRecording()
+                    } label: {
+                        Label("停止", systemImage: "stop.circle.fill")
+                    }
+                    .help("停止配音录制")
+                }
+            } else if let voiceover = model.voiceover {
+                HStack(spacing: 8) {
+                    Text("配音").frame(width: 44, alignment: .leading)
+                        .font(.callout)
+                    Slider(value: Binding(
+                        get: { voiceover.volume },
+                        set: { model.setVoiceoverVolume($0) }), in: 0...1)
+                    Text("\(Int((voiceover.volume * 100).rounded()))%")
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(width: 44, alignment: .trailing)
+                    Button {
+                        model.removeVoiceover()
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .help("从时间线移除（录音文件保留）")
+                    // 重录 = 直接重开录制，**不先删除**：录制器用临时文件 + 安全替换，
+                    // 录制失败 / 中途取消时现有配音仍在（Ruling N）。
+                    Button("重录") {
+                        Task { await model.startVoiceoverRecording() }
+                    }
+                    .help("从播放头重新录制（停止后用新录音覆盖）")
+                }
+                Text("\(voiceover.fileName) · 起点 \(String(format: "%.1f", voiceover.startOutputTime))s")
+                    .font(.caption)
+                    .foregroundStyle(OmiStyle.subtleText)
+                    .lineLimit(1)
+            } else {
+                HStack(spacing: 8) {
+                    Text("配音").frame(width: 44, alignment: .leading)
+                        .font(.callout)
+                    Button {
+                        Task { await model.startVoiceoverRecording() }
+                    } label: {
+                        Label("录制配音", systemImage: "mic.circle")
+                    }
+                    Text("从播放头开始录，到片尾自动停；导出时与原声、配乐混音")
+                        .font(.caption)
+                        .foregroundStyle(OmiStyle.faintText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let failure = model.voiceoverStartFailure {
+                Text(failure)
+                    .font(.caption2)
+                    .foregroundStyle(Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            // Ruling M 已知限制：必须上屏（本批已告知用户的设计限制，不是可选文案）。
+            Text("配音从录制时的播放头位置开始；之后删减/插入片段或拖动接缝，配音不会跟着移动，需要重录。")
+                .font(.caption2)
+                .foregroundStyle(OmiStyle.faintText)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
