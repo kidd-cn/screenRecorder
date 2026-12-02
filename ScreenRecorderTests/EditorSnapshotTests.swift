@@ -279,10 +279,11 @@ final class EditorSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(summary.distinctColors, 16, "右检查器有内容（纯背景 = 1 种颜色）")
     }
 
-    /// 预览探针（Task 13b）：`.scaleEffect` / `.rotationEffect` 对 AppKit 宿主的 `AVPlayerView`
-    /// 到底有没有几何效果，目前没有证据。打印恒等 / scale=0.5 / rotation=45° 三种状态下
-    /// player.frame、父视图 frame 与 layer.affineTransform。**不下断言**——没变就是没变，
-    /// 结论原样写进报告，不为得到「变了」的结论调整探针。
+    /// 预览探针（Task 13b 扩展）：`.scaleEffect` / `.rotationEffect` 是否真的作用于 AppKit 宿主的
+    /// 视图树——单看 `AVPlayerView` 自身与直接父视图不够（变换可能落在更上层的 SwiftUI 包装层）。
+    /// 沿 `superview` 链一路打印到 `contentView`（含）每一层的视图类名 / frame / bounds /
+    /// `layer.affineTransform`；另在 `.brightness / .contrast / .saturation` 非恒等时打印各层
+    /// `layer?.filters`。**不下断言**——数据与判读原样写进报告，不为得到「变了」的结论调整探针。
     @MainActor
     func testPreviewProbeReportsAVPlayerViewGeometry() async throws {
         let directory = FileManager.default.temporaryDirectory
@@ -314,29 +315,52 @@ final class EditorSnapshotTests: XCTestCase {
         spin(0.5)
         hostingView.layoutSubtreeIfNeeded()
 
-        func report(_ label: String) {
+        func dumpChain(_ label: String) {
             guard let playerView = firstSubview(of: AVPlayerView.self, in: hostingView) else {
                 print("PREVIEW_PROBE[\(label)] AVPlayerView 未找到")
                 return
             }
-            let superFrame = playerView.superview.map { "\($0.frame)" } ?? "nil"
-            let affine = playerView.layer.map { "\($0.affineTransform())" } ?? "nil（layer 不存在）"
-            print("PREVIEW_PROBE[\(label)] player.frame=\(playerView.frame) "
-                + "superview.frame=\(superFrame) layer.affineTransform=\(affine) "
-                + "wantsLayer=\(playerView.wantsLayer) hasLayer=\(playerView.layer != nil)")
+            print("PREVIEW_PROBE[\(label)] 祖先链（player → contentView）：")
+            var view: NSView? = playerView
+            var depth = 0
+            while let current = view {
+                let layer = current.layer
+                let affine = layer.map { "\($0.affineTransform())" } ?? "nil（无 layer）"
+                let filters: String
+                if let layer {
+                    filters = layer.filters.map { "filters.count=\($0.count)" } ?? "filters=nil"
+                } else {
+                    filters = "filters=n/a（无 layer）"
+                }
+                let className = String(describing: type(of: current))
+                print("  [\(depth)] \(className) frame=\(current.frame) bounds=\(current.bounds) "
+                    + "layer.affineTransform=\(affine) \(filters)")
+                if current === hostingView { break }
+                view = current.superview
+                depth += 1
+            }
         }
 
-        report("①恒等")
+        dumpChain("①恒等")
         var transform = EditTransform()
         transform.scale = 0.5
         model.setTransform(transform)
         spin(0.3)
-        report("②scale=0.5")
+        dumpChain("②scale=0.5")
         transform.scale = 1
         transform.rotationDegrees = 45
         model.setTransform(transform)
         spin(0.3)
-        report("③rotation=45°")
+        dumpChain("③rotation=45°")
+
+        // 滤镜检查（Core Animation `layer.filters`，不在 affineTransform 里）。
+        var adjust = EditAdjust()
+        adjust.brightness = 0.2
+        adjust.contrast = 1.2
+        adjust.saturation = 1.3
+        model.setAdjust(adjust)
+        spin(0.3)
+        dumpChain("④adjust 非恒等（filters）")
     }
 
     /// 小步推进主运行循环（探针是同步函数，不能 await）。
