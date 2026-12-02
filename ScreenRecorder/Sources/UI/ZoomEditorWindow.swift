@@ -158,6 +158,19 @@ enum PlayheadTick {
     }
 }
 
+/// 预览播放速率（Task 16）：播放头（成品轴）经文档映射到源时间，取所在片段速度。
+/// 播放器 `rate` 必须按当前片段速度设置，否则变速段预览以 1× 播放、与成片不一致。
+/// 纯函数（无片段 / 播放头越界 → 1）。
+enum PreviewPlaybackRate {
+    static func desired(playhead: TimeInterval, document: EditDocument) -> Float {
+        guard playhead.isFinite,
+              let source = document.sourceTime(forOutputTime: playhead),
+              let speed = document.speed(atSourceTime: source),
+              speed.isFinite, speed > 0 else { return 1 }
+        return Float(speed)
+    }
+}
+
 /// 合成段（定格 / 倒放）播放时钟（Task 15）：进入合成窗后播放器暂停，播放头由墙钟
 /// 虚拟推进；`window(containing:)` 判定成品时间是否落在合成窗内（半开区间）。
 struct SynthPlaybackClock {
@@ -282,6 +295,9 @@ final class ZoomEditorModel: ObservableObject {
     /// 部署目标 13.0 → 用 Timer。播放期间**唯一**写 `playhead` 的地方（关键帧动画 30Hz
     /// 平滑，替代前 0.25s 观察器的 4Hz 顿挫）。
     private var playbackTicker: Timer?
+    /// 已写入播放器的预览速率（Task 16）：避免每拍重复赋 `player.rate`；暂停时只清缓存
+    /// 不写 `rate`（对暂停的 AVPlayer 赋 1 会重新起播）。
+    private var appliedPreviewRate: Float = 1
     /// 合成窗（定格/倒放）虚拟时钟：非 nil = 播放器已暂停、播放头由墙钟推进。
     private var synthClock: SynthPlaybackClock?
     /// 当前所在合成窗（与 synthClock 同生命周期）。
@@ -539,6 +555,7 @@ final class ZoomEditorModel: ObservableObject {
     func prepareForClose() {
         if isRecordingVoiceover { stopVoiceoverRecording() }
         player.pause()
+        resetPreviewRateState()
         isPlaying = false
         stopPlaybackTicker()
         resetSynthPlaybackState()
@@ -593,6 +610,10 @@ final class ZoomEditorModel: ObservableObject {
             enterSynthWindow(window, nowWall: ProcessInfo.processInfo.systemUptime)
         } else if wasInSynthWindow {
             player.play()
+            appliedPreviewRate = 1
+            applyPreviewRate(for: clamped)
+        } else {
+            applyPreviewRate(for: clamped)
         }
     }
 
@@ -1736,7 +1757,9 @@ final class ZoomEditorModel: ObservableObject {
         if let window = SynthPlaybackClock.window(containing: playhead, document: clipsDocument) {
             enterSynthWindow(window, nowWall: now)
         } else {
+            appliedPreviewRate = 1 // play() 本身即 1×
             player.play()
+            applyPreviewRate(for: playhead)
         }
         startPlaybackTicker()
     }
@@ -1750,6 +1773,7 @@ final class ZoomEditorModel: ObservableObject {
             seekPlayer(toSource: source)
         }
         player.pause()
+        resetPreviewRateState()
         isPlaying = false
         stopPlaybackTicker()
         resetSynthPlaybackState()
@@ -1882,8 +1906,30 @@ final class ZoomEditorModel: ObservableObject {
             return
         }
 
+        // 变速段预览速度（Task 16）：播放头所在片段速度 → player.rate；切段/暂停/
+        // 进入合成窗都回到 1×（合成窗速率无意义且播放器本就暂停）。
+        applyPreviewRate(for: playhead)
         followPlayheadIfNeeded()
         checkVoiceoverAutoStop()
+    }
+
+    /// 按播放头所在片段速度设置预览速率。只在正常播放（非合成窗）时写 `player.rate`；
+    /// 与缓存相同则跳过（避免每拍重复赋值打断播放器）。
+    private func applyPreviewRate(for playhead: TimeInterval) {
+        guard isPlaying, synthClock == nil, synthWindow == nil else { return }
+        let desired = PreviewPlaybackRate.desired(playhead: playhead, document: clipsDocument)
+        // 缓存与播放器实际速率都校验：原生控件暂停/恢复会把 rate 归 1，缓存可能过期。
+        guard abs(desired - appliedPreviewRate) > 1e-6
+                || abs(player.rate - desired) > 1e-6 else { return }
+        appliedPreviewRate = desired
+        player.rate = desired
+    }
+
+    /// 暂停 / 进入合成窗时的速率缓存复位。**不写 `player.rate = 1`**——对已暂停的
+    /// AVPlayer 赋非 0 速率会重新起播；`player.pause()` 已把实际速率归 0，下次
+    /// `play()` 从 1× 起，再由 `applyPreviewRate` 调到目标值。
+    private func resetPreviewRateState() {
+        appliedPreviewRate = 1
     }
 
     private func enterSynthWindow(_ window: (start: TimeInterval, end: TimeInterval, reversed: Bool),
@@ -1892,6 +1938,7 @@ final class ZoomEditorModel: ObservableObject {
         // 锚点取当前播放头：穿越进入时调用方已把它钉到窗起点；窗内起播则从落点续推。
         synthClock = SynthPlaybackClock(anchorWall: nowWall, anchorOutput: playhead)
         player.pause()
+        resetPreviewRateState() // 合成窗内播放器暂停：预览速率回到 1×
         lastPlaybackSourceTime = nil
         synthExitResumePlayhead = nil
         synthExitResumeSource = nil
@@ -1935,12 +1982,16 @@ final class ZoomEditorModel: ObservableObject {
         synthExitResumePlayhead = window.end // 恢复闸（见 playbackTick）
         synthExitResumeSource = source
         seekPlayer(toSource: source) // 落定前 ticker 不读旧暂停位置（防重入合成窗）
+        appliedPreviewRate = 1
         player.play()
+        // 窗尾后第一段的目标速率（边界用极小 ε 归到下一段，避免映射 `<=` 把窗尾归前段）。
+        applyPreviewRate(for: min(window.end + 1e-6, max(outputDuration, window.end)))
     }
 
     private func finishPlaybackAtEnd() {
         playhead = max(outputDuration, 0)
         player.pause()
+        resetPreviewRateState()
         isPlaying = false
         stopPlaybackTicker()
         resetSynthPlaybackState()
@@ -2090,6 +2141,8 @@ final class ZoomEditorModel: ObservableObject {
                     // 原生控件（AVPlayerView 悬浮播放键）起播：补挂 ticker。
                     if self.isPlaying, self.playbackTicker == nil {
                         self.startPlaybackTicker()
+                    } else if !self.isPlaying {
+                        self.resetPreviewRateState() // 原生暂停：速率缓存归 1×
                     }
                 } else {
                     self.isPlaying = true // 合成窗内播放器故意暂停，播放仍在进行
@@ -2257,7 +2310,7 @@ struct ZoomEditorView: View {
             switch self {
             case .media: return "square.grid.2x2"
             case .audio: return "music.note"
-            case .text: return "textformat"
+            case .text: return "textformat.characters"
             case .sticker: return "face.smiling"
             case .effect: return "sparkles"
             case .transition: return "square.on.square"
@@ -2951,15 +3004,29 @@ struct ZoomEditorView: View {
             let clip = model.clips[index]
             VStack(alignment: .leading, spacing: 8) {
                 Text("片段 \(index + 1)").font(.subheadline.weight(.semibold))
-                Picker("速度", selection: Binding(
-                    get: { clip.speed },
-                    set: { model.setClipSpeed(at: index, speed: $0) })) {
-                    Text("0.5×").tag(0.5)
-                    Text("1×").tag(1.0)
-                    Text("1.25×").tag(1.25)
-                    Text("1.5×").tag(1.5)
-                    Text("2×").tag(2.0)
-                    Text("3×").tag(3.0)
+                if let frozenDuration = clip.frozenDuration {
+                    // 定格段（Task 16）：速度恒为 1×，调速无意义 → 隐藏速度 Picker，
+                    // 改为「定格时长」编辑（0.5…10s，0.5s 步进，直接钳进文档写入口）。
+                    HStack(spacing: 8) {
+                        Text("定格时长").font(.caption)
+                        CapcutNumberField(
+                            value: frozenDuration, range: 0.5...10, step: 0.5, format: "%.1fs"
+                        ) { model.setFrozenDuration(at: index, duration: $0) }
+                    }
+                    Text("速度 1×（定格段不参与变速）")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Picker("速度", selection: Binding(
+                        get: { clip.speed },
+                        set: { model.setClipSpeed(at: index, speed: $0) })) {
+                        Text("0.5×").tag(0.5)
+                        Text("1×").tag(1.0)
+                        Text("1.25×").tag(1.25)
+                        Text("1.5×").tag(1.5)
+                        Text("2×").tag(2.0)
+                        Text("3×").tag(3.0)
+                    }
                 }
                 Text("时长 \(String(format: "%.1f", clip.displayDuration))s")
                     .font(.caption)
@@ -3061,7 +3128,7 @@ struct ZoomEditorView: View {
 
             // —— 功能组（02.png 左起：文本 / 遮挡 / 裁剪 / 倒放 / 镜像 / 旋转 …） ——
             // 未实现的仍置灰并写明原因（裁剪不复刻、复制片段需时间线支持同素材多次出现）。
-            disabledTool("textformat", "文本：未实现")
+            disabledTool("textformat.characters", "文本：未实现")
             disabledTool("shield", "遮挡/马赛克：未实现")
             disabledTool("crop", "裁剪：未实现")
             // 倒放 / 变速 / 定格（Task 10b 模型接线）
@@ -3091,9 +3158,11 @@ struct ZoomEditorView: View {
             disabledTool("pencil", "编辑：未实现")
             disabledTool("rectangle.dashed", "选中工具：未实现")
             disabledTool("square.split.2x1", "分割删除：未实现")
-            disabledTool("scissors", "智能裁剪：未实现")
+            // 02.png 尾部收紧（Task 16）：特效 / 复制片段紧邻智能裁剪，剪刀收在
+            // 麦克风之前（02.png 的顺序是智能裁剪靠尾）。
             disabledTool("sparkles", "特效：未实现")
             disabledTool("square.on.square", "复制片段：需要时间线支持同一素材多次出现，本版未实现")
+            disabledTool("scissors", "智能裁剪：未实现")
             // 导出片段（Task 10c 独立入口：不删原片、不清草稿）。
             Button { model.exportSelectedClip() } label: {
                 Image(systemName: "rectangle.portrait.and.arrow.right")

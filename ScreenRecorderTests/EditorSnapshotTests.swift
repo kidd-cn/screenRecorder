@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import AVFoundation
 import AVKit
 import SwiftUI
 
@@ -116,6 +117,60 @@ enum PixelStats {
             }
         }
         return Summary(sampled: sampled, distinctColors: colors.count)
+    }
+}
+
+/// Task 16 时间线快照夹具：逐帧灰度递增的影片。共享 `EditorMovieFixture` 的帧是纯黑，
+/// 看不出倒放段是否镜像帧序——本夹具让时间越靠后的帧越亮，倒放块应呈现「左亮右暗」。
+enum ColorRampMovieFixture {
+    static func makeMovie(at url: URL, seconds: TimeInterval = 4) async throws {
+        let writer = try AVAssetWriter(url: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 320,
+            AVVideoHeightKey: 180,
+        ])
+        input.expectsMediaDataInRealTime = true
+        writer.add(input)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 320,
+                kCVPixelBufferHeightKey as String: 180,
+            ])
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let frameCount = Int((seconds * 30).rounded())
+        for frame in 0..<frameCount {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
+            var pixelBuffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(
+                kCFAllocatorDefault, 320, 180, kCVPixelFormatType_32BGRA, nil, &pixelBuffer),
+                kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pixelBuffer)
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+                let height = CVPixelBufferGetHeight(buffer)
+                // 亮度 30…230 线性递增（BW 全通道同值 → 灰度）。
+                let level = Int32(30 + 200 * Double(frame) / Double(max(frameCount - 1, 1)))
+                for row in 0..<height {
+                    memset(base.advanced(by: row * bytesPerRow), level, bytesPerRow)
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            XCTAssertTrue(adaptor.append(
+                buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)),
+                "色带夹具帧 \(frame) 写入失败：\(String(describing: writer.error))")
+        }
+        input.markAsFinished()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            writer.finishWriting { continuation.resume() }
+        }
+        XCTAssertEqual(writer.status, .completed)
     }
 }
 
@@ -602,6 +657,129 @@ final class EditorSnapshotTests: XCTestCase {
             print("SYNTH_SNAPSHOT region \(name): distinct=\(summary.distinctColors) sampled=\(summary.sampled)")
             XCTAssertGreaterThan(summary.distinctColors, 16, "\(name) 有内容（纯背景 = 1 种颜色）")
         }
+    }
+
+    /// Task 16 时间线合成段快照：4s 色带夹具 → 2s 处定格 3s（[0,2) + 定格 + [2,4)）
+    /// → 末段（原 [2,4)）倒放；播放头停在定格窗内、选中定格段并切到变速面板。
+    /// 用于核对：定格块缩略/「定格」caption/右端时长角标、倒放块「倒放」caption 与
+    /// 镜像帧序（左亮右暗）、合成段旁无接缝把手热区（静态图只看得见 caption/角标）。
+    @MainActor
+    func testTimelineSynthBlocksSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditorSnapshot-SynthBlocks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("时间线合成段快照.mp4")
+        try await ColorRampMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.sourceDuration, 4, accuracy: 0.1, "4 秒夹具装载")
+
+        // 2s 处定格 3s：clips = [0,2) + 定格[2,5) + [2,4)，总长 7s。
+        model.seek(to: 2)
+        model.freezeAtPlayhead(duration: 3)
+        XCTAssertEqual(model.clips.count, 3, "定格插入一段")
+        XCTAssertEqual(model.clips[1].frozenDuration ?? 0, 3, accuracy: 1e-9)
+        XCTAssertEqual(model.selectedClipIndex, 1, "定格后选中定格段")
+
+        // 末段倒放：先清定格选中，避免 toggleReversed 目标落到定格段（定格段拒绝翻转）。
+        model.selectedClipIndex = nil
+        model.seek(to: 6) // 末段 [5,7) 内
+        model.toggleReversedAtPlayhead()
+        XCTAssertTrue(model.clips[2].reversed, "末段倒放")
+        XCTAssertEqual(model.clipsDocument.mutedOutputWindows().count, 2, "定格 + 倒放两个静音窗")
+
+        // 回到定格窗并把选中复位到定格段 → 右侧变速面板显示「定格时长」。
+        model.seek(to: 3)
+        model.selectedClipIndex = 1
+
+        // 色带缩略图是后台抽帧——渲染前在模型上 await 到位（同其它快照）。
+        let pending = Date()
+        model.loadFilmstrip()
+        while model.filmstrip == nil, Date().timeIntervalSince(pending) < 5 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertNotNil(model.filmstrip, "色带缩略图应在 5s 内到位")
+
+        let png = try EditorSnapshot.render(
+            model: model, viewModel: vm, initialInspectorTab: .speed)
+        let outputDirectory = Self.outputDirectory
+        try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let outputURL = outputDirectory.appendingPathComponent("task-16-timeline.png")
+        try? png.write(to: outputURL)
+        print("TIMELINE_SYNTH_SNAPSHOT_PNG=\(outputURL.path) bytes=\(png.count)")
+
+        let attachment = XCTAttachment(
+            uniformTypeIdentifier: "public.png", name: "task-16-timeline.png", payload: png)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
+        XCTAssertGreaterThanOrEqual(rep.pixelsWide, 1440)
+        XCTAssertGreaterThanOrEqual(rep.pixelsHigh, 900)
+        let scaleX = CGFloat(rep.pixelsWide) / 1440, scaleY = CGFloat(rep.pixelsHigh) / 900
+        let regions: [(String, CGRect)] = [
+            ("右侧变速面板", CGRect(x: 1440 * 0.71, y: 43, width: 1440 * 0.29, height: 526)),
+            ("底部时间线", CGRect(x: 0, y: 570, width: 1440, height: 330)),
+        ]
+        for (name, rect) in regions {
+            let summary = PixelStats.summarize(
+                rep, region: CGRect(x: rect.minX * scaleX, y: rect.minY * scaleY,
+                                    width: rect.width * scaleX, height: rect.height * scaleY),
+                step: 2)
+            print("TIMELINE_SYNTH_SNAPSHOT region \(name): distinct=\(summary.distinctColors) sampled=\(summary.sampled)")
+            XCTAssertGreaterThan(summary.distinctColors, 16, "\(name) 有内容（纯背景 = 1 种颜色）")
+        }
+    }
+
+    /// Task 16 工具栏快照：验证 `textformat.characters`（纯字形，不是「格式」两字）与
+    /// 02.png 尾部收紧（特效/复制片段紧邻智能裁剪，剪刀收在麦克风之前）。
+    @MainActor
+    func testToolbarIconFixesSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditorSnapshot-ToolbarFixes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("工具栏图标修整.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertFalse(model.clips.isEmpty, "夹具装载后应有片段")
+
+        let pending = Date()
+        model.loadFilmstrip()
+        while model.filmstrip == nil, Date().timeIntervalSince(pending) < 5 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let png = try EditorSnapshot.render(model: model, viewModel: vm)
+        let outputDirectory = Self.outputDirectory
+        try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let outputURL = outputDirectory.appendingPathComponent("task-16-toolbar.png")
+        try? png.write(to: outputURL)
+        print("TOOLBAR_FIXES_SNAPSHOT_PNG=\(outputURL.path) bytes=\(png.count)")
+
+        let attachment = XCTAttachment(
+            uniformTypeIdentifier: "public.png", name: "task-16-toolbar.png", payload: png)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
+        XCTAssertGreaterThanOrEqual(rep.pixelsWide, 1440)
+        XCTAssertGreaterThanOrEqual(rep.pixelsHigh, 900)
+        let scaleX = CGFloat(rep.pixelsWide) / 1440, scaleY = CGFloat(rep.pixelsHigh) / 900
+        let region = CGRect(x: 0, y: 570 * scaleY, width: 1440 * scaleX, height: 60 * scaleY)
+        let summary = PixelStats.summarize(rep, region: region, step: 2)
+        print("TOOLBAR_FIXES_SNAPSHOT region distinct=\(summary.distinctColors) sampled=\(summary.sampled)")
+        XCTAssertGreaterThan(summary.distinctColors, 16, "工具栏有内容（纯背景 = 1 种颜色）")
     }
 
     /// 小步推进主运行循环（探针是同步函数，不能 await）。

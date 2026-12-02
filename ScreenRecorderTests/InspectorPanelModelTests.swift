@@ -897,4 +897,42 @@ final class PlaybackClockTests: XCTestCase {
                 document: document) ?? .nan,
             2.0, accuracy: 1e-9, "从窗首起播，而不是拿 3.9 当锚点")
     }
+
+    // MARK: 预览播放速率（Task 16：变速段预览速度）
+
+    /// 原速片段：播放头经成品→源映射找到 speed 1 → 预览速率 1。
+    func testPreviewPlaybackRateOriginalSpeed() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 10)], zoomSegments: [])
+        XCTAssertEqual(
+            PreviewPlaybackRate.desired(playhead: 3, document: document), 1, accuracy: 1e-6)
+    }
+
+    /// 2× 片段：成品播放头 3s ↔ 源 6s，所在片段 speed 2 → 预览速率 2。
+    func testPreviewPlaybackRateDoubleSpeed() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 10, speed: 2)], zoomSegments: [])
+        XCTAssertEqual(
+            PreviewPlaybackRate.desired(playhead: 3, document: document), 2, accuracy: 1e-6)
+    }
+
+    /// 0.5× 片段：预览速率 0.5。
+    func testPreviewPlaybackRateHalfSpeed() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 10, speed: 0.5)], zoomSegments: [])
+        XCTAssertEqual(
+            PreviewPlaybackRate.desired(playhead: 3, document: document), 0.5, accuracy: 1e-6)
+    }
+
+    /// 播放头不在任何片段（越界 / 空文档）→ 回退 1（不改变 AVPlayer 的既定速率）。
+    func testPreviewPlaybackRateWithoutClipFallsBackToOne() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2)], zoomSegments: [])
+        XCTAssertEqual(
+            PreviewPlaybackRate.desired(playhead: 9, document: document), 1, accuracy: 1e-6,
+            "播放头越过成片末尾 → 1")
+        XCTAssertEqual(
+            PreviewPlaybackRate.desired(playhead: 0, document: .empty), 1, accuracy: 1e-6,
+            "空文档 → 1")
+    }
 }

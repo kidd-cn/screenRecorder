@@ -159,20 +159,28 @@ enum ZoomTimelineGeometry {
 
     /// 命中（缩放段层 + 接缝把手）：缩放段块优先；接缝取**最近**一条且 ≤4pt
     ///（多接缝拥挤时先到先得会武断吞掉相邻热区）。
+    /// 旧签名（接缝位置数组，下标隐含接缝号）保留给纯几何钉测；画布用带显式接缝号的
+    /// 重载——合成段（定格/倒放）相邻接缝被过滤后，位置数组下标不再等于接缝号。
     static func hit(at point: CGPoint, zoomBlocks: [Block],
                     seamPositions: [CGFloat], height: CGFloat) -> Hit {
+        let seams = seamPositions.enumerated().map {
+            (seam: $0.offset + 1, position: $0.element)
+        }
+        return hit(at: point, zoomBlocks: zoomBlocks, seams: seams, height: height)
+    }
+
+    /// 命中重载：接缝带显式接缝号（Task 16——过滤掉定格/倒放相邻接缝后仍能返回
+    /// 真实接缝号，避免转场菜单/移动接缝错位）。取最近一条且 ≤ `seamHitHalfWidth`。
+    static func hit(at point: CGPoint, zoomBlocks: [Block],
+                    seams: [(seam: Int, position: CGFloat)], height: CGFloat) -> Hit {
         let zoomHit = hit(at: point, in: zoomBlocks)
         if zoomHit != .background { return zoomHit }
-        // seamPositions 下标 j = 「第 j+1 个 clip 左侧的缝」——返回**接缝号 j+1**
-        //（transition/接缝移动的键就是接缝号；曾用裸下标导致右键第一缝加转场被
-        // validate 静默丢弃、其余缝错位一档——2026-11-22 用户反馈「多个删除没法
-        // 设置转场」根因）。
         var nearest: (position: Int, seam: Int)?
         var nearestDistance = seamHitHalfWidth
-        for (j, x) in seamPositions.enumerated() {
-            let distance = abs(point.x - x)
+        for (j, entry) in seams.enumerated() {
+            let distance = abs(point.x - entry.position)
             if distance <= nearestDistance {
-                nearest = (j, j + 1)
+                nearest = (j, entry.seam)
                 nearestDistance = distance
             }
         }
@@ -410,7 +418,6 @@ final class ZoomTimelineCanvas: NSView {
 
         let rulerTop = bounds.height - ZoomTimelineGeometry.rulerHeight // ruler 底缘（y 向上）
         let laneCenter = ZoomTimelineGeometry.audioLaneHeight / 2
-        let laneHalf = ZoomTimelineGeometry.audioLaneHeight / 2 - 2
 
         // ── 时间刻度尺（剪映 01.png：主刻度标签 + 细分刻度，画在顶部 20pt 带）──
         let pxPerSecRuler = scale
@@ -442,6 +449,9 @@ final class ZoomTimelineCanvas: NSView {
         // 轨道缩略图 filmstrip（剪映对齐·批次 3+4a）：槽位网格锚定**源时间**，成品轴
         // 定位经 outputTime 映射（波纹删除后缩略图随接缝重排——被删源区间的槽位无映射
         // 即跳过）；槽宽按所在 clip 速度折算。未就绪/无视频轨 → 空过。
+        // 倒放段（Task 16）：槽位源区间 [s, s+interval) 在成品轴上镜像到
+        // [outputTime(s+interval), outputTime(s)]——图片必须画在**左端 = 槽位源区间
+        // 尾部**（块最左显示该片段最后的源帧），否则整段会右移一格并留半槽空缺。
         if let strip = model.filmstrip, scale > 0 {
             let lastSlot = Int(model.sourceDuration / strip.interval)
             if lastSlot >= 0 {
@@ -453,9 +463,24 @@ final class ZoomTimelineCanvas: NSView {
                           outputTime >= viewLeft - strip.interval,
                           outputTime <= viewRight + strip.interval else { continue } // 被删/可视外槽位
                     guard let image = strip.images[sourceTime] else { continue }
-                    let speed = model.clipsDocument.speed(atSourceTime: sourceTime) ?? 1
-                    let slotWidth = max(CGFloat(strip.interval / speed) * scale, 2)
-                    let x = ZoomTimelineGeometry.timeToX(outputTime, pxPerSec: scale, offset: offset)
+                    let clip = model.clipsDocument.sourceOwner(sourceTime)
+                    let speed = clip?.speed ?? 1
+                    let x: CGFloat
+                    let slotWidth: CGFloat
+                    if let clip, clip.reversed {
+                        // 槽位尾在源区间的落点 = 成品轴上的左缘（镜像；末端用 ε 钳进区间
+                        // 以复用同一个 outputTime 映射，不另起一套坐标换算）。
+                        let slotTail = min(sourceTime + strip.interval, clip.sourceEnd - 1e-6)
+                        let mirroredLeft = model.clipsDocument.outputTime(forSourceTime: slotTail)
+                            ?? outputTime
+                        let leftTime = min(outputTime, mirroredLeft)
+                        let rightTime = max(outputTime, mirroredLeft)
+                        x = ZoomTimelineGeometry.timeToX(leftTime, pxPerSec: scale, offset: offset)
+                        slotWidth = max(CGFloat(rightTime - leftTime) * scale, 2)
+                    } else {
+                        x = ZoomTimelineGeometry.timeToX(outputTime, pxPerSec: scale, offset: offset)
+                        slotWidth = max(CGFloat(strip.interval / speed) * scale, 2)
+                    }
                     let bandTop = bounds.height - ZoomTimelineGeometry.rulerHeight
                     let bandBottom = ZoomTimelineGeometry.audioLaneHeight
                     drawAspectFill(image, in: CGRect(
@@ -463,6 +488,11 @@ final class ZoomTimelineCanvas: NSView {
                 }
             }
         }
+
+        // 定格/倒放段叠加（Task 16）：定格 = 冻结帧缩略 + 右端时长角标；倒放的帧序由
+        // 上方 filmstrip 的「槽位源时间 → 成品时间」映射天然镜像（块左缘 = 源区间尾部），
+        // 无需另建序列。两者都叠「定格」/「倒放」caption；窄块按块矩形裁切，不溢出。
+        drawSynthesizedClipOverlays(model: model, scale: scale, offset: offset)
 
         // 片段流：接缝竖线（白 1pt）+ 选中 clip 高亮（蓝 1pt 描边）；缩略图/波形经
         // 成品→源映射逐列查采样。接缝位置数组供命中热区。
@@ -518,6 +548,8 @@ final class ZoomTimelineCanvas: NSView {
         // 音频波形带（剪映对齐·批次 2）：可见范围逐像素列聚合桶 min/max，中线对称
         // 画在 [0.25h, 0.75h] 带（蓝色半透明；在红块之下——剪除区音频被红罩压暗可见）。
         // 波形数据未就绪/无音轨 → 空过（条带保持背景）。
+        // 合成段（定格/倒放）音频静音（Task 16）：不映射波形桶，改画 alpha 0.3 平直线。
+        let mutedWindows = model.clipsDocument.mutedOutputWindows()
         let waveform = model.waveform
         if !waveform.isEmpty, scale > 0 {
             let bucketSeconds = 0.02
@@ -529,6 +561,9 @@ final class ZoomTimelineCanvas: NSView {
                 // 成品时间 → 源时间（波纹删除后列与源桶的对应经映射；裁掉列跳过）
                 let outputT0 = offset + Double(column) / scale
                 let outputT1 = outputT0 + 1 / scale
+                if mutedWindows.contains(where: { outputT0 >= $0.start && outputT0 < $0.end }) {
+                    continue // 合成段不画波形桶（音频静音）
+                }
                 guard let sourceT0 = model.clipsDocument.sourceTime(forOutputTime: outputT0),
                       let sourceT1 = model.clipsDocument.sourceTime(forOutputTime: min(outputT1, model.outputDuration)) else { continue }
                 guard let bucketRange = ZoomTimelineGeometry.clampedBucketRange(
@@ -545,6 +580,17 @@ final class ZoomTimelineCanvas: NSView {
                 let top = laneCenter + CGFloat(maximum) * laneHalf
                 let bottom = laneCenter + CGFloat(minimum) * laneHalf
                 NSBezierPath(rect: CGRect(x: x, y: bottom, width: 1, height: max(top - bottom, 1))).fill()
+            }
+        }
+        if scale > 0 {
+            // 静音段波形子行置灰：平直线（不假装有波形）。
+            NSColor.secondaryLabelColor.withAlphaComponent(0.3).setFill()
+            for window in mutedWindows {
+                let x0 = ZoomTimelineGeometry.timeToX(window.start, pxPerSec: scale, offset: offset)
+                let x1 = ZoomTimelineGeometry.timeToX(window.end, pxPerSec: scale, offset: offset)
+                NSBezierPath(rect: CGRect(
+                    x: x0, y: laneCenter - 0.5,
+                    width: max(x1 - x0, 1), height: 1)).fill()
             }
         }
 
@@ -659,6 +705,99 @@ final class ZoomTimelineCanvas: NSView {
         dot.fill()
     }
 
+    /// 定格/倒放段叠加绘制（Task 16）：
+    /// - 定格：取冻结点最近 filmstrip 槽位作块内缩略图 + 右端时长角标；
+    /// - 倒放：缩略图帧序由 filmstrip 的源时间↔成品时间镜像映射决定，块上只用 caption；
+    /// - 两者 clip 矩形内裁切，`caption`/角标放不下时宁可省略也不溢出相邻块。
+    private func drawSynthesizedClipOverlays(model: ZoomEditorModel, scale: CGFloat,
+                                            offset: TimeInterval) {
+        let bandTop = bounds.height - ZoomTimelineGeometry.rulerHeight
+        let bandBottom = ZoomTimelineGeometry.audioLaneHeight
+        guard bandTop > bandBottom, scale > 0 else { return }
+        let captionFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
+        var cursor: TimeInterval = 0
+        for clip in model.clips {
+            let start = cursor
+            cursor += clip.displayDuration
+            guard clip.frozenDuration != nil || clip.reversed else { continue }
+            let x0 = ZoomTimelineGeometry.timeToX(start, pxPerSec: scale, offset: offset)
+            let x1 = ZoomTimelineGeometry.timeToX(cursor, pxPerSec: scale, offset: offset)
+            let rect = CGRect(x: x0, y: bandBottom,
+                              width: max(x1 - x0, ZoomTimelineGeometry.minimumBlockWidth),
+                              height: bandTop - bandBottom)
+            guard rect.maxX > 0, rect.minX < bounds.width else { continue } // 可视外不画
+
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: rect).addClip()
+
+            if clip.frozenDuration != nil {
+                if let strip = model.filmstrip,
+                   let image = nearestFilmstripImage(to: clip.sourceStart, strip: strip) {
+                    drawAspectFill(image, in: rect)
+                }
+                // 轻暗罩：让 caption/角标在任意画面上都可读。
+                NSColor.black.withAlphaComponent(0.18).setFill()
+                NSBezierPath(rect: rect).fill()
+            }
+
+            let caption = clip.frozenDuration != nil ? "定格" : "倒放"
+            let badge = clip.frozenDuration.map { String(format: "%.1fs", $0) }
+            drawSynthesisLabels(caption: caption, badge: badge, font: captionFont, in: rect)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    /// 块内 caption（左上）与时长角标（右上，仅定格）。先量宽再决定画谁；
+    /// 两者都放不下则只画能放下的那个，调用方已把绘制裁进块矩形（绝不溢出）。
+    private func drawSynthesisLabels(caption: String, badge: String?,
+                                     font: NSFont, in rect: CGRect) {
+        let inset: CGFloat = 3
+        let captionSize = synthesisTagSize(caption, font: font)
+        let badgeSize = badge.map { synthesisTagSize($0, font: font) } ?? .zero
+        let bothWidth = captionSize.width + badgeSize.width + inset * 3
+        let canCaption = rect.width >= captionSize.width + inset * 2
+        let canBadge = badgeSize.width > 0 && rect.width >= badgeSize.width + inset * 2
+        let y = rect.maxY - max(captionSize.height, badgeSize.height) - inset
+
+        if canCaption, badge == nil || rect.width >= bothWidth {
+            drawSynthesisTag(caption, font: font,
+                             at: CGPoint(x: rect.minX + inset, y: y))
+            if let badge, canBadge {
+                drawSynthesisTag(badge, font: font,
+                                 at: CGPoint(x: rect.maxX - badgeSize.width - inset, y: y))
+            }
+        } else if canBadge, let badge {
+            // 极窄定格块：caption 放不下时优先保留时长角标（信息量更大）。
+            drawSynthesisTag(badge, font: font,
+                             at: CGPoint(x: rect.maxX - badgeSize.width - inset, y: y))
+        } else if canCaption {
+            drawSynthesisTag(caption, font: font,
+                             at: CGPoint(x: rect.minX + inset, y: y))
+        }
+    }
+
+    private func synthesisTagSize(_ text: String, font: NSFont) -> CGSize {
+        let size = (text as NSString).size(withAttributes: [.font: font])
+        return CGSize(width: size.width + 8, height: size.height + 4)
+    }
+
+    private func drawSynthesisTag(_ text: String, font: NSFont, at origin: CGPoint) {
+        let size = synthesisTagSize(text, font: font)
+        let tagRect = CGRect(origin: origin, size: size)
+        NSColor.black.withAlphaComponent(0.55).setFill()
+        NSBezierPath(roundedRect: tagRect, xRadius: 3, yRadius: 3).fill()
+        (text as NSString).draw(
+            at: CGPoint(x: tagRect.minX + 4, y: tagRect.minY + 2),
+            withAttributes: [.font: font, .foregroundColor: NSColor.white])
+    }
+
+    /// 冻结点最近的 filmstrip 槽位（Task 16：定格段无源区间，不能依赖槽位→成品映射，
+    /// 必须按源时间就近取帧；无槽位 → nil）。
+    private func nearestFilmstripImage(to sourceTime: TimeInterval,
+                                       strip: OfflineZoomRenderer.Filmstrip) -> CGImage? {
+        strip.images.min { abs($0.key - sourceTime) < abs($1.key - sourceTime) }?.value
+    }
+
     /// aspect-fill 绘制（裁切铺满目标矩形——缩略图槽位同款裁切语义）。
     private func drawAspectFill(_ image: CGImage, in rect: CGRect) {
         let imageAspect = CGFloat(image.width) / CGFloat(image.height)
@@ -707,7 +846,7 @@ final class ZoomTimelineCanvas: NSView {
         }
         let zoomBlocks = currentBlocks(scale: scale)
         switch ZoomTimelineGeometry.hit(at: point, zoomBlocks: zoomBlocks,
-                                        seamPositions: seamPositions(), height: bounds.height) {
+                                        seams: seamHandlePositions(), height: bounds.height) {
         case .leadingHandle(let index):
             beginZoomDrag(index: index, isLeading: true, startX: point.x, model: model)
         case .trailingHandle(let index):
@@ -742,15 +881,23 @@ final class ZoomTimelineCanvas: NSView {
         }
     }
 
-    /// 接缝位置（成品坐标，绘制/命中共用）。
-    private func seamPositions() -> [CGFloat] {
+    /// 可拖拽接缝（成品坐标 + 显式接缝号）。与定格/倒放相邻的接缝**不建把手**：
+    /// `movingSeam` 会拒绝这些接缝（Task 10a 裁定 H），UI 若仍可命中就是拖一个没反应
+    /// 的东西。判定口径同 `EditDocument.isSeamAdjacentToSynthesized`（片头缝 0 本就不在
+    /// 数组里；片尾缝 = clips.count，末段为合成段时同样过滤）。
+    private func seamHandlePositions() -> [(seam: Int, position: CGFloat)] {
         guard let model else { return [] }
-        var positions: [CGFloat] = []
+        var positions: [(seam: Int, position: CGFloat)] = []
         var cursor: TimeInterval = 0
         let scale = pxPerSec(model: model)
-        for clip in model.clips {
+        for (offset, clip) in model.clips.enumerated() {
             cursor += clip.displayDuration
-            positions.append(ZoomTimelineGeometry.timeToX(cursor, pxPerSec: scale, offset: model.timelineOffset))
+            let seam = offset + 1
+            guard !EditDocument.isSeamAdjacentToSynthesized(seam, clips: model.clips) else { continue }
+            positions.append((
+                seam: seam,
+                position: ZoomTimelineGeometry.timeToX(
+                    cursor, pxPerSec: scale, offset: model.timelineOffset)))
         }
         return positions
     }
@@ -907,7 +1054,7 @@ final class ZoomTimelineCanvas: NSView {
         let point = convert(event.locationInWindow, from: nil)
         let scale = pxPerSec(model: model)
         switch ZoomTimelineGeometry.hit(at: point, zoomBlocks: currentBlocks(scale: scale),
-                                        seamPositions: seamPositions(), height: bounds.height) {
+                                        seams: seamHandlePositions(), height: bounds.height) {
         case .leadingHandle(let hitIndex), .trailingHandle(let hitIndex), .segment(let hitIndex):
             guard model.segments.indices.contains(hitIndex) else { return nil }
             model.selectedIndex = hitIndex
