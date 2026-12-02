@@ -105,6 +105,19 @@ enum PlayheadTick {
     /// 纠偏阈值（秒）：实际播放器位置与期望源位置偏差超过此值才 seek（沿用既有逻辑）。
     static let seekTolerance: TimeInterval = 0.15
 
+    /// 未经模型跟踪的源时间跳变判定（纯函数）：播放器**原生传输控件**拖动不经过模型的
+    /// `seek(to:)`（不设 `pendingSeekSource`），播放中拖过合成段时，下一拍源时间会大幅
+    /// 跳变——不能当成「连续播放穿越了窗起点」，否则会把用户拖到的位置强行重播合成段。
+    /// 正常 30Hz 推进每拍 ≈ 1/30s，远小于 `threshold`（默认 0.5s）；模型自己的 seek
+    /// （`pendingSeek != nil`）恒不算跳变。
+    static func isUntrackedJump(previousSource: TimeInterval?, currentSource: TimeInterval,
+                                pendingSeek: TimeInterval?,
+                                threshold: TimeInterval = 0.5) -> Bool {
+        guard pendingSeek == nil, let previousSource,
+              previousSource.isFinite, currentSource.isFinite else { return false }
+        return abs(currentSource - previousSource) > threshold
+    }
+
     static func update(sourceTime: TimeInterval, actualPlayerTime: TimeInterval,
                        document: EditDocument) -> (playhead: TimeInterval, seekToSource: TimeInterval?) {
         let outputDuration = max(document.outputDuration, 0)
@@ -221,6 +234,23 @@ struct SynthPlaybackClock {
         }
         return nil
     }
+
+    /// 窗尾恢复闸（纯函数）：退出合成窗后，AVPlayer 默认容差 seek 可能落在窗尾边界**前**
+    /// 的样本上（源映射回到窗内）。闸保持期间播放头钳在窗尾、**且源轴兜底穿越判定也暂停**
+    ///（否则源轴 `nextReversedSourceEntry` 会绕过成品轴闸重新进入倒放窗）。
+    /// 解除条件：成品播放头已到窗尾 **且** 源时间已追到恢复点（`resumeSource`；nil = 不校验源）。
+    static func holdsSynthExitResume(resumePlayhead: TimeInterval?, resumeSource: TimeInterval?,
+                                     playhead: TimeInterval, source: TimeInterval) -> Bool {
+        guard let resumePlayhead else { return false }
+        let playheadReached = playhead >= resumePlayhead - 1e-6
+        let sourceReached: Bool
+        if let resumeSource {
+            sourceReached = source.isFinite && source >= resumeSource - 1e-6
+        } else {
+            sourceReached = true
+        }
+        return !(playheadReached && sourceReached)
+    }
 }
 
 /// 倒放覆盖层帧缓存值（NSCache 只收 class；CGImage 为 CoreFoundation 类型）。
@@ -282,6 +312,8 @@ final class ZoomEditorModel: ObservableObject {
     /// 的样本上（源映射回到窗内），此闸把播放头钳在窗尾并暂缓穿越判定，直到源走到窗后
     /// 第一帧——防止刚退出的合成窗被立刻重入（定格段会无限重播）。
     private var synthExitResumePlayhead: TimeInterval?
+    /// 窗尾恢复的目标源时间（与上面的成品闸配合）：源轴兜底穿越也必须等源追到这里。
+    private var synthExitResumeSource: TimeInterval?
     /// 模型发起、尚未落定的 seek 目标源时间（观察器/ticker 在此期间不反写播放头，
     /// 防 seek 未完成时旧时间把播放头顶回原处）。
     private var pendingSeekSource: TimeInterval?
@@ -578,6 +610,10 @@ final class ZoomEditorModel: ObservableObject {
                 guard let self, let pending = self.pendingSeekSource,
                       abs(pending - source) < 1e-9 else { return }
                 self.pendingSeekSource = nil
+                // 记录落定后的真实源位置：下一拍不得把这次模型 seek 误判为
+                // 「未经跟踪的跳变」（否则接缝跳段后的穿越判定会被错误跳过）。
+                let actual = self.player.currentTime().seconds
+                if actual.isFinite { self.lastPlaybackSourceTime = actual }
             }
         }
     }
@@ -1771,7 +1807,18 @@ final class ZoomEditorModel: ObservableObject {
         let previousPlayhead = playhead
         let previousSource = lastPlaybackSourceTime
         let source = player.currentTime().seconds
+        var entrySuppressed = false
         if source.isFinite {
+            // 播放器**原生传输控件**拖动不经过模型的 `seek(to:)`（不设 pendingSeekSource）：
+            // 大幅源跳变按 seek 处理——本拍不判穿越，否则用户拖过合成段后会被强行
+            // `playhead = window.start` 重播一遍，拖到的位置被无视。
+            if PlayheadTick.isUntrackedJump(previousSource: previousSource,
+                                            currentSource: source,
+                                            pendingSeek: pendingSeekSource) {
+                entrySuppressed = true
+                synthExitResumePlayhead = nil
+                synthExitResumeSource = nil
+            }
             let tick = PlayheadTick.update(
                 sourceTime: source, actualPlayerTime: player.currentTime().seconds,
                 document: clipsDocument)
@@ -1784,34 +1831,41 @@ final class ZoomEditorModel: ObservableObject {
         }
 
         // 合成窗退出后的恢复闸：播放器 seek 容差可能落在窗尾前，映射会把播放头拉回窗内；
-        // 钳在窗尾并暂缓穿越判定，源走到窗后第一帧后自然解除。
+        // 钳在窗尾并**同时暂停成品轴与源轴**的穿越判定，直到成品/源都追到恢复点。
         if let resume = synthExitResumePlayhead {
-            if playhead >= resume - 1e-6 {
-                synthExitResumePlayhead = nil
+            if SynthPlaybackClock.holdsSynthExitResume(
+                resumePlayhead: resume, resumeSource: synthExitResumeSource,
+                playhead: playhead, source: source) {
+                if playhead < resume { playhead = resume }
+                entrySuppressed = true
             } else {
-                playhead = resume
+                synthExitResumePlayhead = nil
+                synthExitResumeSource = nil
             }
         }
 
         // 合成窗进入判定（Critical 修复）：不能只信映射后的单点播放头。定格段的零长源区间
         // 不被源映射认领（源过冻结点后直接映到窗后），倒放段的镜像映射会把播放头从窗首
         // 跳到窗尾/窗前——必须看「本次推进是否穿过窗起点」；倒放另用源区间穿越兜底。
-        let crossingEntry = SynthPlaybackClock.nextSynthEntry(
-            previousPlayhead: previousPlayhead, mappedPlayhead: playhead,
-            document: clipsDocument)
-        let reversedSourceEntry = source.isFinite
-            ? SynthPlaybackClock.nextReversedSourceEntry(
-                previousSourceTime: previousSource, sourceTime: source,
+        // `entrySuppressed` = 未跟踪跳变（按 seek 处理）或窗尾恢复闸生效中。
+        if !entrySuppressed {
+            let crossingEntry = SynthPlaybackClock.nextSynthEntry(
+                previousPlayhead: previousPlayhead, mappedPlayhead: playhead,
                 document: clipsDocument)
-            : nil
-        if let entry = crossingEntry ?? reversedSourceEntry,
-           let window = SynthPlaybackClock.window(containing: entry, document: clipsDocument) {
-            // 穿越进入一律从**窗起点**起播（映射可能已跳到窗尾甚至窗外，不能拿它当锚点）。
-            playhead = window.start
-            enterSynthWindow(window, nowWall: now)
-            followPlayheadIfNeeded()
-            checkVoiceoverAutoStop()
-            return
+            let reversedSourceEntry = source.isFinite
+                ? SynthPlaybackClock.nextReversedSourceEntry(
+                    previousSourceTime: previousSource, sourceTime: source,
+                    document: clipsDocument)
+                : nil
+            if let entry = crossingEntry ?? reversedSourceEntry,
+               let window = SynthPlaybackClock.window(containing: entry, document: clipsDocument) {
+                // 穿越进入一律从**窗起点**起播（映射可能已跳到窗尾甚至窗外，不能拿它当锚点）。
+                playhead = window.start
+                enterSynthWindow(window, nowWall: now)
+                followPlayheadIfNeeded()
+                checkVoiceoverAutoStop()
+                return
+            }
         }
 
         // 播放头已在定格/倒放段内（如 seek 落点/起播落点）→ 从当前位置由虚拟时钟接管。
@@ -1840,6 +1894,7 @@ final class ZoomEditorModel: ObservableObject {
         player.pause()
         lastPlaybackSourceTime = nil
         synthExitResumePlayhead = nil
+        synthExitResumeSource = nil
         overlayRequestToken += 1 // 窗外在途帧作废
         lastOverlayBucket = nil
         if window.reversed {
@@ -1878,6 +1933,7 @@ final class ZoomEditorModel: ObservableObject {
             return
         }
         synthExitResumePlayhead = window.end // 恢复闸（见 playbackTick）
+        synthExitResumeSource = source
         seekPlayer(toSource: source) // 落定前 ticker 不读旧暂停位置（防重入合成窗）
         player.play()
     }
@@ -1897,6 +1953,7 @@ final class ZoomEditorModel: ObservableObject {
         synthWindow = nil
         lastPlaybackSourceTime = nil
         synthExitResumePlayhead = nil
+        synthExitResumeSource = nil
         overlayRequestToken += 1
         lastOverlayBucket = nil
         previewOverlayHandler?(nil)

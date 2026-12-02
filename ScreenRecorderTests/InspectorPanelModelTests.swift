@@ -811,6 +811,59 @@ final class PlaybackClockTests: XCTestCase {
             0.0, accuracy: 1e-9)
     }
 
+    // MARK: 未跟踪跳变（评审 round 2：原生播放器控件拖动）
+
+    /// 正常 30Hz 推进不算跳变；≥0.5s 的源位移（前拖/回拖）算；模型自己的 seek 恒不算。
+    func testUntrackedSourceJumpClassification() {
+        XCTAssertFalse(PlayheadTick.isUntrackedJump(
+            previousSource: 1.0, currentSource: 1.0 + 1.0 / 30.0, pendingSeek: nil),
+            "正常 30Hz 推进")
+        XCTAssertTrue(PlayheadTick.isUntrackedJump(
+            previousSource: 1.0, currentSource: 2.0, pendingSeek: nil), "1s 前拖")
+        XCTAssertTrue(PlayheadTick.isUntrackedJump(
+            previousSource: 5.0, currentSource: 3.0, pendingSeek: nil), "回拖同样算")
+        XCTAssertFalse(PlayheadTick.isUntrackedJump(
+            previousSource: 1.0, currentSource: 5.0, pendingSeek: 5.0),
+            "模型自己的 seek 有 pending 跟踪 → 恒不算跳变")
+        XCTAssertFalse(PlayheadTick.isUntrackedJump(
+            previousSource: nil, currentSource: 5.0, pendingSeek: nil), "无上一拍基准 → 不判")
+    }
+
+    /// 未跟踪跳变若被误当连续播放，`nextSynthEntry` 会把用户拖过的倒放窗判成穿越
+    /// （→ 强行回窗首重播）；ticker 必须先用 `isUntrackedJump` 短路。
+    func testUntrackedJumpWouldOtherwiseBeMistakenForCrossing() {
+        let doc = reversedEntryDoc
+        XCTAssertEqual(
+            SynthPlaybackClock.nextSynthEntry(
+                previousPlayhead: 1.0, mappedPlayhead: 3.0, document: doc) ?? .nan,
+            2.0, accuracy: 1e-9, "没有跳变闸时会判成穿越窗首")
+        XCTAssertTrue(PlayheadTick.isUntrackedJump(
+            previousSource: 1.0, currentSource: 3.0, pendingSeek: nil),
+            "源轴 1→3 是未跟踪跳变 → ticker 本拍不判穿越")
+    }
+
+    // MARK: 窗尾恢复闸（评审 round 2 Minor：源轴兜底也必须受闸约束）
+
+    /// 成品已到窗尾但源仍在该窗源区间内（seek 容差落在边界前）→ 闸保持，源轴兜底
+    /// 穿越判定同样暂停；成品与源都追到恢复点才解除。
+    func testSynthExitResumeHoldsUntilBothAxesCatchUp() {
+        XCTAssertTrue(SynthPlaybackClock.holdsSynthExitResume(
+            resumePlayhead: 4, resumeSource: 4, playhead: 4, source: 2.0),
+            "成品已到但源未追上 → 继续保持（否则源轴会重入倒放窗）")
+        XCTAssertTrue(SynthPlaybackClock.holdsSynthExitResume(
+            resumePlayhead: 4, resumeSource: 4, playhead: 3.9, source: 4.1),
+            "源已到但成品未到 → 保持")
+        XCTAssertFalse(SynthPlaybackClock.holdsSynthExitResume(
+            resumePlayhead: 4, resumeSource: 4, playhead: 4, source: 4))
+        XCTAssertFalse(SynthPlaybackClock.holdsSynthExitResume(
+            resumePlayhead: 4, resumeSource: 4, playhead: 4.1, source: 4.2))
+        XCTAssertFalse(SynthPlaybackClock.holdsSynthExitResume(
+            resumePlayhead: nil, resumeSource: nil, playhead: 0, source: 0), "无闸不保持")
+        XCTAssertFalse(SynthPlaybackClock.holdsSynthExitResume(
+            resumePlayhead: 4, resumeSource: nil, playhead: 4, source: 0),
+            "无源目标时只看成品轴")
+    }
+
     // MARK: 端到端（连续 tick：PlayheadTick + nextSynthEntry 组合）
 
     /// 片头连续播放穿过定格点：源 1.9→2.1，映射 1.9→5.1（跳过整窗），仍判定进入窗首 2。
