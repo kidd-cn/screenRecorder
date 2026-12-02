@@ -569,6 +569,52 @@ final class InspectorPanelModelTests: XCTestCase {
             model.removeKeyframe(at: 0)
         }
     }
+
+    // MARK: 播放时钟 × seek（Task 15 评审 Important 1：合成窗内 seek 不被旧时钟覆盖）
+
+    /// 构造「[0,2) + 倒放 [2,4)」文档并把播放头停在倒放窗中间（3s）。
+    @MainActor
+    private func makeReversedPlaybackModel() async throws -> ZoomEditorModel {
+        let (model, _) = try await makeModel()
+        model.seek(to: 2)
+        model.splitAtPlayhead()
+        model.seek(to: 3)
+        model.toggleReversedAtPlayhead()
+        XCTAssertEqual(model.clips.count, 2)
+        XCTAssertTrue(model.clips[1].reversed)
+        XCTAssertEqual(model.playhead, 3, accuracy: 1e-9)
+        return model
+    }
+
+    /// 播放中（已进入倒放合成窗）拖到窗内另一处：播放头必须从落点续推，不能被旧墙钟
+    /// 锚点（3s）覆盖回去。旧实现不做复位 → tick 会把落点覆盖成 anchor 附近。
+    @MainActor
+    func testSeekInsideSynthWindowIsNotOverwrittenByClock() async throws {
+        let model = try await makeReversedPlaybackModel()
+        model.togglePlay() // 从窗内起播 → 合成时钟接管、播放器暂停
+        XCTAssertTrue(model.isPlaying)
+        model.seek(to: 3.5) // 仍在倒放窗内
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertGreaterThan(model.playhead, 3.3, "应从新落点 3.5 续推（旧实现被拉回 ~3.0）")
+        XCTAssertLessThan(model.playhead, 3.9)
+        XCTAssertTrue(model.isPlaying)
+        model.togglePlay()
+    }
+
+    /// 播放中从倒放合成窗拖到普通段：必须退出合成状态并恢复播放，播放头不能被旧时钟
+    /// 拉回倒放窗。旧实现不复位 → tick 把播放头覆盖成 ≥2 的窗内位置。
+    @MainActor
+    func testSeekFromSynthWindowToNormalResumesPlayback() async throws {
+        let model = try await makeReversedPlaybackModel()
+        model.togglePlay()
+        XCTAssertTrue(model.isPlaying)
+        model.seek(to: 0.5) // 拖回正向段
+        XCTAssertTrue(model.isPlaying, "从合成窗拖出后应继续播放")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertLessThan(model.playhead, 1.5, "播放头不应被旧合成时钟拉回倒放窗（≥2）")
+        XCTAssertGreaterThanOrEqual(model.playhead, 0.5 - 1e-9)
+        model.togglePlay()
+    }
 }
 
 /// Task 15 播放时钟钉测：`PlayheadTick`（源时间 → 成品播放头 + 纠偏）与
@@ -684,5 +730,118 @@ final class PlaybackClockTests: XCTestCase {
         XCTAssertEqual(reversed?.reversed, true)
         XCTAssertNil(SynthPlaybackClock.window(containing: 4.0, document: reversedDoc),
                      "成片末尾（半开）→ 不命中")
+    }
+
+    // MARK: 合成窗进入判定（评审 Critical 修复）
+
+    /// 剪掉区间跳段时，倒放段的第一帧是 **sourceEnd**（倒放从源尾部开始播），不是 sourceStart。
+    func testPlayheadTickCutRegionJumpsToReversedFirstFrame() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 4, sourceEnd: 6, reversed: true)],
+            zoomSegments: [])
+        let tick = PlayheadTick.update(
+            sourceTime: 3.0, actualPlayerTime: 3.0, document: document)
+        XCTAssertEqual(tick.playhead, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(tick.seekToSource ?? .nan, 6.0, accuracy: 1e-9,
+                       "倒放段第一帧 = sourceEnd")
+    }
+
+    private var frozenEntryDoc: EditDocument {
+        EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 3),
+                    EditClip(sourceStart: 2, sourceEnd: 4)],
+            zoomSegments: [])
+    }
+
+    private var reversedEntryDoc: EditDocument {
+        EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 2, sourceEnd: 4, reversed: true)],
+            zoomSegments: [])
+    }
+
+    /// 0 → 2 穿过定格窗起点；映射已跳到窗后（真实行为：源过冻结点后被下一段认领）也要命中。
+    func testNextSynthEntryCrossesFrozenWindowStart() {
+        XCTAssertEqual(
+            SynthPlaybackClock.nextSynthEntry(
+                previousPlayhead: 0, mappedPlayhead: 2, document: frozenEntryDoc) ?? .nan,
+            2.0, accuracy: 1e-9)
+        XCTAssertEqual(
+            SynthPlaybackClock.nextSynthEntry(
+                previousPlayhead: 1.9, mappedPlayhead: 5.1, document: frozenEntryDoc) ?? .nan,
+            2.0, accuracy: 1e-9, "映射跳到窗后（5.1）仍应命中窗首")
+    }
+
+    /// 1.99 → 3.99 穿过倒放窗起点；整窗穿过（→ 4.01）也回到窗首起播。
+    func testNextSynthEntryCrossesReversedWindowStart() {
+        XCTAssertEqual(
+            SynthPlaybackClock.nextSynthEntry(
+                previousPlayhead: 1.99, mappedPlayhead: 3.99, document: reversedEntryDoc) ?? .nan,
+            2.0, accuracy: 1e-9)
+        XCTAssertEqual(
+            SynthPlaybackClock.nextSynthEntry(
+                previousPlayhead: 1.99, mappedPlayhead: 4.01, document: reversedEntryDoc) ?? .nan,
+            2.0, accuracy: 1e-9, "整窗被一跳穿过时仍从窗首播")
+    }
+
+    /// 窗内移动不重入（previous 已在窗内 / 恰在窗首）。
+    func testNextSynthEntryInsideWindowDoesNotReenter() {
+        XCTAssertNil(SynthPlaybackClock.nextSynthEntry(
+            previousPlayhead: 2.5, mappedPlayhead: 3.0, document: reversedEntryDoc))
+        XCTAssertNil(SynthPlaybackClock.nextSynthEntry(
+            previousPlayhead: 2.0, mappedPlayhead: 2.5, document: reversedEntryDoc),
+            "previous 已在窗首 → 不重复进入")
+    }
+
+    /// 倒放段排在输出序前段时成品轴穿越判不出（映射倒退），源区间穿越兜底：
+    /// 源 1.9→2.1 跨入倒放段源区间 [2,4) → 进入其成品窗首 0。
+    func testReversedSourceEntryCatchesMirrorJumpWhenOutputAxisFails() {
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 2, sourceEnd: 4, reversed: true),
+                    EditClip(sourceStart: 0, sourceEnd: 2)],
+            zoomSegments: [])
+        XCTAssertNil(SynthPlaybackClock.nextSynthEntry(
+            previousPlayhead: 3.9, mappedPlayhead: 1.9, document: document),
+            "镜像映射让成品轴倒退 → 成品轴穿越判不出")
+        XCTAssertEqual(
+            SynthPlaybackClock.nextReversedSourceEntry(
+                previousSourceTime: 1.9, sourceTime: 2.1, document: document) ?? .nan,
+            0.0, accuracy: 1e-9)
+    }
+
+    // MARK: 端到端（连续 tick：PlayheadTick + nextSynthEntry 组合）
+
+    /// 片头连续播放穿过定格点：源 1.9→2.1，映射 1.9→5.1（跳过整窗），仍判定进入窗首 2。
+    func testContinuousPlaybackEntersFrozenWindowAtStart() {
+        let document = frozenEntryDoc
+        let before = PlayheadTick.update(
+            sourceTime: 1.9, actualPlayerTime: 1.9, document: document)
+        let after = PlayheadTick.update(
+            sourceTime: 2.1, actualPlayerTime: 2.1, document: document)
+        XCTAssertEqual(before.playhead, 1.9, accuracy: 1e-9)
+        XCTAssertEqual(after.playhead, 5.1, accuracy: 1e-9, "源过冻结点后被下一段认领 → 窗后")
+        XCTAssertEqual(
+            SynthPlaybackClock.nextSynthEntry(
+                previousPlayhead: before.playhead, mappedPlayhead: after.playhead,
+                document: document) ?? .nan,
+            2.0, accuracy: 1e-9, "必须穿越判定命中窗首（单点 window(containing:) 会漏）")
+    }
+
+    /// 片头连续播放进入倒放段：源 1.9→2.1，镜像映射 1.9→3.9（窗尾）——必须从窗首 2 播。
+    func testContinuousPlaybackEntersReversedWindowAtStart() {
+        let document = reversedEntryDoc
+        let before = PlayheadTick.update(
+            sourceTime: 1.9, actualPlayerTime: 1.9, document: document)
+        let after = PlayheadTick.update(
+            sourceTime: 2.1, actualPlayerTime: 2.1, document: document)
+        XCTAssertEqual(before.playhead, 1.9, accuracy: 1e-9)
+        XCTAssertEqual(after.playhead, 3.9, accuracy: 1e-9, "镜像映射跳到窗尾附近")
+        XCTAssertEqual(
+            SynthPlaybackClock.nextSynthEntry(
+                previousPlayhead: before.playhead, mappedPlayhead: after.playhead,
+                document: document) ?? .nan,
+            2.0, accuracy: 1e-9, "从窗首起播，而不是拿 3.9 当锚点")
     }
 }
