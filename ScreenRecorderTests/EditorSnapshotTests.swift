@@ -321,9 +321,7 @@ final class EditorSnapshotTests: XCTestCase {
                 return
             }
             print("PREVIEW_PROBE[\(label)] 祖先链（player → contentView）：")
-            var view: NSView? = playerView
-            var depth = 0
-            while let current = view {
+            for (depth, current) in ancestorChain(from: playerView, upTo: hostingView).enumerated() {
                 let layer = current.layer
                 let affine = layer.map { "\($0.affineTransform())" } ?? "nil（无 layer）"
                 let filters: String
@@ -335,9 +333,6 @@ final class EditorSnapshotTests: XCTestCase {
                 let className = String(describing: type(of: current))
                 print("  [\(depth)] \(className) frame=\(current.frame) bounds=\(current.bounds) "
                     + "layer.affineTransform=\(affine) \(filters)")
-                if current === hostingView { break }
-                view = current.superview
-                depth += 1
             }
         }
 
@@ -363,6 +358,69 @@ final class EditorSnapshotTests: XCTestCase {
         dumpChain("④adjust 非恒等（filters）")
     }
 
+    /// 非等比缩放预览（评审 round 1）：等比关、scale = 1.5、scaleY = 0.6 → 承载播放器的
+    /// SwiftUI representable 宿主层 affineTransform 的 a ≈ 1.5、d ≈ 0.6（CA 仿射
+    /// `a b c d tx ty`，缩放落 a/d）。负向对照：等比（scaleY == nil）时同一层 a == d。
+    /// 变异验证：生产侧改回 `.scaleEffect(t.scale)` → 本测试 d 断言变红。
+    @MainActor
+    func testPreviewAppliesNonUniformScale() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PreviewNonUniform-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("非等比预览.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        var transform = EditTransform()
+        transform.scale = 1.5
+        model.setTransform(transform)
+        model.setProportionalScale(false)       // scaleY = 生效 scale 1.5
+        model.setTransformValue(.scaleY, 0.6)   // 非等比：纵向 0.6
+        XCTAssertEqual(model.transform.scale, 1.5, accuracy: 1e-9)
+        XCTAssertEqual(model.transform.scaleY ?? 0, 0.6, accuracy: 1e-9)
+        XCTAssertFalse(model.isProportionalScale)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.isReleasedWhenClosed = false
+        let hostingView = NSHostingView(rootView: ZoomEditorView(model: model, viewModel: vm))
+        window.contentView = hostingView
+        window.setContentSize(CGSize(width: 1440, height: 900))
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        spin(0.5)
+        hostingView.layoutSubtreeIfNeeded()
+
+        let hostLayer = try XCTUnwrap(playerHostView(in: hostingView)?.layer,
+                                      "找到承载播放器的宿主层（AVPlayerView 的父视图）")
+        let nonUniform = hostLayer.affineTransform()
+        print("PREVIEW_NONUNIFORM host.layer.affineTransform=\(nonUniform) "
+            + "a=\(nonUniform.a) d=\(nonUniform.d)")
+        XCTAssertEqual(nonUniform.a, 1.5, accuracy: 0.05, "x 缩放 1.5 落在 a")
+        XCTAssertEqual(nonUniform.d, 0.6, accuracy: 0.05, "y 缩放 0.6 落在 d")
+
+        // 负向对照：等比（scaleY == nil）→ 同一层 a == d
+        model.setProportionalScale(true)
+        spin(0.3)
+        let proportional = try XCTUnwrap(
+            playerHostView(in: hostingView)?.layer?.affineTransform(),
+            "等比态找到宿主层")
+        print("PREVIEW_NONUNIFORM proportional host.layer.affineTransform=\(proportional) "
+            + "a=\(proportional.a) d=\(proportional.d)")
+        XCTAssertEqual(proportional.a, proportional.d, accuracy: 0.05, "等比时 a == d")
+    }
+
     /// 小步推进主运行循环（探针是同步函数，不能 await）。
     private func spin(_ seconds: TimeInterval) {
         let deadline = Date().addingTimeInterval(seconds)
@@ -378,5 +436,24 @@ final class EditorSnapshotTests: XCTestCase {
             if let match = firstSubview(of: type, in: sub) { return match }
         }
         return nil
+    }
+
+    /// 从 `view` 沿 superview 链向上走到 `root`（含）。`root` 不在链上时走到尽头。
+    /// 探针与新测试共用（变换可能落在 AVPlayerView 之上任意一层）。
+    private func ancestorChain(from view: NSView, upTo root: NSView?) -> [NSView] {
+        var result: [NSView] = []
+        var current: NSView? = view
+        while let v = current {
+            result.append(v)
+            if let root, v === root { break }
+            current = v.superview
+        }
+        return result
+    }
+
+    /// 承载 `PlayerPreview` 的 SwiftUI representable 宿主视图（AVPlayerView 的直接父视图）：
+    /// `.scaleEffect` / `.rotationEffect` 的 layer.affineTransform 落在这层（探针实证）。
+    private func playerHostView(in root: NSView) -> NSView? {
+        firstSubview(of: AVPlayerView.self, in: root)?.superview
     }
 }
