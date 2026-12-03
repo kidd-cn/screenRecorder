@@ -405,6 +405,91 @@ final class EditDocumentTests: XCTestCase {
         }
     }
 
+    /// round 4：删除窗半开 [lo, hi)——恰在 hi 的定格帧**保留并平移**（曾 `t > hi` 把它
+    /// 当窗内帧误丢；hi 是删除后仍可见的第一帧）。
+    func testFrozenKeyframeAtDeleteWindowEndIsKeptAndShifted() throws {
+        // A[0,1) + frozen@1 3s（输出 [1,4)）+ B[1,2)（输出 [4,5)）；删 [1,2)（定格前半）
+        let base = EditDocument(clips: [
+            EditClip(sourceStart: 0, sourceEnd: 1),
+            EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 3),
+            EditClip(sourceStart: 1, sourceEnd: 2),
+        ], zoomSegments: [], keyframes: [
+            EditKeyframe(outputTime: 0.5, volume: 0.1),
+            EditKeyframe(outputTime: 2.0, volume: 0.2), // 恰在删除窗终点 hi = 2.0
+            EditKeyframe(outputTime: 3.6, volume: 0.3),
+        ])
+        let edited = base.removingOutputRange(lower: 1.0, upper: 2.0)
+        XCTAssertEqual(edited.outputDuration, 4.0, accuracy: 1e-9)
+        XCTAssertEqual(edited.keyframes.count, 3, "@2.0（= hi）不得被误丢")
+        for (actual, expected) in zip(edited.keyframes.map(\.outputTime), [0.5, 1.0, 2.6]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-9, "@2.0 保留并按实际缩短量 −1")
+        }
+    }
+
+    /// round 4：定格残段 < 最短约束（0.05s）被丢弃时，残段输出窗内的关键帧随内容一起
+    /// **丢弃**——曾按「窗左保留 / 窗右平移」落到相邻片段上。
+    func testFrozenKeyframesInDroppedSliversAreDropped() throws {
+        // A[0,1) + frozen@1 3s（输出 [1,4)）+ B[1,2)（输出 [4,5)）
+        let base = EditDocument(clips: [
+            EditClip(sourceStart: 0, sourceEnd: 1),
+            EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 3),
+            EditClip(sourceStart: 1, sourceEnd: 2),
+        ], zoomSegments: [], keyframes: [
+            EditKeyframe(outputTime: 0.5, volume: 0.1),
+            EditKeyframe(outputTime: 1.01, volume: 0.2), // 前残段 [1, 1.03)（0.03s < 0.05）内
+            EditKeyframe(outputTime: 3.98, volume: 0.3), // 后残段 [3.97, 4)（0.03s < 0.05）内
+        ])
+        // 前后残段都被丢弃：删 [1.03, 3.97) → 定格整段消亡；@1.01 / @3.98 随残段丢弃
+        //（旧实现：@1.01 按「窗左保留」落到 B 上、@3.98 按「≥hi 平移」落到 B 上）
+        let both = base.removingOutputRange(lower: 1.03, upper: 3.97)
+        XCTAssertEqual(both.clips.map { $0.frozenDuration ?? -1 }, [-1, -1], "定格两残段都被丢弃")
+        XCTAssertEqual(both.outputDuration, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(both.keyframes.map(\.volume), [0.1], "残段窗内帧丢弃，只留窗左 @0.5")
+        // 仅前残段被丢弃：删 [1.03, 2) → 后段定格 2s 保留；@3.98 照常平移
+        let headOnly = base.removingOutputRange(lower: 1.03, upper: 2.0)
+        XCTAssertEqual(headOnly.clips.map { $0.frozenDuration ?? -1 }, [-1, 2.0, -1],
+                       "前残段丢弃、后段 2s 保留")
+        XCTAssertEqual(headOnly.outputDuration, 4.0, accuracy: 1e-9)
+        XCTAssertEqual(headOnly.keyframes.map(\.volume), [0.1, 0.3])
+        for (actual, expected) in zip(headOnly.keyframes.map(\.outputTime), [0.5, 2.98]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-9, "@3.98 不在残段窗内 → 按实际缩短量 −1")
+        }
+    }
+
+    /// round 4：trimmedClip 右侧（含右侧定格帧）按**实际**时长变化平移——加长片段
+    ///（负裁剪被钳 0 → 无窗）与整段被 validate 丢弃（残段 < 最短约束）两种边界同口径
+    ///（曾出现「加长片段右侧定格帧不平移」「丢残段后右侧少平移」）。
+    func testTrimmedClipRightSideFrozenFramesFollowActualDurationChange() throws {
+        // A[1,2)（输出 [0,1)）+ frozen@2 1s（输出 [1,2)）+ B[2,4)（输出 [2,4)）
+        let base = EditDocument(clips: [
+            EditClip(sourceStart: 1, sourceEnd: 2),
+            EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 1),
+            EditClip(sourceStart: 2, sourceEnd: 4),
+        ], zoomSegments: [], keyframes: [
+            EditKeyframe(outputTime: 0.5, volume: 0.1),
+            EditKeyframe(outputTime: 1.5, volume: 0.2), // 定格帧
+            EditKeyframe(outputTime: 3.5, volume: 0.3), // B 上
+        ])
+        // 加长片段：A [1,2) → [0,2)（恰接 frozen/B，不重叠）→ +1s：A 的内容整体右移
+        //（@0.5 ↔ 源 1.5 → 1.5，内容锚定）；右侧定格帧/B 帧随实际增量 +1（曾不平移）
+        let grown = base.trimmedClip(at: 0, sourceStart: 0, sourceEnd: 2)
+        XCTAssertEqual(grown.clips.count, 3, "三段都存活（A 不含冻结点 → validate 不判重叠）")
+        XCTAssertEqual(grown.outputDuration, 5.0, accuracy: 1e-9)
+        XCTAssertEqual(grown.keyframes.map(\.volume), [0.1, 0.2, 0.3])
+        for (actual, expected) in zip(grown.keyframes.map(\.outputTime), [1.5, 2.5, 4.5]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-9,
+                           "加长 +1：@1.5/@3.5 右侧定格与 B 帧右移 1（曾停原位）")
+        }
+        // 整段被 validate 丢弃：A 裁到 [1.99,2)（0.01s < 0.05）→ 消亡，右侧按实际 −1
+        let dropped = base.trimmedClip(at: 0, sourceStart: 1.99, sourceEnd: 2)
+        XCTAssertEqual(dropped.clips.count, 2, "残段 < 最短约束被 validate 丢弃")
+        XCTAssertEqual(dropped.outputDuration, 3.0, accuracy: 1e-9)
+        XCTAssertEqual(dropped.keyframes.map(\.volume), [0.2, 0.3], "@0.5 的源内容随 A 消亡 → 丢")
+        for (actual, expected) in zip(dropped.keyframes.map(\.outputTime), [0.5, 2.5]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-9, "A 消亡 → 右侧帧按实际 −1（曾少平移 0.99）")
+        }
+    }
+
     /// movingSeam 定格段守卫（Task 5 派单）：seam 两侧任一 clip 是 frozen 段 → nil
     ///（定格时长不经接缝拖拽改，归时长面板）。
     func testMovingSeamAdjacentFrozenRejected() {

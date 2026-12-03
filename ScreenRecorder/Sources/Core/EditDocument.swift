@@ -688,6 +688,10 @@ struct EditDocument: Codable, Equatable {
         guard hi - lo >= 1e-9 else { return self }
         var result: [EditClip] = []
         var outputCursor: TimeInterval = 0
+        // 被丢弃的定格残段（< 最短约束，validate 同口径）的输出窗——其内关键帧随内容
+        // 一起不可见，由下方 frozenOutputRemap 显式丢弃（round 4），否则会按「窗左保留/
+        // 窗右平移」落到相邻片段上。
+        var droppedFrozenRanges: [(lower: TimeInterval, upper: TimeInterval)] = []
         for clip in clips {
             let clipStart = outputCursor
             let clipEnd = outputCursor + clip.displayDuration
@@ -707,10 +711,14 @@ struct EditDocument: Codable, Equatable {
                 if front > Self.minimumClipSourceDuration {
                     result.append(EditClip(sourceStart: clip.sourceStart, sourceEnd: clip.sourceStart,
                                            speed: 1, frozenDuration: front, reversed: clip.reversed))
+                } else if front > 1e-9 {
+                    droppedFrozenRanges.append((clipStart, a))
                 }
                 if back > Self.minimumClipSourceDuration {
                     result.append(EditClip(sourceStart: clip.sourceStart, sourceEnd: clip.sourceStart,
                                            speed: 1, frozenDuration: back, reversed: clip.reversed))
+                } else if back > 1e-9 {
+                    droppedFrozenRanges.append((b, clipEnd))
                 }
                 continue
             }
@@ -743,13 +751,18 @@ struct EditDocument: Codable, Equatable {
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transform: transform, adjust: adjust,
             blendMode: blendMode, voiceover: voiceover))
-        // 定格段帧的成品时间波纹：窗内删除、右侧按**实际**缩短量左移（C）。
+        // 定格段帧的成品时间波纹：窗内删除、右侧按**实际**缩短量左移（C）；被丢弃的定格
+        // 残段窗内帧一并丢弃（round 4）。删除窗半开 [lo, hi)：恰在 hi 的帧保留并平移
+        //（曾 `t > hi` 误丢——hi 是删除后仍可见的第一帧）。
         let actualShift = outputDuration - document.outputDuration
         document.keyframes = Self.reanchoredKeyframes(
             keyframes, from: self, to: document,
             frozenOutputRemap: { t in
+                for range in droppedFrozenRanges where t >= range.lower && t < range.upper {
+                    return nil
+                }
                 if t < lo { return t }
-                if t > hi { return t - actualShift }
+                if t >= hi { return t - actualShift }
                 return nil
             })
         // 转场随波纹删除重定位：与删除区间相交的窗口丢弃；其余接缝按新边界重算下标
@@ -945,9 +958,16 @@ struct EditDocument: Codable, Equatable {
             keyframes: [], transitions: transitions, transform: transform, adjust: adjust,
             blendMode: blendMode, voiceover: voiceover))
         let sortedWindows = windows.sorted { $0.lower > $1.lower }
+        // clip 右侧（含右侧定格帧）按**实际**时长变化平移（round 4）：加长片段（负裁剪被
+        // 钳 0 → 无窗）与整段被 validate 丢弃（残段 < 最短约束）两种边界下窗总长 ≠ 实际
+        // 变化——曾出现「加长片段右侧定格帧不平移」「丢残段后右侧少平移」。纯收缩时实际
+        // 变化 == 窗总长，结果与逐窗口径一致。定格帧不会落在被裁 clip 自身输出区间内
+        //（该 clip 非定格），故右侧判定 `t >= outStart + 旧片段时长` 干净二分。
+        let actualDelta = document.outputDuration - outputDuration
         document.keyframes = Self.reanchoredKeyframes(
             keyframes, from: self, to: document,
             frozenOutputRemap: { t in
+                if t >= outStart + oldDuration { return t + actualDelta }
                 var x = t
                 for window in sortedWindows {
                     if x < window.lower { continue }
