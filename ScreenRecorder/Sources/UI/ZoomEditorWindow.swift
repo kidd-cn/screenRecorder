@@ -815,7 +815,14 @@ final class ZoomEditorModel: ObservableObject {
             player.volume = Float(music.volume)
             player.currentTime = Self.musicStartOffset(playhead: playhead, musicDuration: player.duration)
             player.prepareToPlay()
-            player.play()
+            if synthWindow != nil {
+                // 合成窗内（定格/倒放）开始配音录制：导出对合成窗静音源声，配乐在窗内
+                // 同样不响——保持暂停不起播，退出窗（exitSynthWindow）/ seek 出窗时由
+                // resumeVoiceoverMusic 续播（round 4）。
+                player.pause()
+            } else {
+                player.play()
+            }
             voiceoverMusicPlayer = player
             voiceoverMusicAccessStop = access.stop // 全程持有 security-scoped 访问
         } catch {
@@ -2321,6 +2328,10 @@ final class ZoomEditorModel: ObservableObject {
                         self.startPlaybackTicker()
                     } else if !self.isPlaying {
                         self.resetPreviewRateState() // 原生暂停：速率缓存归 1×
+                        // 观察器路径的原生暂停也停录制配乐（round 4）：观察器先于 ticker
+                        // 两拍去抖看到 .paused 并置 isPlaying = false 时，ticker 的 guard
+                        // 分支只停表——配乐在此补齐（缓冲 .waiting… 不算暂停，不停）。
+                        if status == .paused { self.pauseVoiceoverMusic() }
                     }
                 } else {
                     self.isPlaying = true // 合成窗内播放器故意暂停，播放仍在进行

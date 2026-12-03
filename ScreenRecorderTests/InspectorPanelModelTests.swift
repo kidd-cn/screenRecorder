@@ -954,6 +954,82 @@ final class InspectorPanelModelTests: XCTestCase {
                        accuracy: 0.1, "按新播放头重定位")
     }
 
+    /// round 4：合成窗内开始配音录制 → 配乐**不起播**（导出对合成窗静音源声，配乐在窗内
+    /// 同样不响）；出窗（exitSynthWindow / seek 出窗同款 resume 接线）后续播。
+    @MainActor
+    func testStartingVoiceoverMusicInsideSynthWindowKeepsItPaused() async throws {
+        let (model, _) = try await makeModel()
+        model.seek(to: 1)
+        model.freezeAtPlayhead(duration: 0.5) // 定格窗输出 [1,1.5)
+        let audioURL = model.item.url.deletingLastPathComponent()
+            .appendingPathComponent("配乐窗内起录夹具.caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+        let file = try AVAudioFile(forWriting: audioURL, settings: format.settings)
+        let frameCount = AVAudioFrameCount(44100 * 3)
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        silence.frameLength = frameCount
+        try file.write(from: silence)
+        model.backgroundMusic = EditMusicTrack(
+            bookmark: try audioURL.bookmarkData(),
+            name: audioURL.lastPathComponent, volume: 0.4)
+        // 播放头进定格窗起播 → 合成窗激活（播放器暂停、虚拟时钟接管）
+        model.seek(to: 1.1)
+        model.togglePlay()
+        defer { if model.isPlaying { model.togglePlay() } }
+        XCTAssertTrue(model.isPlaying, "合成窗内播放继续")
+        // 窗内开始配音录制（startVoiceoverMusicPlayback 是录音起播的测试缝）→ 配乐保持暂停
+        model.startVoiceoverMusicPlayback()
+        let player = try XCTUnwrap(model.voiceoverMusicPlayerForTesting, "配乐播放器已创建")
+        XCTAssertFalse(player.isPlaying, "合成窗内起录：配乐不起播（round 4）")
+        // 出窗（exitSynthWindow 同款接线）→ 续播
+        model.resumeVoiceoverMusic()
+        XCTAssertTrue(player.isPlaying, "出窗后续播")
+        model.stopVoiceoverMusicPlayback()
+        XCTAssertNil(model.voiceoverMusicPlayerForTesting, "停止录制释放播放器")
+    }
+
+    /// round 4：录制中**原生传输控件**暂停（AVPlayerView 悬浮键，不经过 endPlayback）→
+    /// 配乐随停。ticker 两拍去抖与 0.25s 观察器两条路径都已接线（round 3 D + round 4），
+    /// 由先到的路径停掉——本测试钉行为结果，不区分内部路径先后（属竞态）。
+    @MainActor
+    func testNativePauseDuringRecordingPausesVoiceoverMusic() async throws {
+        let (model, _) = try await makeModel()
+        let audioURL = model.item.url.deletingLastPathComponent()
+            .appendingPathComponent("配乐原生暂停夹具.caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+        let file = try AVAudioFile(forWriting: audioURL, settings: format.settings)
+        let frameCount = AVAudioFrameCount(44100 * 3)
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        silence.frameLength = frameCount
+        try file.write(from: silence)
+        model.backgroundMusic = EditMusicTrack(
+            bookmark: try audioURL.bookmarkData(),
+            name: audioURL.lastPathComponent, volume: 0.4)
+        model.startVoiceoverMusicPlayback() // 模拟录制中（配乐播放器就位）
+        let player = try XCTUnwrap(model.voiceoverMusicPlayerForTesting)
+        XCTAssertTrue(player.isPlaying, "起播")
+        defer { model.stopVoiceoverMusicPlayback() }
+        model.seek(to: 0.5)
+        model.togglePlay() // 普通段起播
+        defer { if model.isPlaying { model.togglePlay() } }
+        var started = false
+        for _ in 0..<200 {
+            if model.player.timeControlStatus != .paused || model.player.rate > 0 {
+                started = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(started, "播放器开播（起播瞬态 .paused 不算）")
+        model.player.pause() // 原生传输控件暂停（不经过 endPlayback / togglePlay）
+        var musicPaused = false
+        for _ in 0..<200 {
+            if !player.isPlaying { musicPaused = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(musicPaused, "原生暂停 → 录制配乐随停（ticker 去抖或观察器先到者生效）")
+    }
+
     // MARK: 配音落库（Task 17：模型缝——三字段携带 + 起点收口）
 
     /// 落库缝三字段携带：文件名 / 音量 / 起点都写进文档，且经 `clipsDocument` 回读仍在
