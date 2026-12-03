@@ -285,6 +285,33 @@ final class EditDocumentTests: XCTestCase {
                        "倒放段首帧（源=sourceEnd）映射到新段起点，不被丢")
     }
 
+    /// round 4（Important）：正向段**终点**源边界在新文档中被**倒放段**认领时，不得采用
+    /// 精确源映射——倒放段的 sourceStart 是它的成品**末端**（镜像寻址），半开区间恰好
+    /// 认领该边界值，会把接缝帧「传送」到倒放段末端（跳过整段且顺序颠倒，fee1af1 引入）。
+    /// 认领者是倒放段 → 退 nextDown 落回本段末端（帧跟随本段内容左移）。
+    /// 变异验证：去掉 reversed 认领者守卫 → 本测试红（帧落 5.5 > 成片时长）。
+    func testSeamKeyframeAtForwardEndDoesNotTeleportIntoReversedClaimant() throws {
+        // [0,2) + [2,6) reversed；@1.5 控片段 0 内容、@2.0 恰在接缝上（源边界 2.0）
+        let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                                        EditClip(sourceStart: 2, sourceEnd: 6, reversed: true)],
+                                zoomSegments: [],
+                                keyframes: [EditKeyframe(outputTime: 1.5, volume: 0.5),
+                                            EditKeyframe(outputTime: 2.0, volume: 0.1)])
+        XCTAssertEqual(try XCTUnwrap(base.sourceTime(forOutputTime: 2.0)), 2, accuracy: 1e-9)
+        // 删除片段 0 头部 [0,0.5)：片段 0 变 [0.5,2)（输出 [0,1.5)）、接缝移到输出 1.5
+        let deleted = base.removingOutputRange(lower: 0, upper: 0.5)
+        XCTAssertEqual(deleted.clips.map(\.sourceStart), [0.5, 2])
+        XCTAssertTrue(deleted.clips[1].reversed)
+        XCTAssertEqual(deleted.outputDuration, 5.5, accuracy: 1e-9)
+        for (actual, expected) in zip(deleted.keyframes.map(\.outputTime), [1.0, 1.5]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-6,
+                           "接缝帧 @2.0 → ≈1.5（跟随片段 0 内容左移）；不得传送到倒放段末端 5.5")
+        }
+        XCTAssertEqual(deleted.keyframes.map(\.volume), [0.5, 0.1], "整帧保留")
+        // 内容自检：接缝帧仍锚接缝源 2.0（nextDown 误差 1 ulp）
+        XCTAssertEqual(try XCTUnwrap(deleted.sourceTime(forOutputTime: 1.5)), 2, accuracy: 1e-6)
+    }
+
     /// B：帧恰在旧 `outputDuration`（时间线双击/拖动可把帧钳在这里）——四种操作都映射到
     /// 新 `outputDuration`，不再因半开区间反查失败被静默丢掉。
     func testEndOfTimelineKeyframeIsKeptByAllRippleOperations() throws {

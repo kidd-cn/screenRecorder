@@ -852,11 +852,15 @@ struct EditDocument: Codable, Equatable {
             // `outputTime(forSourceTime:)` 不认领该值（半开 `s < sourceEnd`）。
             // - 倒放段起点：该源帧属于**本段**（镜像首帧）→ nextDown 落回本段再映射。
             // - 正向段终点：源边界通常与下一段首帧相接（连续内容）→ **精确源映射**
-            //   （落到下一段起点；若是插入/删除后的新位置，如定格分割插入，必须如此）；
-            //   无下一段认领（被裁/末尾）才退 nextDown 落回本段末端。
+            //   （落到下一段起点；若是插入/删除后的新位置，如定格分割插入，必须如此）。
+            //   round 4 收紧：仅当**新文档中认领该源时间的片段非倒放**才采用——倒放段的
+            //   sourceStart 是它的成品**末端**（镜像寻址），半开区间恰好认领边界值，会把
+            //   接缝帧「传送」到倒放段末端（跳过整段且顺序颠倒）——认领者是倒放段或无认领
+            //  （被裁/末尾）→ 退 nextDown 落回本段末端（帧跟随本段内容）。
             var anchor = source
             if source >= owner.clip.sourceEnd, owner.clip.sourceEnd > owner.clip.sourceStart {
-                if !owner.clip.reversed, let exactOutput = new.outputTime(forSourceTime: source) {
+                if !owner.clip.reversed, let claimant = new.sourceOwner(source), !claimant.reversed,
+                   let exactOutput = new.outputTime(forSourceTime: source) {
                     var reanchored = frame
                     reanchored.outputTime = exactOutput
                     return reanchored
