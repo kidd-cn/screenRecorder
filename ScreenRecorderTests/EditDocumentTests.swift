@@ -199,21 +199,48 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertNil(split.movingSeam(at: 1, toSourceTime: -1))
     }
 
-    /// 接缝移动关键帧波纹（Task 5 统一——此前接缝移动不动关键帧）：缝左移的收缩窗
-    /// 内帧丢弃、窗右按窗长平移。
+    /// 接缝移动关键帧口径（评审 C2 内容锚定）：等速相接内缝只是把同一段连续源内容在
+    /// 左右半段间重新分配——画面逐帧不变、总时长不变，关键帧**不动**；来回拖动也不漂移。
+    /// （旧实现按被裁窗长丢弃/平移，@4 会被丢、@7 左漂，来回拖持续左移——本测试的旧期望
+    /// 本身即错误，随修复推翻。）
     func testMovingSeamShiftsKeyframes() throws {
-        // clips [0,5)+[5,10)，缝 1 左移到源 3（左收缩窗 [3,5)）→ 窗内 @4 丢、右侧 @7 −2
         let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 5),
                                         EditClip(sourceStart: 5, sourceEnd: 10)],
                                 zoomSegments: [],
                                 keyframes: [EditKeyframe(outputTime: 4, volume: 0.1),
                                             EditKeyframe(outputTime: 7, volume: 0.9)])
+        // 左移缝到源 3：内容/时长都不变（仍是连续源 0..10）→ 两帧原位
         let moved = try XCTUnwrap(base.movingSeam(at: 1, toSourceTime: 3))
         XCTAssertEqual(moved.clips[0].sourceEnd, 3, accuracy: 1e-9)
         XCTAssertEqual(moved.clips[1].sourceStart, 3, accuracy: 1e-9)
-        XCTAssertEqual(moved.keyframes.count, 1, "窗内帧 @4 丢弃")
-        XCTAssertEqual(try XCTUnwrap(moved.keyframes.first).outputTime, 5, accuracy: 1e-9, "右侧 −2 平移")
-        XCTAssertEqual(try XCTUnwrap(moved.keyframes.first).volume ?? 0, 0.9, accuracy: 1e-9, "整帧保留")
+        XCTAssertEqual(moved.outputDuration, 10, accuracy: 1e-9)
+        XCTAssertEqual(moved.keyframes.map(\.outputTime), [4, 7], "相接内缝移动不改画面 → 关键帧不动")
+        XCTAssertEqual(moved.keyframes.map(\.volume), [0.1, 0.9], "整帧保留")
+        // 来回拖：先回源 5、再右移到源 7——仍逐帧不动（旧实现每次负向平移 → 持续左漂）
+        let back = try XCTUnwrap(base.movingSeam(at: 1, toSourceTime: 3)?
+            .movingSeam(at: 1, toSourceTime: 5)?
+            .movingSeam(at: 1, toSourceTime: 7))
+        XCTAssertEqual(back.keyframes.map(\.outputTime), [4, 7], "来回拖动不漂移")
+        XCTAssertEqual(back.outputDuration, 10, accuracy: 1e-9)
+    }
+
+    /// 接缝移动 × 源区间有缺口（真正裁掉过画面）：帧按内容锚定落位。旧文档由波纹删除
+    /// `[4,6)` 得到 `源[0,4)+源[6,10)`（成品 8s）；接缝左移到源 5 找回 1s，右半段内容
+    /// 整体右移 2s（左段 +1s、右段源点 −1s）→ 旧成品 @5（源 7）→ 新成品 @7。
+    func testMovingSeamWithSourceGapReanchorsKeyframes() throws {
+        let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 4),
+                                        EditClip(sourceStart: 6, sourceEnd: 10)],
+                                zoomSegments: [],
+                                keyframes: [EditKeyframe(outputTime: 3, volume: 0.1),
+                                            EditKeyframe(outputTime: 5, volume: 0.9)])
+        XCTAssertEqual(try XCTUnwrap(base.sourceTime(forOutputTime: 5)), 7, accuracy: 1e-9)
+        let moved = try XCTUnwrap(base.movingSeam(at: 1, toSourceTime: 5))
+        XCTAssertEqual(moved.clips[0].sourceEnd, 5, accuracy: 1e-9)
+        XCTAssertEqual(moved.clips[1].sourceStart, 5, accuracy: 1e-9)
+        XCTAssertEqual(moved.outputDuration, 10, accuracy: 1e-9)
+        XCTAssertEqual(moved.keyframes.map(\.outputTime), [3, 7], "缺口找回 → 右侧帧按内容锚定右移 2s")
+        // 内容自检：新帧位置仍映射到旧帧的源画面
+        XCTAssertEqual(try XCTUnwrap(moved.sourceTime(forOutputTime: 7)), 7, accuracy: 1e-9)
     }
 
     /// movingSeam 定格段守卫（Task 5 派单）：seam 两侧任一 clip 是 frozen 段 → nil

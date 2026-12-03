@@ -203,8 +203,8 @@ func testDraftV5DecodesWithoutNewFields() throws {
 - Produces:
   - `EditDocument.insertingClip(_ clip: EditClip, at index: Int) -> EditDocument`：插入 clip；插入点（新 clip 输出起点）右侧 keyframes `outputTime += clip.displayDuration`；transitions 接缝下标 ≥ index → +1（validate 收口越界）；validate 全文。
   - `EditDocument.keyframesShifted(after anchor: TimeInterval, by delta: TimeInterval) -> [EditKeyframe]`：`outputTime >= anchor` → `+delta` 后 validate（Task 4 整帧保留口径）。
-  - `EditDocument.trimmedClip(at index: Int, sourceStart: TimeInterval, sourceEnd: TimeInterval) -> EditDocument`：裁剪统一面——旧输出区间 [outStart, outEnd)，新 [outStart, outStart + newDuration)；被裁掉的输出窗内关键帧丢弃、右侧 `−Δ` 平移；transitions 下标不变（clip 数不变）。
-  - `movingSeam`（既有 :440-467）补关键帧语义：缝两侧源窗口变化的输出窗内关键帧丢弃、窗右侧按**被裁窗长**平移（同侧收缩/找回混合时以内容锚定为准——收缩窗长即右侧位移量；等速共享切点下「净 Δ」口径不成立）
+  - `EditDocument.trimmedClip(at index: Int, sourceStart: TimeInterval, sourceEnd: TimeInterval) -> EditDocument`：裁剪统一面——改第 index 个 clip 的源区间；被裁掉的源内容上的关键帧按**内容锚定**丢弃/重定位；transitions 下标不变（clip 数不变）。
+  - `movingSeam`（既有 :440-467）补关键帧语义：**内容锚定**（评审 C2 修正——旧「被裁窗长/净 Δ」口径均错误）。每帧取旧文档 `sourceTime(forOutputTime:)` 的源时间，再用新文档 `outputTime(forSourceTime:)` 求新位置；源内容已不可见 → 丢弃。等速相接内缝（⌘B 分割后的常态）画面逐帧不变 → 关键帧**不动**；源区间有缺口、接缝找回/裁掉真实内容时才移动。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -232,19 +232,19 @@ func testTrimmedClipDropsAndShiftsKeyframes() {
     XCTAssertEqual(trimmed.keyframes[0].volume ?? 0, 0.9, accuracy: 1e-9)
 }
 func testMovingSeamShiftsKeyframes() {
-    // clips [0,5)+[5,10)，缝 1 左移到源 3（输出窗 [3,5) 被裁）→ 右侧帧 −2
+    // clips [0,5)+[5,10)，缝 1 左移到源 3：等速相接 → 画面逐帧不变、时长不变，
+    // 关键帧按内容锚定**不动**（评审 C2 修正：旧「窗内丢弃、窗右 −2」口径错误）
     let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 5),
                                     EditClip(sourceStart: 5, sourceEnd: 10)],
                             zoomSegments: [], keyframes: [
         EditKeyframe(outputTime: 4, volume: 0.1), EditKeyframe(outputTime: 7, volume: 0.9)])
     let moved = try! XCTUnwrap(base.movingSeam(at: 1, toSourceTime: 3))
-    XCTAssertEqual(moved.keyframes.count, 1)                       // @4 落入被裁窗 → 丢
-    XCTAssertEqual(moved.keyframes[0].outputTime, 5, accuracy: 1e-9) // @7 → 5
+    XCTAssertEqual(moved.keyframes.map(\.outputTime), [4, 7])       // 不动
 }
 ```
 
 - [ ] **Step 2: 跑测确认失败**
-- [ ] **Step 3: 实现**（算法）：`insertingClip` = clips.insert + `keyframesShifted(after: 插入点输出时间, by: clip.displayDuration)` + transitions 重排 + validate；`trimmedClip` = 改 clip 源区间 + 删窗内帧 + `keyframesShifted(after: outStart + newDuration, by: −Δ)` + validate；`movingSeam` = 现逻辑后追加：净 `Δ = 新 outputDuration − 旧 outputDuration`，删除窗 = 缝两侧被裁输出窗（左 `[b−oldLeftTail/speed, b)`，右 `[b, b+oldRightHead/speed)`，只取实际收缩侧），窗内帧丢、窗右 `keyframesShifted`。model 的 trimLeft/trimRight 改调 `trimmedClip`。
+- [ ] **Step 3: 实现**（算法，评审 C2 已改为**内容锚定**）：抽出 `EditDocument.reanchoredKeyframes(_:from:to:)`——每帧取旧文档 `sourceTime(forOutputTime:)` 的源时间，再用新文档 `outputTime(forSourceTime:)` 求新位置；源内容消失 → 丢弃。`insertingClip` / `trimmedClip` / `removingOutputRange` / `movingSeam` 统一调用它（不再按「被裁窗长/净 Δ」经验平移）；倒放/定格段的帧在映射不可靠时保守保持原 outputTime 钳到新时长（定格段按片段内偏移重锚）。model 的 trimLeft/trimRight 改调 `trimmedClip`。
 - [ ] **Step 4: 跑测通过** + 全类回归
 - [ ] **Step 5: Commit** `feat: 波纹统一——插入/裁剪/接缝移动关键帧平移助手，trim 不平移既有不一致收敛`
 
