@@ -605,8 +605,11 @@ final class ZoomEditorModel: ObservableObject {
 
     func seek(to outputTime: TimeInterval) {
         let clamped = outputDuration > 0 ? min(max(0, outputTime), outputDuration) : max(0, outputTime)
-        // 用户改落位 → 既有合成窗锚点作废（否则合成分支会用旧墙钟把播放头盖回去）。
+        // 用户改落位 → 既有合成窗锚点作废（否则合成分支会用旧墙钟把播放头盖回去）；
+        // 窗尾恢复闸也一并作废（评审 M2：来源未追上期间 seek 会被 ticker 钳回窗尾）。
         let wasInSynthWindow = synthWindow != nil
+        synthExitResumePlayhead = nil
+        synthExitResumeSource = nil
         if wasInSynthWindow { resetSynthPlaybackState() }
         // 成品时间 → 源时间 seek（预览「所见即导出所得」——时间线即成品轨）。
         if let source = clipsDocument.sourceTime(forOutputTime: clamped) {
@@ -899,15 +902,18 @@ final class ZoomEditorModel: ObservableObject {
     }
 
     /// 播放头最近的**内部**接缝下标（seam ∈ 1..<clips.count；片尾缝无转场键不参与；
-    /// 无内部接缝 → nil）。
+    /// 与定格/倒放相邻的接缝不参与——validate 会静默剔除其转场，键盘 ⇧⌘T 须与 UI
+    /// 接缝把手同口径过滤（评审 M3）；无合格内部接缝 → nil）。
     func nearestSeam(toOutputTime t: TimeInterval) -> Int? {
         guard clips.count >= 2 else { return nil }
         let boundaries = Array(clipsDocument.seamBoundaries(of: clips).dropLast())
         var best: (seam: Int, distance: TimeInterval)?
         for (index, boundary) in boundaries.enumerated() {
+            let seam = index + 1
+            guard !EditDocument.isSeamAdjacentToSynthesized(seam, clips: clips) else { continue }
             let distance = abs(boundary - t)
             if best == nil || distance < best!.distance {
-                best = (index + 1, distance)
+                best = (seam, distance)
             }
         }
         return best?.seam

@@ -1282,6 +1282,37 @@ final class TransitionCycleTests: XCTestCase {
         // 缝 1 未被误伤
         XCTAssertNil(model.transitions[1])
     }
+
+    /// 评审 M3：⇧⌘T 的近缝寻址须跳过与定格/倒放相邻的接缝（validate 会静默剔除其
+    /// 转场，UI 接缝把手已过滤——键盘路径对齐）。
+    func testNearestSeamSkipsSeamsAdjacentToSynthesized() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NearestSeamSynth-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("近缝合成夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        model.cutOutputRange(lower: 0.1, upper: 0.5) // [0,0.1)+[0.5,1.0)，内部缝 1 @0.1
+        model.seek(to: 0.05)
+        model.freezeAtPlayhead(duration: 1) // 在 clip0 中间定格 → 缝 1、2 与定格相邻
+        XCTAssertEqual(model.clips.count, 4)
+        XCTAssertEqual(model.clips[1].frozenDuration, 1, "夹具：定格段在下标 1")
+        // 最近边界是缝 1 @0.05，但其右侧是定格 → 跳过；缝 2 @1.05 左侧定格 → 跳过；
+        // 唯一符合的缝 3 @1.10。
+        XCTAssertEqual(model.nearestSeam(toOutputTime: 0.05), 3,
+                       "与定格相邻的缝不得被 ⇧⌘T 命中")
+        XCTAssertEqual(model.cycleTransitionNearPlayhead(), .black,
+                       "循环作用在合格缝 3")
+        XCTAssertEqual(model.transitions[3]?.kind, .black)
+        XCTAssertNil(model.transitions[1], "合成邻接缝不落转场")
+        XCTAssertNil(model.transitions[2])
+    }
 }
 
 /// 多转场共存钉测（2026-11-22「无法同时在多个删除点上做转场」回归）：
