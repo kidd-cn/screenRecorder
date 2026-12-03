@@ -2534,8 +2534,9 @@ struct ZoomEditorView: View {
                     // a=1.477, b=0.260, c=-0.104, d=0.591）。SwiftUI 修饰符由内向外复合，
                     // 故此处先 scaleEffect、后 rotationEffect 才得到同一矩阵；反序得到
                     // (1.477, 0.104, -0.260, 0.591)，非等比 + 旋转时与成片不同形。
-                    // 非等比缩放（评审 round 1）：与导出同口径 `scaleY ?? scale`。
-                    .scaleEffect(x: t.scale, y: t.scaleY ?? t.scale)
+                    // 非等比缩放（评审 round 1）：与导出同口径 `scaleY ?? scale`；
+                    // flipH 并进 x 缩放的符号（评审 I1：此前预览漏掉镜像，按钮零效果）。
+                    .scaleEffect(x: t.scale * (t.flipH ? -1 : 1), y: t.scaleY ?? t.scale)
                     .rotationEffect(.degrees(t.rotationDegrees))
                     .offset(
                         x: t.offsetX * geo.size.width,

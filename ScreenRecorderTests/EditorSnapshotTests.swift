@@ -640,6 +640,26 @@ final class EditorSnapshotTests: XCTestCase {
         XCTAssertEqual(actual.b, expected.b, accuracy: 0.01, "b 分量与导出口径一致")
         XCTAssertEqual(actual.c, expected.c, accuracy: 0.01, "c 分量与导出口径一致")
         XCTAssertEqual(actual.d, expected.d, accuracy: 0.01, "d 分量与导出口径一致")
+
+        // 评审 I1：镜像分支——flipH 并进 x 缩放符号（导出实现 scaledBy(x: -scale)），
+        // 预览必须同形；此前预览漏掉 flipH，工具栏镜像按钮零效果。
+        var flipped = transform
+        flipped.flipH = true
+        model.setTransform(flipped)
+        XCTAssertTrue(model.transform.flipH)
+        spin(0.3)
+        let flippedActual = try XCTUnwrap(
+            playerHostView(in: hostingView)?.layer?.affineTransform(), "镜像态找到宿主层")
+        var flippedExpected = CGAffineTransform(translationX: 720, y: 450)
+        flippedExpected = flippedExpected.rotated(by: radians)
+        flippedExpected = flippedExpected.scaledBy(x: -1.5, y: 0.6)
+        print("PREVIEW_COMPOSITION_FLIP actual=\(flippedActual) expected=\(flippedExpected)")
+        XCTAssertEqual(flippedActual.a, flippedExpected.a, accuracy: 0.01, "镜像 a 与导出口径一致")
+        XCTAssertEqual(flippedActual.b, flippedExpected.b, accuracy: 0.01, "镜像 b 与导出口径一致")
+        XCTAssertEqual(flippedActual.c, flippedExpected.c, accuracy: 0.01, "镜像 c 与导出口径一致")
+        XCTAssertEqual(flippedActual.d, flippedExpected.d, accuracy: 0.01, "镜像 d 与导出口径一致")
+        XCTAssertLessThan(flippedActual.a, 0, "a 符号翻转（镜像生效）")
+        XCTAssertGreaterThan(flippedActual.d, 0, "d 保持正向")
     }
 
     /// Task 15 合成窗快照：4s 夹具在 2s 处分割、右半段（[2,4)）倒放，播放头停在 3s
