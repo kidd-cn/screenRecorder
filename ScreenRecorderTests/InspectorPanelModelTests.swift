@@ -873,6 +873,48 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertEqual(ZoomEditorModel.musicStartOffset(playhead: 5, musicDuration: .infinity), 0)
     }
 
+    /// round 3 D：录制配乐随播放时钟同步——起播/音量、拖时间线重定位、暂停/恢复、停止释放。
+    @MainActor
+    func testVoiceoverMusicFollowsSeekPauseAndStop() async throws {
+        let (model, _) = try await makeModel()
+        let audioURL = model.item.url.deletingLastPathComponent()
+            .appendingPathComponent("配乐同步夹具.caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+        let file = try AVAudioFile(forWriting: audioURL, settings: format.settings)
+        let frameCount = AVAudioFrameCount(44100 * 3) // 3s
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        silence.frameLength = frameCount
+        try file.write(from: silence)
+        model.backgroundMusic = EditMusicTrack(
+            bookmark: try audioURL.bookmarkData(),
+            name: audioURL.lastPathComponent, volume: 0.4)
+
+        model.startVoiceoverMusicPlayback()
+        let player = try XCTUnwrap(model.voiceoverMusicPlayerForTesting, "配乐播放器已创建")
+        XCTAssertTrue(player.isPlaying, "起播")
+        XCTAssertEqual(player.volume, 0.4, accuracy: 0.01, "音量取配乐音量")
+        XCTAssertEqual(player.currentTime,
+                       ZoomEditorModel.musicStartOffset(playhead: model.playhead,
+                                                        musicDuration: player.duration),
+                       accuracy: 0.05, "起播入点对齐播放头")
+
+        model.seek(to: 1.0) // 拖时间线 → 按新播放头重定位（保持播放）
+        XCTAssertTrue(player.isPlaying, "seek 不改变播放状态")
+        XCTAssertEqual(player.currentTime, 1.0, accuracy: 0.1, "seek 后配乐落到对应入点")
+
+        model.pauseVoiceoverMusic() // 播放暂停 / 进入合成窗
+        XCTAssertFalse(player.isPlaying)
+        model.seek(to: 2.0) // 暂停态拖时间线：只重定位，不得自行起播
+        XCTAssertFalse(player.isPlaying, "暂停态 seek 不恢复播放")
+        XCTAssertEqual(player.currentTime, 2.0, accuracy: 0.1)
+        model.resumeVoiceoverMusic()
+        XCTAssertTrue(player.isPlaying, "恢复播放")
+        XCTAssertEqual(player.currentTime, 2.0, accuracy: 0.2, "恢复时按播放头续播")
+
+        model.stopVoiceoverMusicPlayback()
+        XCTAssertNil(model.voiceoverMusicPlayerForTesting, "停止录制/关窗释放播放器")
+    }
+
     // MARK: 配音落库（Task 17：模型缝——三字段携带 + 起点收口）
 
     /// 落库缝三字段携带：文件名 / 音量 / 起点都写进文档，且经 `clipsDocument` 回读仍在

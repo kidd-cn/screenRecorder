@@ -374,6 +374,8 @@ final class ZoomEditorModel: ObservableObject {
     private var voiceoverMusicPlayer: AVAudioPlayer?
     /// 录制期间配乐 URL 的 security-scoped 访问释放闭包（`resolveMusicAccess()` 返回）。
     private var voiceoverMusicAccessStop: (() -> Void)?
+    /// 录制配乐播放器（只读测试缝：验证暂停/重定位/停止接线，播放本体仍需真机）。
+    var voiceoverMusicPlayerForTesting: AVAudioPlayer? { voiceoverMusicPlayer }
     /// 音量关键帧（成品时间轴；空 = 自动首尾淡入淡出；批次 4c-2）。
     @Published private(set) var keyframes: [EditKeyframe] = []
     /// 接缝转场（键 = 接缝下标；批次 4c-2）。
@@ -629,6 +631,7 @@ final class ZoomEditorModel: ObservableObject {
             pendingSeekSource = nil
         }
         playhead = clamped
+        repositionVoiceoverMusic() // 拖时间线时配乐跟随落位（round 3 D）
         guard isPlaying else { return }
         // 播放中拖到合成窗内 → 立即由合成时钟从落点接管；从合成窗拖到普通段 → 恢复播放
         //（此前播放器处于合成窗的暂停态，不恢复就会停住）。
@@ -799,7 +802,8 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 配音录制开始 → 起播配乐（无配乐 / 书签解析失败 → 无操作）。复用既有播放起停时机：
     /// `startVoiceoverRecording` 起播后调用、`stopVoiceoverRecording` 停止。
-    private func startVoiceoverMusicPlayback() {
+    // internal（而非 private）：配音配乐播放的最小测试缝（录音本体需麦克风权限，测试不可达）。
+    func startVoiceoverMusicPlayback() {
         stopVoiceoverMusicPlayback()
         guard let music = backgroundMusic, let access = resolveMusicAccess() else { return }
         do {
@@ -818,11 +822,30 @@ final class ZoomEditorModel: ObservableObject {
     }
 
     /// 停止配乐播放并释放 security-scoped 访问（停止录制 / 关窗 / 移除配乐时调用）。
-    private func stopVoiceoverMusicPlayback() {
+    func stopVoiceoverMusicPlayback() {
         voiceoverMusicPlayer?.stop()
         voiceoverMusicPlayer = nil
         voiceoverMusicAccessStop?()
         voiceoverMusicAccessStop = nil
+    }
+
+    /// 配乐按当前播放头重定位（保持当前音量与播放/暂停状态）。仅录制期间有播放器。
+    /// 规格 B8 / round 3 D：暂停、拖时间线、合成窗静音期间配乐必须与成片时间线一致。
+    func repositionVoiceoverMusic() {
+        guard let player = voiceoverMusicPlayer else { return }
+        player.currentTime = Self.musicStartOffset(playhead: playhead, musicDuration: player.duration)
+    }
+
+    /// 暂停录制配乐（播放暂停 / 进入合成窗——导出对这些窗口静音）。
+    func pauseVoiceoverMusic() {
+        voiceoverMusicPlayer?.pause()
+    }
+
+    /// 恢复录制配乐：先按当前播放头重定位再播（暂停期间播放头可能已移动）。
+    func resumeVoiceoverMusic() {
+        guard let player = voiceoverMusicPlayer else { return }
+        player.currentTime = Self.musicStartOffset(playhead: playhead, musicDuration: player.duration)
+        player.play()
     }
 
     // MARK: 配音（Task 11：录制跟随播放头——Ruling L；安全替换归录制器——Ruling N）
@@ -1877,6 +1900,7 @@ final class ZoomEditorModel: ObservableObject {
             appliedPreviewRate = 1 // play() 本身即 1×
             player.play()
             applyPreviewRate(for: playhead)
+            resumeVoiceoverMusic() // 录制配乐从当前播放头续播（round 3 D）
         }
         startPlaybackTicker()
     }
@@ -1890,6 +1914,7 @@ final class ZoomEditorModel: ObservableObject {
             seekPlayer(toSource: source)
         }
         player.pause()
+        pauseVoiceoverMusic() // 录制配乐随播放暂停（round 3 D）
         resetPreviewRateState()
         playerPausedTickCount = 0
         isPlaying = false
@@ -1958,6 +1983,7 @@ final class ZoomEditorModel: ObservableObject {
             if playerPausedTickCount >= 2 {
                 playerPausedTickCount = 0
                 isPlaying = false
+                pauseVoiceoverMusic() // 原生暂停同款（round 3 D）
                 stopPlaybackTicker()
                 resetPreviewRateState()
                 return
@@ -2081,6 +2107,7 @@ final class ZoomEditorModel: ObservableObject {
     private func enterSynthWindow(_ window: (start: TimeInterval, end: TimeInterval, reversed: Bool),
                                   nowWall: TimeInterval) {
         playerPausedTickCount = 0 // 进合成窗：播放器主动暂停，去抖计数作废
+        pauseVoiceoverMusic()     // 导出对合成窗静音：录制配乐同步暂停（round 3 D）
         synthWindow = window
         // 锚点取当前播放头：穿越进入时调用方已把它钉到窗起点；窗内起播则从落点续推。
         synthClock = SynthPlaybackClock(anchorWall: nowWall, anchorOutput: playhead)
@@ -2131,6 +2158,7 @@ final class ZoomEditorModel: ObservableObject {
         seekPlayer(toSource: source) // 落定前 ticker 不读旧暂停位置（防重入合成窗）
         appliedPreviewRate = 1
         player.play()
+        resumeVoiceoverMusic() // 窗尾恢复播放：配乐按新播放头续播（round 3 D）
         // 窗尾后第一段的目标速率（边界用极小 ε 归到下一段，避免映射 `<=` 把窗尾归前段）。
         applyPreviewRate(for: min(window.end + 1e-6, max(outputDuration, window.end)))
     }
