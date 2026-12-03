@@ -304,6 +304,11 @@ final class ZoomEditorModel: ObservableObject {
     /// 部署目标 13.0 → 用 Timer。播放期间**唯一**写 `playhead` 的地方（关键帧动画 30Hz
     /// 平滑，替代前 0.25s 观察器的 4Hz 顿挫）。
     private var playbackTicker: Timer?
+    /// 连续观察到播放器 `.paused` 的拍数（原生暂停去抖）：连续 2 拍才接受为用户暂停。
+    /// `play()` 到真正开播之间可能有一拍 `.paused`，单拍判定会把刚起播的播放停掉；
+    /// 2 拍 ≈ 66ms，用户感知不到。seek（`pendingSeekSource != nil`）、进入合成窗、
+    /// 起播/停播时清零。
+    private var playerPausedTickCount = 0
     /// 已写入播放器的预览速率（Task 16）：避免每拍重复赋 `player.rate`；暂停时只清缓存
     /// 不写 `rate`（对暂停的 AVPlayer 赋 1 会重新起播）。
     private var appliedPreviewRate: Float = 1
@@ -613,6 +618,7 @@ final class ZoomEditorModel: ObservableObject {
         // 用户改落位 → 既有合成窗锚点作废（否则合成分支会用旧墙钟把播放头盖回去）；
         // 窗尾恢复闸也一并作废（评审 M2：来源未追上期间 seek 会被 ticker 钳回窗尾）。
         let wasInSynthWindow = synthWindow != nil
+        playerPausedTickCount = 0 // 用户落位：清原生暂停去抖
         synthExitResumePlayhead = nil
         synthExitResumeSource = nil
         if wasInSynthWindow { resetSynthPlaybackState() }
@@ -1863,6 +1869,7 @@ final class ZoomEditorModel: ObservableObject {
     /// 起播：合成窗内直接进入虚拟时钟（播放器保持暂停），否则正常起播；统一挂 ticker。
     private func beginPlayback() {
         isPlaying = true
+        playerPausedTickCount = 0 // 起播：清原生暂停去抖
         let now = ProcessInfo.processInfo.systemUptime
         if let window = SynthPlaybackClock.window(containing: playhead, document: clipsDocument) {
             enterSynthWindow(window, nowWall: now)
@@ -1884,6 +1891,7 @@ final class ZoomEditorModel: ObservableObject {
         }
         player.pause()
         resetPreviewRateState()
+        playerPausedTickCount = 0
         isPlaying = false
         stopPlaybackTicker()
         resetSynthPlaybackState()
@@ -1929,23 +1937,36 @@ final class ZoomEditorModel: ObservableObject {
             return
         }
 
-        // 原生传输控件暂停（`AVPlayerView` 悬浮键 / 原生拖动，不经过 `endPlayback`）：
-        // 一拍内接受，停表并清速率缓存。必须放在合成窗分支之后——合成窗内播放器是我
-        // 们主动 `pause()` 的，不能当成用户暂停（那会中断定格/倒放虚拟时钟）。
-        if player.timeControlStatus == .paused {
-            isPlaying = false
-            stopPlaybackTicker()
-            resetPreviewRateState()
-            return
-        }
-
         // 模型发起的 seek 尚未落定：本拍不读播放器位置（旧位置会把播放头拉回、
-        // 甚至重新映回刚退出的合成窗）。落定后自然恢复。
+        // 甚至重新映回刚退出的合成窗），也**不得**据此判原生暂停——`togglePlay()`
+        // 先 `settlePlayhead()` → seek 再 `play()`，seek 在飞时播放器可能是 `.paused`，
+        // 单拍判定会让用户刚按的播放立刻自己停掉（评审复跑实锤）。落定后自然恢复。
+        // 必须放在 `.paused` 判定之前（或等价地在判定条件里加 `pendingSeekSource == nil`）。
         if pendingSeekSource != nil {
+            playerPausedTickCount = 0
             followPlayheadIfNeeded()
             checkVoiceoverAutoStop()
             return
         }
+
+        // 原生传输控件暂停（`AVPlayerView` 悬浮键 / 原生拖动，不经过 `endPlayback`）：
+        // **两拍去抖**才接受（见 `playerPausedTickCount`；`play()` 到真正开播之间偶发
+        // 一拍 `.paused`），停表并清速率缓存。必须放在合成窗分支之后——合成窗内播放器
+        // 是我们主动 `pause()` 的，不能当成用户暂停（那会中断定格/倒放虚拟时钟）。
+        if player.timeControlStatus == .paused {
+            playerPausedTickCount += 1
+            if playerPausedTickCount >= 2 {
+                playerPausedTickCount = 0
+                isPlaying = false
+                stopPlaybackTicker()
+                resetPreviewRateState()
+                return
+            }
+            followPlayheadIfNeeded()
+            checkVoiceoverAutoStop()
+            return
+        }
+        playerPausedTickCount = 0
 
         // 普通播放：源时间 → 成品播放头（Task 15 缺陷修复——此前把源时间直赋播放头，
         // 有剪切点/变速/倒放时播放头跑偏并可能超出成片时长）。
@@ -2059,6 +2080,7 @@ final class ZoomEditorModel: ObservableObject {
 
     private func enterSynthWindow(_ window: (start: TimeInterval, end: TimeInterval, reversed: Bool),
                                   nowWall: TimeInterval) {
+        playerPausedTickCount = 0 // 进合成窗：播放器主动暂停，去抖计数作废
         synthWindow = window
         // 锚点取当前播放头：穿越进入时调用方已把它钉到窗起点；窗内起播则从落点续推。
         synthClock = SynthPlaybackClock(anchorWall: nowWall, anchorOutput: playhead)

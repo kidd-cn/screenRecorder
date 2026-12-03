@@ -617,12 +617,12 @@ final class InspectorPanelModelTests: XCTestCase {
         model.togglePlay()
     }
 
-    /// 原生传输控件暂停（直接 `player.pause()`，不经过 `endPlayback`）：ticker 必须在
-    /// 下一拍接受暂停并停表，且**不得**把 `player.rate` 写回非 0（那会重新起播）。
-    /// 手动调一拍 `playbackTick()`（内部测试缝）而不是靠 Timer/0.25s 观察器赛跑——
-    /// 观察器先到会掩盖缺陷，手动一拍才是确定性的「下一拍」。
+    /// 原生传输控件暂停（直接 `player.pause()`，不经过 `endPlayback`）：ticker 连续
+    /// **两拍**观察到 `.paused` 才接受暂停并停表（一拍去抖：`play()` 到真正开播之间可能
+    /// 偶发一拍 `.paused`），且**不得**把 `player.rate` 写回非 0（那会重新起播）。
+    /// 手动调 `playbackTick()`（内部测试缝）而不是靠 Timer/0.25s 观察器赛跑。
     @MainActor
-    func testNativePauseIsAcceptedWithinOneTickAndRateNotRewritten() async throws {
+    func testNativePauseIsAcceptedAfterTwoTicksAndRateNotRewritten() async throws {
         let (model, _) = try await makeModel()
         model.togglePlay()
         XCTAssertTrue(model.isPlaying)
@@ -635,10 +635,67 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertGreaterThan(model.player.rate, 0, "播放器确实在播（rate > 0）")
         model.player.pause() // 模拟 AVPlayerView 悬浮控件暂停
         XCTAssertEqual(model.player.rate, 0, accuracy: 1e-9, "原生暂停后 rate = 0")
-        model.playbackTick() // 确定性的「暂停后下一拍」
-        XCTAssertFalse(model.isPlaying, "一拍 tick 内接受原生暂停（不依赖 0.25s 观察器）")
+        // `timeControlStatus` 的 `.paused` 转换是异步的（rate 已 0 但状态可能仍 playing）：
+        // 等它落定；生产 30Hz timer 在此期间也可能贡献一拍去抖计数，故只断言最终效果。
+        var pausedObserved = false
+        for _ in 0..<100 {
+            if model.player.timeControlStatus == .paused { pausedObserved = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(pausedObserved, "播放器进入 paused")
+        // 连续拍（timer 与手动拍共同）观察到 .paused → 接受暂停、停表；允许起播 seek
+        // 尚未落定时先有几拍早退（pending 闸），最多等 ~2s。
+        for _ in 0..<200 {
+            model.playbackTick()
+            if !model.isPlaying { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.isPlaying, "连续两拍 .paused 接受原生暂停（不依赖 0.25s 观察器）")
         XCTAssertEqual(model.player.rate, 0, accuracy: 1e-9,
                        "ticker 不得把已暂停播放器的 rate 写回（否则暂停被抢回）")
+    }
+
+    /// 控制者复跑复现的根因（确定性钉）：模型自己的 seek 还在飞时，播放器可能短暂
+    /// `.paused`——ticker 不得把它当成用户原生暂停。此处先在暂停态发起模型 seek
+    /// （`pendingSeekSource` 同步置位、完成回调异步），随后同一轮同步连拍两拍：
+    /// 有 pending 前置 → 两拍均早退、`isPlaying` 保持；移除前置则两拍 `.paused`
+    /// 触发去抖接受、`isPlaying` 被错误置 false。pending 落定后仍必须能接受原生暂停。
+    @MainActor
+    func testModelSeekInFlightIsNotMistakenForNativePause() async throws {
+        let (model, _) = try await makeModel()
+        model.togglePlay()
+        defer { if model.isPlaying { model.togglePlay() } }
+        var started = false
+        for _ in 0..<200 {
+            if model.player.timeControlStatus != .paused || model.player.rate > 0 {
+                started = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(started, "播放器开播")
+        model.player.pause() // 原生暂停
+        var pausedObserved = false
+        for _ in 0..<100 {
+            if model.player.timeControlStatus == .paused { pausedObserved = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(pausedObserved)
+        XCTAssertTrue(model.isPlaying, "模型尚未接受暂停（ticker 尚未连拍）")
+
+        model.seek(to: 0.5) // 模型 seek：pendingSeekSource 同步置位，播放器仍 paused
+        model.playbackTick() // 同一轮同步两拍：seek 在飞时都不得计原生暂停
+        model.playbackTick()
+        XCTAssertTrue(model.isPlaying, "seek 在飞期间的 .paused 不得被当成原生暂停（否则按播放会自己停）")
+
+        // pending 落定后，原生暂停仍应在连续拍内被接受（证明不是永远不停）。
+        var accepted = false
+        for _ in 0..<200 {
+            model.playbackTick()
+            if !model.isPlaying { accepted = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(accepted, "seek 落定后仍接受原生暂停")
     }
 
     // MARK: 合成窗播放端到端（评审 I4：真实 AVPlayer + 手动 ticker 接线）
@@ -674,6 +731,17 @@ final class InspectorPanelModelTests: XCTestCase {
         model.seek(to: 0.8)
         model.togglePlay()
         defer { if model.isPlaying { model.togglePlay() } }
+        // 先等播放器真正开播再手动拍 tick（起播瞬态的 `.paused` 不应被手动拍加速计数）。
+        var playerStarted = false
+        for _ in 0..<200 {
+            if model.player.timeControlStatus != .paused || model.player.rate > 0 {
+                playerStarted = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(playerStarted, "播放器开播")
+        XCTAssertTrue(model.isPlaying, "起播后模型仍在播")
 
         // 进入：轮询 tick 直至播放头落在定格窗内（进入时被钉到窗首 1.0）
         var entered = false
@@ -739,12 +807,36 @@ final class InspectorPanelModelTests: XCTestCase {
         let document = model.clipsDocument
         XCTAssertEqual(document.clips[1].frozenDuration, 0.5)
         model.seek(to: 0.5)
-        try await Task.sleep(for: .milliseconds(120)) // 模型 seek 落定（pending 闸解除）
+        // 等模型 seek 落定（当前源位置到 0.5）——固定睡眠随机器负载漂移（控制者复跑打回）。
+        var seekLanded = false
+        for _ in 0..<200 {
+            if abs(model.player.currentTime().seconds - 0.5) < 0.1 { seekLanded = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(seekLanded, "起播前 seek 已落定（pending 闸解除）")
         model.togglePlay()
         defer { if model.isPlaying { model.togglePlay() } }
-        try await Task.sleep(for: .milliseconds(80))
-        model.playbackTick() // 建立 lastPlaybackSourceTime（≈0.5）
-        XCTAssertTrue(model.isPlaying)
+        // 起播可能在 seek 在飞/播放器尚未开播时短暂 `.paused`——轮询到真正开始播放
+        // （最多 ~2s），不要用固定睡眠。
+        var started = false
+        for _ in 0..<200 {
+            if model.player.timeControlStatus != .paused || model.player.rate > 0 {
+                started = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(started, "播放器真正开播（非 paused / rate > 0）")
+        XCTAssertTrue(model.isPlaying, "起播后模型仍在播（seek 在飞不得被当成原生暂停）")
+        // 起播 seek 落定后 tick 才会写 lastPlaybackSourceTime（pending 期间早退）。轮询到
+        // 播放头真正开始推进，确保「原生拖动」有上一拍源时间基准（否则跳变判定不成立）。
+        var advancing = false
+        for _ in 0..<200 {
+            model.playbackTick()
+            if model.playhead > 0.5 + 0.02 { advancing = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(advancing, "播放头已开始推进（lastPlaybackSourceTime 已建立）")
 
         // 原生拖动：直接 seek 播放器到源 2.0（成品 1.5+(2−1)=2.5），不经过模型 seek。
         model.player.seek(to: CMTime(seconds: 2.0, preferredTimescale: 600),
