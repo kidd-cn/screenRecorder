@@ -312,6 +312,43 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(moved.keyframes.first).outputTime, 3.5, accuracy: 1e-9)
     }
 
+    /// C：同一冻结点被**两次**部分删除后，按真实成品波纹逐窗映射（不再用首/尾区间从
+    /// 前后时长反推）：存活帧不被错锚到别的同名定格段，删除窗内帧丢弃。
+    func testFrozenKeyframesSurviveTwoPartialDeletions() throws {
+        // A[0,1) + frozen@1 3s（输出 1..4）+ B[1,2)（输出 4..5）
+        let base = EditDocument(clips: [
+            EditClip(sourceStart: 0, sourceEnd: 1),
+            EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 3),
+            EditClip(sourceStart: 1, sourceEnd: 2),
+        ], zoomSegments: [], keyframes: [
+            EditKeyframe(outputTime: 0.5, volume: 0.1),
+            EditKeyframe(outputTime: 1.2, volume: 0.2),
+            EditKeyframe(outputTime: 2.2, volume: 0.3),
+            EditKeyframe(outputTime: 3.1, volume: 0.4),
+            EditKeyframe(outputTime: 3.6, volume: 0.5),
+        ])
+        XCTAssertEqual(base.outputDuration, 5, accuracy: 1e-9)
+
+        // 第一次：定格内删 [1.5,2) → 0.5s + 2s；窗右按实际缩短量 −0.5
+        let once = base.removingOutputRange(lower: 1.5, upper: 2.0)
+        XCTAssertEqual(once.outputDuration, 4.5, accuracy: 1e-9)
+        XCTAssertEqual(once.keyframes.count, 5)
+        for (actual, expected) in zip(once.keyframes.map(\.outputTime),
+                                      [0.5, 1.2, 1.7, 2.6, 3.1]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-9, "第一次部分删除映射")
+        }
+
+        // 第二次：后段定格内再删 [2.5,3) → 三段留存；@1.7 在窗左不得被错锚回前面定格段。
+        let twice = once.removingOutputRange(lower: 2.5, upper: 3.0)
+        XCTAssertEqual(twice.outputDuration, 4.0, accuracy: 1e-9)
+        XCTAssertEqual(twice.keyframes.count, 4)
+        for (actual, expected) in zip(twice.keyframes.map(\.outputTime),
+                                      [0.5, 1.2, 1.7, 2.6]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-9,
+                           "@2.6 在第二次删除窗内 → 丢；@1.7 留原位（旧首/尾推断会错锚到 1.2）")
+        }
+    }
+
     /// movingSeam 定格段守卫（Task 5 派单）：seam 两侧任一 clip 是 frozen 段 → nil
     ///（定格时长不经接缝拖拽改，归时长面板）。
     func testMovingSeamAdjacentFrozenRejected() {

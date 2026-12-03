@@ -599,21 +599,6 @@ struct EditDocument: Codable, Equatable {
         return nil
     }
 
-    /// 本文档中冻结点（sourceStart）相同的定格段输出范围（按时间线顺序）。定格帧重锚用
-    /// （同一冻结点删中段后会拆成前/后两段）。
-    private func frozenClipRanges(sourceStart: TimeInterval) -> [(start: TimeInterval, duration: TimeInterval)] {
-        var ranges: [(start: TimeInterval, duration: TimeInterval)] = []
-        var outputCursor: TimeInterval = 0
-        for clip in clips {
-            let span = clip.displayDuration
-            if clip.frozenDuration != nil, abs(clip.sourceStart - sourceStart) < 1e-6 {
-                ranges.append((outputCursor, span))
-            }
-            outputCursor += span
-        }
-        return ranges
-    }
-
     /// 需静音的成品区间（02.png 复刻）：定格 ∪ 倒放各段的输出区间（升序、相邻不合并；
     /// 音频渲染按窗口置零）。纯函数。
     func mutedOutputWindows() -> [(start: TimeInterval, end: TimeInterval)] {
@@ -758,7 +743,15 @@ struct EditDocument: Codable, Equatable {
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transform: transform, adjust: adjust,
             blendMode: blendMode, voiceover: voiceover))
-        document.keyframes = Self.reanchoredKeyframes(keyframes, from: self, to: document)
+        // 定格段帧的成品时间波纹：窗内删除、右侧按**实际**缩短量左移（C）。
+        let actualShift = outputDuration - document.outputDuration
+        document.keyframes = Self.reanchoredKeyframes(
+            keyframes, from: self, to: document,
+            frozenOutputRemap: { t in
+                if t < lo { return t }
+                if t > hi { return t - actualShift }
+                return nil
+            })
         // 转场随波纹删除重定位：与删除区间相交的窗口丢弃；其余接缝按新边界重算下标
         var repositioned: [Int: EditTransition] = [:]
         let oldBoundaries = seamBoundaries(of: clips)
@@ -808,59 +801,55 @@ struct EditDocument: Codable, Equatable {
         Self.shiftedKeyframes(keyframes, after: anchor, by: delta)
     }
 
-    /// 内容锚定重映射（波纹统一核心，2026-11-22 评审 C2）：每帧取**旧文档**
-    /// `sourceTime(forOutputTime:)` 的源时间，再用**新文档** `outputTime(forSourceTime:)`
-    /// 求新位置；源时间在新文档中已不可见（被删/被裁）→ 丢弃。这消除了「按被裁窗长/
-    /// 经验 Δ 平移」在两类场景上的错位：等速相接内缝移动（⌘B 分割后画面逐帧不变，却
-    /// 丢帧并随来回拖动持续左漂）与部分覆盖定格段（输出缩短量 ≠ 选区长度）。
-    /// - **定格段帧**：源时间是常量，`outputTime(forSourceTime:)` 无法寻址定格段（零长
-    ///   源区间不认领任何源）→ 按「片段内偏移」重锚到新文档中同一冻结点（同 sourceStart）
-    ///   的前/后定格段：前段偏移不变、后段左移删除量；落在被删静帧窗口上的帧丢弃。
+    /// 内容锚定重映射（波纹统一核心，2026-11-22 评审 C2；round 3 修 A/B/C）：每帧取
+    /// **旧文档** `sourceTime(forOutputTime:)` 的源时间，再用**新文档**
+    /// `outputTime(forSourceTime:)` 求新位置；源内容在新文档中已不可见（被删/被裁）→
+    /// 丢弃。这消除了「按被裁窗长/经验 Δ 平移」的错位：等速相接内缝移动（⌘B 分割后
+    /// 画面逐帧不变）、部分覆盖定格段、以及倒放段前的内容编辑。
     /// - **倒放段帧**（round 3 A）：同样走内容锚定。唯一特判是段首（源恰为 `sourceEnd`，
     ///   而 `outputTime(forSourceTime:)` 用半开 `s < sourceEnd` 不认领）——把边界源钳到
-    ///   `sourceEnd.nextDown` 再映射（误差仅 1 ulp）。此前「保持原位」会让倒放段前的
-    ///   删除/插入/裁剪/接缝移动后，帧停原位、控制的内容却已改变。
-    /// - **成品末尾帧**（round 3 B）：`frame.t == 旧 outputDuration` → 新 outputDuration
-    ///   （时间线双击/拖动可把帧钳在这里；此前反查失败会被静默丢弃）。
+    ///   `sourceEnd.nextDown` 再映射（误差仅 1 ulp）。此前「保持原位」会在倒放段前删除/
+    ///   插入/裁剪后让帧停原位、控制的内容已变。
+    /// - **成品末尾帧**（round 3 B）：`frame.t == 旧 outputDuration` → 新 outputDuration。
+    ///   双击/拖动会把帧钳在 `outputDuration`，半开源区间反查会失败，此前四类操作都会
+    ///   把它静默丢掉（可达）。
+    /// - **定格段帧**（round 3 C）：源时间是常量，`outputTime(forSourceTime:)` 无法寻址
+    ///   定格段 → 由调用方传入 `frozenOutputRemap`（该操作对**成品时间**的真实波纹映射：
+    ///   窗内 → nil、右侧按实际位移、左侧不变）。多次部分删除时逐窗精确，不再用
+    ///   first/last 区间从前后时长反推（两次删除后推断会失真）。
     /// 空/异常帧经 `EditKeyframe.validate` 收口（排序/去重/钳制）。纯函数。
-    static func reanchoredKeyframes(_ keyframes: [EditKeyframe],
-                                    from old: EditDocument, to new: EditDocument) -> [EditKeyframe] {
+    static func reanchoredKeyframes(
+        _ keyframes: [EditKeyframe], from old: EditDocument, to new: EditDocument,
+        frozenOutputRemap: ((TimeInterval) -> TimeInterval?)? = nil
+    ) -> [EditKeyframe] {
         let newDuration = new.outputDuration
         let remapped = keyframes.compactMap { frame -> EditKeyframe? in
-            // 旧成品末尾（含 validate 不钳上界的越界帧）→ 新成品末尾（round 3 B）。
-            // 双击/拖动会把帧钳在 outputDuration，半开源区间反查会失败——此前四类
-            // 波纹操作都会把它静默丢掉。
+            // 旧成品末尾（含 validate 不钳上界的越界帧）→ 新成品末尾（B）
             if frame.outputTime >= old.outputDuration - 1e-9 {
                 var kept = frame
                 kept.outputTime = newDuration
                 return kept
             }
             guard let owner = old.outputOwner(frame.outputTime) else {
-                // 旧成品时长之外的帧（validate 不钳上界）→ 原位置钳到新时长
+                // 理论上不会到此（非末尾的旧成品时间必有 owner）；防御性钳制
                 var kept = frame
-                kept.outputTime = min(kept.outputTime, newDuration)
+                kept.outputTime = min(frame.outputTime, newDuration)
                 return kept
             }
             if owner.clip.frozenDuration != nil {
-                let offset = frame.outputTime - owner.outputStart
-                let oldDuration = owner.clip.displayDuration
-                let kept = new.frozenClipRanges(sourceStart: owner.clip.sourceStart)
-                guard let first = kept.first, let last = kept.last else { return nil }
-                if offset < first.duration {
-                    var reanchored = frame
-                    reanchored.outputTime = first.start + offset
-                    return reanchored
+                guard let remap = frozenOutputRemap else {
+                    var kept = frame
+                    kept.outputTime = min(frame.outputTime, newDuration)
+                    return kept
                 }
-                if offset >= oldDuration - last.duration {
-                    var reanchored = frame
-                    reanchored.outputTime = last.start + (offset - (oldDuration - last.duration))
-                    return reanchored
-                }
-                return nil // 落在被删掉的静帧窗口
+                guard let mapped = remap(frame.outputTime) else { return nil }
+                var kept = frame
+                kept.outputTime = min(max(mapped, 0), newDuration)
+                return kept
             }
             guard let source = old.sourceTime(forOutputTime: frame.outputTime) else { return nil }
             // 半开源区间边界：帧在正向段输出终点 / 倒放段输出起点 → source == sourceEnd，
-            // `outputTime(forSourceTime:)` 不认领该值 → nextDown 落回本段再映射（A）。
+            // `outputTime(forSourceTime:)` 不认领该值 → nextDown 落回本段再映射。
             var anchor = source
             if source >= owner.clip.sourceEnd, owner.clip.sourceEnd > owner.clip.sourceStart {
                 anchor = owner.clip.sourceEnd.nextDown
@@ -880,6 +869,7 @@ struct EditDocument: Codable, Equatable {
     /// 下标 ≥ index → +1（validate 收口越界）。纯函数。
     func insertingClip(_ clip: EditClip, at index: Int) -> EditDocument {
         let clamped = max(0, min(index, clips.count))
+        let insertionOutput = clips.prefix(clamped).reduce(0) { $0 + $1.displayDuration }
         var newClips = clips
         newClips.insert(clip, at: clamped)
         let reindexed = Dictionary(uniqueKeysWithValues: transitions.map { seam, transition in
@@ -890,7 +880,11 @@ struct EditDocument: Codable, Equatable {
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transitions: reindexed, transform: transform, adjust: adjust,
             blendMode: blendMode, voiceover: voiceover))
-        document.keyframes = Self.reanchoredKeyframes(keyframes, from: self, to: document)
+        // 定格段帧：插入点右侧按实际新增时长右移（插入被 validate 丢弃时实际增量为 0）。
+        let actualGrowth = document.outputDuration - outputDuration
+        document.keyframes = Self.reanchoredKeyframes(
+            keyframes, from: self, to: document,
+            frozenOutputRemap: { t in t >= insertionOutput ? t + actualGrowth : t })
         return document
     }
 
@@ -903,6 +897,23 @@ struct EditDocument: Codable, Equatable {
         guard clips.indices.contains(index), clips[index].frozenDuration == nil else { return self }
         var newClips = clips
         let old = newClips[index]
+        let outStart = clips.prefix(index).reduce(0) { $0 + $1.displayDuration }
+        let oldDuration = old.displayDuration
+        let headCut = max(newStart - old.sourceStart, 0) / old.speed
+        let tailCut = max(old.sourceEnd - newEnd, 0) / old.speed
+        // 被裁输出窗（倒放段镜像：头裁窗在输出尾、尾裁窗在输出头）——定格段帧的
+        // 成品时间映射用（C：逐窗精确，不从前后的时长反推）。
+        var windows: [(lower: TimeInterval, upper: TimeInterval)] = []
+        if headCut > 1e-9 {
+            windows.append(old.reversed
+                ? (outStart + oldDuration - headCut, outStart + oldDuration)
+                : (outStart, outStart + headCut))
+        }
+        if tailCut > 1e-9 {
+            windows.append(old.reversed
+                ? (outStart, outStart + tailCut)
+                : (outStart + oldDuration - tailCut, outStart + oldDuration))
+        }
         newClips[index] = EditClip(sourceStart: newStart, sourceEnd: newEnd, speed: old.speed,
                                    frozenDuration: old.frozenDuration, reversed: old.reversed)
         var document = EditDocument.validate(EditDocument(
@@ -910,7 +921,18 @@ struct EditDocument: Codable, Equatable {
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transitions: transitions, transform: transform, adjust: adjust,
             blendMode: blendMode, voiceover: voiceover))
-        document.keyframes = Self.reanchoredKeyframes(keyframes, from: self, to: document)
+        let sortedWindows = windows.sorted { $0.lower > $1.lower }
+        document.keyframes = Self.reanchoredKeyframes(
+            keyframes, from: self, to: document,
+            frozenOutputRemap: { t in
+                var x = t
+                for window in sortedWindows {
+                    if x < window.lower { continue }
+                    if x < window.upper { return nil }
+                    x -= (window.upper - window.lower)
+                }
+                return x
+            })
         return document
     }
 
@@ -1119,6 +1141,16 @@ struct EditDocument: Codable, Equatable {
     func movingSeam(at seamIndex: Int, toSourceTime s: TimeInterval) -> EditDocument? {
         guard s.isFinite, s >= 0 else { return nil }
         var clips = self.clips
+        // 旧成品轴上的接缝边界（定格段帧的成品时间波纹基准：边界左侧不变、右侧按
+        // 总时长变化平移；接缝移动否决相邻定格段，故不存在窗内定格帧）。
+        let seamBoundary: TimeInterval
+        if seamIndex == 0 {
+            seamBoundary = 0
+        } else if seamIndex >= self.clips.count {
+            seamBoundary = outputDuration
+        } else {
+            seamBoundary = self.clips.prefix(seamIndex).reduce(0) { $0 + $1.displayDuration }
+        }
         switch seamIndex {
         case 0:
             guard let first = clips.first, first.frozenDuration == nil else { return nil }
@@ -1149,7 +1181,10 @@ struct EditDocument: Codable, Equatable {
                                                           keyframes: [], transitions: transitions,
                                                           transform: transform, adjust: adjust,
                                                           blendMode: blendMode, voiceover: voiceover))
-        document.keyframes = Self.reanchoredKeyframes(keyframes, from: self, to: document)
+        let delta = document.outputDuration - outputDuration
+        document.keyframes = Self.reanchoredKeyframes(
+            keyframes, from: self, to: document,
+            frozenOutputRemap: { t in t >= seamBoundary ? t + delta : t })
         return document
     }
 
