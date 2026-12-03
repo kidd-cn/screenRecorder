@@ -6,6 +6,18 @@ import XCTest
 /// 播放头钳制。旧版这些常量埋在 SwiftUI 视图里（DragGesture 坐标换算），
 /// 迁移到 AppKit 后在此钉死。
 final class ZoomTimelineGeometryTests: XCTestCase {
+    /// 评审 I2：音频车道绘制/命中只取 `volume != nil` 的帧；纯变换帧排除且保留原数组下标。
+    func testAudioLaneKeyframeEntriesExcludeTransformOnlyFrames() {
+        let scaleOnly = EditKeyframe(outputTime: 1, scale: 1.5)
+        let volume = EditKeyframe(outputTime: 2, volume: 0.4)
+        let rotationOnly = EditKeyframe(outputTime: 3, rotationDegrees: 90)
+        let entries = ZoomTimelineCanvas.volumeKeyframeEntries([scaleOnly, volume, rotationOnly])
+        XCTAssertEqual(entries.map(\.index), [1], "只有音量帧进音频车道")
+        XCTAssertEqual(entries.first?.keyframe, volume)
+        XCTAssertTrue(ZoomTimelineCanvas.volumeKeyframeEntries([scaleOnly, rotationOnly]).isEmpty,
+                      "纯变换帧不画/不可命中")
+    }
+
     func testScaleIsWidthOverDuration() {
         XCTAssertEqual(ZoomTimelineGeometry.scale(width: 600, sourceDuration: 60), 10)
         XCTAssertEqual(ZoomTimelineGeometry.scale(width: 300, sourceDuration: 2), 150)

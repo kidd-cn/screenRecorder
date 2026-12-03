@@ -870,18 +870,24 @@ final class ZoomEditorModel: ObservableObject {
 
     // MARK: 音量关键帧（批次 4c-2：成品时间轴锚定，双击音频道添加）
 
+    /// 添加音量关键帧（音频道双击）：同刻已有帧（可能是纯变换帧）→ **并入 volume**；
+    /// 同刻无帧才新建。复用变换落帧的并入语义——`EditKeyframe.validate` 对 1e-6 内同刻帧
+    /// 去重保留先者，直接 append 会静默吞掉新音量帧（用户双击无反应）或既有变换帧
+    ///（静默丢属性）。评审 I2。
     func addKeyframe(at outputTime: TimeInterval, volume: Double) {
-        applyClipEdit { $0.keyframes = EditKeyframe.validate(
-            $0.keyframes + [EditKeyframe(outputTime: outputTime, volume: min(max(volume, 0), 1))]) }
+        applyClipEdit { document in
+            document.keyframes = Self.upsertingKeyframe(
+                .volume, value: min(max(volume, 0), 1), at: outputTime, in: document.keyframes)
+        }
     }
 
-    /// 拖动关键帧（按**拖动起始时间**寻址——validate 重排后下标漂移）。
-    /// 拖动关键帧（按**拖动起始时间**寻址——validate 重排后下标漂移；时间/音量越邻帧
-    /// 界由 validate 排序/去重收口）。
+    /// 拖动音量关键帧（按**拖动起始时间**寻址——validate 重排后下标漂移；时间/音量越邻帧
+    /// 界由 validate 排序/去重收口）。**只作用于带 volume 属性的帧**——纯变换帧不属于
+    /// 音频车道，不得被拖动写成音量帧（评审 I2）。
     func moveKeyframe(fromOriginalTime original: TimeInterval, to outputTime: TimeInterval, volume: Double) {
         applyClipEdit { document in
             guard let index = document.keyframes.firstIndex(
-                where: { abs($0.outputTime - original) < 1e-6 }) else { return }
+                where: { abs($0.outputTime - original) < 1e-6 && $0.volume != nil }) else { return }
             var keyframe = document.keyframes[index]
             keyframe.outputTime = max(0, outputTime)
             keyframe.volume = min(max(volume, 0), 1)
@@ -890,8 +896,10 @@ final class ZoomEditorModel: ObservableObject {
         }
     }
 
+    /// 删除音量关键帧（音频道 ⌥ 点击）：下标由时间线命中给出（原数组下标）；只允许删
+    /// `volume != nil` 的帧——纯变换帧不得被音频车道操作删除（评审 I2）。
     func removeKeyframe(at index: Int) {
-        guard keyframes.indices.contains(index) else { return }
+        guard keyframes.indices.contains(index), keyframes[index].volume != nil else { return }
         applyClipEdit { $0.keyframes.remove(at: index) }
     }
 

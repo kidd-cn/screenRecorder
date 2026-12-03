@@ -1090,6 +1090,54 @@ final class KeyframeModelTests: XCTestCase {
         XCTAssertEqual(vm.loadDraft(for: item, sourceDuration: 1.0).keyframes,
                        model.keyframes, "关键帧随草稿落盘")
     }
+
+    /// 评审 I2：音频车道操作只作用于 `volume != nil` 的帧；同刻补音量帧并入既有变换帧
+    ///（不再 append 被 validate 同刻去重静默吞掉）。
+    func testAudioLaneOnlyTouchesVolumeFramesAndMergesAtSameTime() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AudioLaneKeyframes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("音频车道关键帧夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        // 0.4s 打一个纯变换帧（scale）
+        model.seek(to: 0.4)
+        model.toggleTransformKeyframe(.scale)
+        XCTAssertEqual(model.keyframes, [EditKeyframe(outputTime: 0.4, scale: 1)])
+
+        // 同刻加音量帧 → 并入同一帧（scale 与 volume 共存；不产生第二帧被去重吞掉）
+        model.addKeyframe(at: 0.4, volume: 0.6)
+        XCTAssertEqual(model.keyframes, [EditKeyframe(outputTime: 0.4, volume: 0.6, scale: 1)],
+                       "同刻 add volume 并入既有变换帧")
+
+        // 0.7s 再打一个纯变换帧（rotation；volume nil）
+        model.seek(to: 0.7)
+        model.toggleTransformKeyframe(.rotationDegrees)
+        let rotationIndex = try XCTUnwrap(
+            model.keyframes.firstIndex { abs($0.outputTime - 0.7) < 1e-6 })
+        XCTAssertNil(model.keyframes[rotationIndex].volume)
+
+        // 拖动/删除纯变换帧 → 音频车道操作不得命中（模型层防御；UI 也已过滤）
+        model.moveKeyframe(fromOriginalTime: 0.7, to: 0.9, volume: 0.2)
+        XCTAssertEqual(model.keyframes.map(\.outputTime), [0.4, 0.7], "纯变换帧不可被拖动")
+        XCTAssertNil(model.keyframes[rotationIndex].volume, "拖动不改写为音量帧")
+        model.removeKeyframe(at: rotationIndex)
+        XCTAssertEqual(model.keyframes.count, 2, "纯变换帧不可被音频车道删除")
+
+        // 几何层过滤：只有音量帧进入音频车道（带回原数组下标）
+        let entries = ZoomTimelineCanvas.volumeKeyframeEntries(model.keyframes)
+        XCTAssertEqual(entries.map(\.index), [0], "纯变换帧不画/不可命中")
+        XCTAssertEqual(entries.first?.keyframe.volume ?? 0, 0.6, accuracy: 1e-9)
+        XCTAssertEqual(entries.first?.keyframe.scale ?? 0, 1, accuracy: 1e-9,
+                       "同帧上的变换属性原样保留")
+    }
 }
 
 /// 转场钉测（剪映对齐·批次 4c-2 Task B/C）：validate、窗口映射、黑场增益、波纹删除

@@ -665,7 +665,10 @@ final class ZoomTimelineCanvas: NSView {
         }
 
         // 音量关键帧菱形（剪映对齐·批次 4c-2）：音频车道中线，accent 绿旋转方块。
-        for keyframe in model.keyframes {
+        // 只画带 volume 的帧——纯变换帧不属于音频车道（评审 I2：此前按 volume 0 画出，
+        // 会被误当音量帧拖动/删除）。
+        for entry in Self.volumeKeyframeEntries(model.keyframes) {
+            let keyframe = entry.keyframe
             let position = keyframePosition(keyframe, scale: scale, offset: offset)
             let size: CGFloat = 8
             let diamond = NSBezierPath()
@@ -906,23 +909,33 @@ final class ZoomTimelineCanvas: NSView {
     private var audioLaneCenter: CGFloat { ZoomTimelineGeometry.audioLaneHeight / 2 }
     private var audioLaneHalf: CGFloat { ZoomTimelineGeometry.audioLaneHeight / 2 - 2 }
 
+    /// 音频车道参与绘制/命中的帧（纯函数，钉测用）：只保留 `volume != nil` 的帧，并带回
+    /// **原数组下标**（删除/拖动按原下标操作）。纯变换帧（scale/rotation 等）不进音频车道。
+    nonisolated static func volumeKeyframeEntries(_ keyframes: [EditKeyframe])
+        -> [(index: Int, keyframe: EditKeyframe)] {
+        keyframes.enumerated().compactMap { index, keyframe in
+            keyframe.volume != nil ? (index, keyframe) : nil
+        }
+    }
+
     /// 关键帧菱形中心（画布坐标）。
     private func keyframePosition(_ keyframe: EditKeyframe, scale: CGFloat, offset: TimeInterval) -> CGPoint {
         CGPoint(
             x: ZoomTimelineGeometry.timeToX(keyframe.outputTime, pxPerSec: scale, offset: offset),
-            y: audioLaneCenter + CGFloat(keyframe.volume ?? 0) * audioLaneHalf) // volume 泛化后可选；变换帧（nil）暂按 0 画（批次 B 接线）
+            y: audioLaneCenter + CGFloat(keyframe.volume ?? 0) * audioLaneHalf) // 调用方只传音量帧（nil 防御性按 0）
     }
 
-    /// 最近关键帧下标（≤8pt 命中）。
+    /// 最近**音量**关键帧下标（≤8pt 命中；返回原数组下标）。纯变换帧不参与音频车道
+    /// 命中（评审 I2：此前可被拖动写成音量帧 / ⌥ 删除）。
     private func nearestKeyframeIndex(at point: CGPoint, model: ZoomEditorModel,
                                       scale: CGFloat, offset: TimeInterval) -> Int? {
         var nearest: Int?
         var nearestDistance: CGFloat = 8
-        for (index, keyframe) in model.keyframes.enumerated() {
-            let position = keyframePosition(keyframe, scale: scale, offset: offset)
+        for entry in Self.volumeKeyframeEntries(model.keyframes) {
+            let position = keyframePosition(entry.keyframe, scale: scale, offset: offset)
             let distance = hypot(point.x - position.x, point.y - position.y)
             if distance <= nearestDistance {
-                nearest = index
+                nearest = entry.index
                 nearestDistance = distance
             }
         }
