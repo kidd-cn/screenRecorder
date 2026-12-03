@@ -639,6 +639,9 @@ final class ZoomEditorModel: ObservableObject {
             enterSynthWindow(window, nowWall: ProcessInfo.processInfo.systemUptime)
         } else if wasInSynthWindow {
             player.play()
+            // 合成窗内配乐被静音（enterSynthWindow）；播放中拖出窗 → 随播放恢复，
+            // 否则从定格/倒放段拖到普通段后配乐一直静音到手动暂停再播（round 4）。
+            resumeVoiceoverMusic()
             appliedPreviewRate = 1
             applyPreviewRate(for: clamped)
         } else {

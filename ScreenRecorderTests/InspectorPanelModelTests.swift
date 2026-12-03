@@ -915,6 +915,45 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertNil(model.voiceoverMusicPlayerForTesting, "停止录制/关窗释放播放器")
     }
 
+    /// round 4（Important）：播放中从合成窗 seek 出窗 → 配乐随播放恢复并按新播放头重定位
+    ///（此前该分支只 `player.play()`——配音录制期间从定格/倒放段拖到普通段后，背景配乐
+    /// 一直静音直到手动暂停再播）。变异验证：删掉 seek 出窗分支的 `resumeVoiceoverMusic()`
+    /// → 本测试红（配乐保持暂停）。
+    @MainActor
+    func testVoiceoverMusicResumesWhenSeekLeavesSynthWindowWhilePlaying() async throws {
+        let (model, _) = try await makeModel()
+        model.seek(to: 1)
+        model.freezeAtPlayhead(duration: 0.5) // [0,1) + frozen@1(0.5) + [1,4) → 4.5s；定格窗输出 [1,1.5)
+        let audioURL = model.item.url.deletingLastPathComponent()
+            .appendingPathComponent("配乐出窗夹具.caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+        let file = try AVAudioFile(forWriting: audioURL, settings: format.settings)
+        let frameCount = AVAudioFrameCount(44100 * 3) // 3s
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        silence.frameLength = frameCount
+        try file.write(from: silence)
+        model.backgroundMusic = EditMusicTrack(
+            bookmark: try audioURL.bookmarkData(),
+            name: audioURL.lastPathComponent, volume: 0.4)
+        // 录音中（配乐播放器就位——模拟 startVoiceoverRecording 起播后的状态）
+        model.startVoiceoverMusicPlayback()
+        let player = try XCTUnwrap(model.voiceoverMusicPlayerForTesting, "配乐播放器已创建")
+        XCTAssertTrue(player.isPlaying, "起播")
+        defer { model.stopVoiceoverMusicPlayback() }
+        // 播放头进定格窗起播 → enterSynthWindow → 配乐随窗静音（round 3 D 接线）
+        model.seek(to: 1.1)
+        model.togglePlay()
+        defer { if model.isPlaying { model.togglePlay() } }
+        XCTAssertTrue(model.isPlaying, "合成窗内播放继续")
+        XCTAssertFalse(player.isPlaying, "合成窗内配乐静音")
+        // round 4：播放中拖出窗到普通段 → 配乐恢复 + 按新播放头重定位
+        model.seek(to: 3.0)
+        XCTAssertTrue(player.isPlaying, "seek 出合成窗恢复配乐")
+        XCTAssertEqual(player.currentTime,
+                       ZoomEditorModel.musicStartOffset(playhead: 3.0, musicDuration: player.duration),
+                       accuracy: 0.1, "按新播放头重定位")
+    }
+
     // MARK: 配音落库（Task 17：模型缝——三字段携带 + 起点收口）
 
     /// 落库缝三字段携带：文件名 / 音量 / 起点都写进文档，且经 `clipsDocument` 回读仍在
