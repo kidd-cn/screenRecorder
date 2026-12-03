@@ -820,11 +820,21 @@ struct EditDocument: Codable, Equatable {
     ///   而 `outputTime(forSourceTime:)` 用半开 `s < sourceEnd` 不认领）——把边界源钳到
     ///   `sourceEnd.nextDown` 再映射（误差仅 1 ulp）。此前「保持原位」会让倒放段前的
     ///   删除/插入/裁剪/接缝移动后，帧停原位、控制的内容却已改变。
+    /// - **成品末尾帧**（round 3 B）：`frame.t == 旧 outputDuration` → 新 outputDuration
+    ///   （时间线双击/拖动可把帧钳在这里；此前反查失败会被静默丢弃）。
     /// 空/异常帧经 `EditKeyframe.validate` 收口（排序/去重/钳制）。纯函数。
     static func reanchoredKeyframes(_ keyframes: [EditKeyframe],
                                     from old: EditDocument, to new: EditDocument) -> [EditKeyframe] {
         let newDuration = new.outputDuration
         let remapped = keyframes.compactMap { frame -> EditKeyframe? in
+            // 旧成品末尾（含 validate 不钳上界的越界帧）→ 新成品末尾（round 3 B）。
+            // 双击/拖动会把帧钳在 outputDuration，半开源区间反查会失败——此前四类
+            // 波纹操作都会把它静默丢掉。
+            if frame.outputTime >= old.outputDuration - 1e-9 {
+                var kept = frame
+                kept.outputTime = newDuration
+                return kept
+            }
             guard let owner = old.outputOwner(frame.outputTime) else {
                 // 旧成品时长之外的帧（validate 不钳上界）→ 原位置钳到新时长
                 var kept = frame

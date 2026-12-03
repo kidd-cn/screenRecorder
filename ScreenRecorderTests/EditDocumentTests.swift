@@ -285,6 +285,33 @@ final class EditDocumentTests: XCTestCase {
                        "倒放段首帧（源=sourceEnd）映射到新段起点，不被丢")
     }
 
+    /// B：帧恰在旧 `outputDuration`（时间线双击/拖动可把帧钳在这里）——四种操作都映射到
+    /// 新 `outputDuration`，不再因半开区间反查失败被静默丢掉。
+    func testEndOfTimelineKeyframeIsKeptByAllRippleOperations() throws {
+        let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                                        EditClip(sourceStart: 2, sourceEnd: 4)],
+                                zoomSegments: [],
+                                keyframes: [EditKeyframe(outputTime: 4, volume: 0.6)])
+        XCTAssertEqual(base.outputDuration, 4, accuracy: 1e-9)
+
+        let deleted = base.removingOutputRange(lower: 1, upper: 2)
+        XCTAssertEqual(deleted.outputDuration, 3, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(deleted.keyframes.first).outputTime, 3, accuracy: 1e-9,
+                       "删除后帧落新末尾")
+
+        let inserted = base.insertingClip(EditClip(sourceStart: 5, sourceEnd: 6), at: 0)
+        XCTAssertEqual(inserted.outputDuration, 5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(inserted.keyframes.first).outputTime, 5, accuracy: 1e-9)
+
+        let trimmed = base.trimmedClip(at: 0, sourceStart: 0, sourceEnd: 1)
+        XCTAssertEqual(trimmed.outputDuration, 3, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(trimmed.keyframes.first).outputTime, 3, accuracy: 1e-9)
+
+        let moved = try XCTUnwrap(base.movingSeam(at: 0, toSourceTime: 0.5))
+        XCTAssertEqual(moved.outputDuration, 3.5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(moved.keyframes.first).outputTime, 3.5, accuracy: 1e-9)
+    }
+
     /// movingSeam 定格段守卫（Task 5 派单）：seam 两侧任一 clip 是 frozen 段 → nil
     ///（定格时长不经接缝拖拽改，归时长面板）。
     func testMovingSeamAdjacentFrozenRejected() {
