@@ -118,6 +118,65 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(document.removingOutputRange(lower: 5, upper: 5), document)
     }
 
+    // MARK: 波纹删除 × 定格段（评审 C1：部分覆盖不得整段丢弃）
+
+    /// 夹具：A 源 [0,2)｜定格@2 3s｜B 源 [2,4)；成品 7s。关键帧 @6（落在 B 上）。
+    private func frozenRippleFixture() -> EditDocument {
+        EditDocument(clips: [
+            EditClip(sourceStart: 0, sourceEnd: 2),
+            EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 3),
+            EditClip(sourceStart: 2, sourceEnd: 4),
+        ], zoomSegments: [], keyframes: [EditKeyframe(outputTime: 6, volume: 0.9)])
+    }
+
+    /// 定格段内删除：[2.5,3) → 定格切成 0.5s + 2s 两段，成品 7→6.5；右侧帧按实际缩短量 −0.5。
+    func testRippleDeleteInsideFrozenSegmentSplitsIt() throws {
+        let edited = frozenRippleFixture().removingOutputRange(lower: 2.5, upper: 3.0)
+        XCTAssertEqual(edited.clips, [
+            EditClip(sourceStart: 0, sourceEnd: 2),
+            EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 0.5),
+            EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 2.0),
+            EditClip(sourceStart: 2, sourceEnd: 4),
+        ], "定格部分覆盖 → 前/后两段，不得整段丢弃")
+        XCTAssertEqual(edited.outputDuration, 6.5, accuracy: 1e-9)
+        let frame = try XCTUnwrap(edited.keyframes.first)
+        XCTAssertEqual(frame.outputTime, 5.5, accuracy: 1e-9, "右侧按实际缩短量 −0.5")
+        XCTAssertEqual(frame.volume ?? 0, 0.9, accuracy: 1e-9, "整帧保留")
+        // 内容锚定自检：新旧帧位置都映射到源 3，关键帧不跳内容
+        XCTAssertEqual(try XCTUnwrap(edited.sourceTime(forOutputTime: frame.outputTime)), 3, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(edited.outputTime(forSourceTime: 3)), 5.5, accuracy: 1e-9)
+    }
+
+    /// 跨 A|定格 边界删除：[1.5,2.5) → A 缩成 [0,1.5)、定格从源 2 起只剩 2.5s、B 不动；
+    /// 成品 7→6；右侧帧 −1（实际缩短量）。
+    func testRippleDeleteAcrossNormalFrozenBoundary() throws {
+        let edited = frozenRippleFixture().removingOutputRange(lower: 1.5, upper: 2.5)
+        XCTAssertEqual(edited.clips, [
+            EditClip(sourceStart: 0, sourceEnd: 1.5),
+            EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 2.5),
+            EditClip(sourceStart: 2, sourceEnd: 4),
+        ])
+        XCTAssertEqual(edited.outputDuration, 6.0, accuracy: 1e-9)
+        let frame = try XCTUnwrap(edited.keyframes.first)
+        XCTAssertEqual(frame.outputTime, 5.0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(edited.sourceTime(forOutputTime: frame.outputTime)), 3, accuracy: 1e-9)
+    }
+
+    /// 跨定格双侧裁切：[1.5,5.5) → 定格整段被覆盖消亡，A 剩 [0,1.5)、B 从源 2.5 起；成品 7→3；
+    /// 右侧帧按实际缩短量 −4（而非选区长度也在该例相等，重点是内容映射）。
+    func testRippleDeleteFullyCoversFrozenSegment() throws {
+        let edited = frozenRippleFixture().removingOutputRange(lower: 1.5, upper: 5.5)
+        XCTAssertEqual(edited.clips, [
+            EditClip(sourceStart: 0, sourceEnd: 1.5),
+            EditClip(sourceStart: 2.5, sourceEnd: 4),
+        ], "定格整段落在删除窗口内 → 消亡；B 前 0.5s 源裁掉")
+        XCTAssertEqual(edited.outputDuration, 3.0, accuracy: 1e-9)
+        let frame = try XCTUnwrap(edited.keyframes.first)
+        XCTAssertEqual(frame.outputTime, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(edited.sourceTime(forOutputTime: frame.outputTime)), 3, accuracy: 1e-9,
+                       "关键帧仍锚在源 3（B 的内容未变）")
+    }
+
     // MARK: 接缝移动
 
     func testMovingSeamHeadTailAndMiddle() {

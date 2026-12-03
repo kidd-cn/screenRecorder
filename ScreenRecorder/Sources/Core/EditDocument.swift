@@ -683,8 +683,21 @@ struct EditDocument: Codable, Equatable {
                 result.append(clip) // 不相交 → 原样保留
                 continue
             }
-            // 定格段被删除区间命中 → 整体消亡（静帧不可部分保留）
-            if clip.frozenDuration != nil { continue }
+            // 定格段：按窗口外保留切成前/后两段（各自缩短 frozenDuration）。曾整段丢弃
+            //（2026-11-22 评审 C1：部分覆盖定格块会静默多删内容并让右侧关键帧错位）。
+            if clip.frozenDuration != nil {
+                let front = a - clipStart
+                let back = clipEnd - b
+                if front > Self.minimumClipSourceDuration {
+                    result.append(EditClip(sourceStart: clip.sourceStart, sourceEnd: clip.sourceStart,
+                                           speed: 1, frozenDuration: front, reversed: clip.reversed))
+                }
+                if back > Self.minimumClipSourceDuration {
+                    result.append(EditClip(sourceStart: clip.sourceStart, sourceEnd: clip.sourceStart,
+                                           speed: 1, frozenDuration: back, reversed: clip.reversed))
+                }
+                continue
+            }
             // 保留前段 [clipStart, a) 与后段 [b, clipEnd)（输出→源换算；倒放段镜像反解，
             // 继承 reversed——倒放的「前段」播源尾部 [E−Δ, E]，映射为 [S, E) 段的低位截断）
             if a - clipStart > Self.minimumClipSourceDuration {
@@ -706,10 +719,12 @@ struct EditDocument: Codable, Equatable {
                 result.append(kept)
             }
         }
-        // 关键帧随接合平移：删除区间内的丢弃，右侧 −(hi−lo) 平移（validate 去重）。
-        // 整帧保留只改 outputTime——曾用 EditKeyframe(outputTime:volume:) 重建丢帧上
-        // scale/offsetX 等其它属性（2026-11-22 修复）
-        let shift = hi - lo
+        // 关键帧随接合平移：删除区间内的丢弃，右侧按**实际输出时长变化**平移
+        //（2026-11-22 评审 C1：定格段部分覆盖时输出缩短量可能 ≠ hi−lo，按选区长度平移
+        // 会让右侧帧错位甚至落到成片之外；validate 去重）。整帧保留只改 outputTime——
+        // 曾用 EditKeyframe(outputTime:volume:) 重建丢帧上 scale/offsetX 等其它属性。
+        let newDuration = result.reduce(0) { $0 + $1.displayDuration }
+        let shift = outputDuration - newDuration
         let shiftedKeyframes = keyframes.compactMap { keyframe -> EditKeyframe? in
             guard keyframe.outputTime < lo else { return nil }
             return keyframe
