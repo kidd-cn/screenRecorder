@@ -339,6 +339,35 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(moved.keyframes.first).outputTime, 3.5, accuracy: 1e-9)
     }
 
+    /// round 4（Minor）：旧末尾捷径**条件化**——尾端追加片段时旧末尾帧不再被无条件「传送」
+    /// 到新 `outputDuration`，而是按内容锚定留在原内容处；删尾/末尾定格（旧末尾源不可见）
+    /// 的捷径行为不变（上文四种操作由 testEndOfTimelineKeyframeIsKeptByAllRippleOperations 锁定）。
+    func testEndOfTimelineKeyframeContentAnchorsWhenTailContentAppended() throws {
+        // 倒放末段（评审例）：[0,2)+[2,4)rev 末帧 @4.0（源 2.0 = 倒放段成品末端）；追加 [4,6)
+        let reversed = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                                            EditClip(sourceStart: 2, sourceEnd: 4, reversed: true)],
+                                    zoomSegments: [],
+                                    keyframes: [EditKeyframe(outputTime: 4, volume: 0.6)])
+        let appended = reversed.insertingClip(EditClip(sourceStart: 4, sourceEnd: 6), at: 2)
+        XCTAssertEqual(appended.outputDuration, 6, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(appended.keyframes.first).outputTime, 4, accuracy: 1e-9,
+                       "追加后帧留在 4.0（倒放段末端内容仍在输出 4.0），不传送到 6.0")
+        XCTAssertEqual(try XCTUnwrap(appended.sourceTime(forOutputTime: 4)), 2, accuracy: 1e-9, "内容自检")
+        // 正向末段：[0,2) 末帧 @2.0（源边界 2.0）；末尾追加 [2,4) → 帧留在接缝 2.0
+        let forward = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2)],
+                                   zoomSegments: [],
+                                   keyframes: [EditKeyframe(outputTime: 2, volume: 0.5)])
+        let appendedForward = forward.insertingClip(EditClip(sourceStart: 2, sourceEnd: 4), at: 1)
+        XCTAssertEqual(appendedForward.outputDuration, 4, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(appendedForward.keyframes.first).outputTime, 2, accuracy: 1e-9,
+                       "追加后帧留在接缝 2.0（源 2.0 的新位置），不传送到 4.0")
+        // 捷径保留：末尾定格（旧末尾源 = 冻结点，冻结段退化区间不被 sourceOwner 认领）→ 新末尾
+        let tailFrozen = try XCTUnwrap(forward.freezing(atOutputTime: 2, duration: 1))
+        XCTAssertEqual(tailFrozen.document.outputDuration, 3, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(tailFrozen.document.keyframes.first).outputTime, 3, accuracy: 1e-9,
+                       "末尾定格：帧骑到新末尾（旧末尾源不可见 → 捷径）")
+    }
+
     /// C：同一冻结点被**两次**部分删除后，按真实成品波纹逐窗映射（不再用首/尾区间从
     /// 前后时长反推）：存活帧不被错锚到别的同名定格段，删除窗内帧丢弃。
     func testFrozenKeyframesSurviveTwoPartialDeletions() throws {

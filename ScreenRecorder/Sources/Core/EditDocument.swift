@@ -810,9 +810,10 @@ struct EditDocument: Codable, Equatable {
     ///   而 `outputTime(forSourceTime:)` 用半开 `s < sourceEnd` 不认领）——把边界源钳到
     ///   `sourceEnd.nextDown` 再映射（误差仅 1 ulp）。此前「保持原位」会在倒放段前删除/
     ///   插入/裁剪后让帧停原位、控制的内容已变。
-    /// - **成品末尾帧**（round 3 B）：`frame.t == 旧 outputDuration` → 新 outputDuration。
-    ///   双击/拖动会把帧钳在 `outputDuration`，半开源区间反查会失败，此前四类操作都会
-    ///   把它静默丢掉（可达）。
+    /// - **成品末尾帧**（round 3 B / round 4 条件化）：`frame.t == 旧 outputDuration` 且旧
+    ///   末尾源画面在新文档中已不可见 → 新 outputDuration。双击/拖动会把帧钳在
+    ///   `outputDuration`，半开源区间反查会失败，此前四类操作都会把它静默丢掉（可达）。
+    ///   末尾源仍可见（尾端追加片段）→ 不走捷径，按内容锚定留在原内容处。
     /// - **定格段帧**（round 3 C）：源时间是常量，`outputTime(forSourceTime:)` 无法寻址
     ///   定格段 → 由调用方传入 `frozenOutputRemap`（该操作对**成品时间**的真实波纹映射：
     ///   窗内 → nil、右侧按实际位移、左侧不变）。多次部分删除时逐窗精确，不再用
@@ -824,11 +825,20 @@ struct EditDocument: Codable, Equatable {
     ) -> [EditKeyframe] {
         let newDuration = new.outputDuration
         let remapped = keyframes.compactMap { frame -> EditKeyframe? in
-            // 旧成品末尾（含 validate 不钳上界的越界帧）→ 新成品末尾（B）
+            // 旧成品末尾（含 validate 不钳上界的越界帧）（B / round 4 条件化）：仅当旧末尾
+            // 的源画面在新文档中**已不可见**（sourceOwner 为 nil——删尾 / 末尾定格：冻结段
+            // 退化区间不认领源）→ 映射到新末尾；仍可见（尾端追加片段等）→ 交给下方内容
+            // 锚定（其内容仍在原处，无条件捷径会把帧「传送」到新 outputDuration）。
             if frame.outputTime >= old.outputDuration - 1e-9 {
-                var kept = frame
-                kept.outputTime = newDuration
-                return kept
+                let endSourceVisible = old.sourceTime(forOutputTime: old.outputDuration)
+                    .map { new.sourceOwner($0) != nil } ?? false
+                if !endSourceVisible {
+                    var kept = frame
+                    kept.outputTime = newDuration
+                    return kept
+                }
+                // 仍可见：继续走下方通用路径（owner/sourceTime 对 t == outputDuration 同样
+                // 成立——非定格段闭右端归末段）。
             }
             guard let owner = old.outputOwner(frame.outputTime) else {
                 // 理论上不会到此（非末尾的旧成品时间必有 owner）；防御性钳制
