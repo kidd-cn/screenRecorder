@@ -665,15 +665,20 @@ enum OfflineZoomRenderer {
         let extent = image.extent
         let width = extent.width
         let height = extent.height
-        var affine = CGAffineTransform(translationX: extent.midX, y: extent.midY)
+        // 位置偏移必须在**画布坐标系**（镜像/旋转/缩放之后）施加，与预览的 `.offset`
+        // 修饰符（最外层）同口径。CGAffineTransform 的 rotated/scaledBy/translatedBy 是
+        // 后乘（点映射按调用逆序），故偏移放在构造序列**最前**：点先做居中/缩放/旋转/
+        // 回中，最后才平移 offset——否则 offset 会被 scale/rotate/镜像带偏（评审 E：
+        // flipH 下同一 offsetX 方向相反、幅度也变）。
+        var affine = CGAffineTransform(translationX: width * CGFloat(clean.offsetX),
+                                       y: height * CGFloat(clean.offsetY))
+        affine = affine.translatedBy(x: extent.midX, y: extent.midY)
         affine = affine.rotated(by: CGFloat(clean.rotationDegrees) * .pi / 180)
         // scaleY 非等比纵向独立（nil = 等比跟随 scale）；flipH 以中心负 x 缩放镜像。
         // 等比 + 不翻转时与旧式 scaledBy(x: scale, y: scale) 同式逐位一致。
         affine = affine.scaledBy(x: CGFloat(clean.scale) * (clean.flipH ? -1 : 1),
                                  y: CGFloat(clean.scaleY ?? clean.scale))
         affine = affine.translatedBy(x: -extent.midX, y: -extent.midY)
-        affine = affine.translatedBy(x: width * CGFloat(clean.offsetX),
-                                     y: height * CGFloat(clean.offsetY))
         var transformed = image.transformed(by: affine)
         if clean.cornerRadius > 0 {
             let radius = CGFloat(clean.cornerRadius) * min(width, height)

@@ -875,6 +875,62 @@ final class OfflineZoomRendererTests: XCTestCase {
         try assertPixel(blended, x: 48, y: 32, near: (0, 0, 0), "multiply：右半仍黑")
     }
 
+    /// 评审 E（导出几何修正）：位置偏移必须在**画布坐标系**（镜像/旋转/缩放之后）施加，
+    /// 与预览 `.offset`（最外层修饰符）同口径。flipH 下 offsetX 不得反向，偏移量不随
+    /// 旋转/缩放改变。旧实现 offset 在 rotated/scaledBy 之前施加，会被镜像/旋转带偏。
+    func testFrameTransformOffsetAppliesInCanvasSpace() throws {
+        let canvas = CGRect(x: 0, y: 0, width: 200, height: 100)
+        // 画布中心 2×2 白点（对称内容：镜像/旋转/缩放都不改变其中心，只由 offset 移动）
+        let dot = CIImage(color: .white)
+            .cropped(to: CGRect(x: 99, y: 49, width: 2, height: 2))
+            .composited(over: CIImage(color: .black).cropped(to: canvas))
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        func centroid(_ transform: EditTransform) throws -> (x: Double, y: Double) {
+            let output = OfflineZoomRenderer.applyingFrameTransform(dot, transform: transform)
+            let image = try XCTUnwrap(context.createCGImage(output, from: canvas), "软件 CI 渲染失败")
+            let probe = try XCTUnwrap(CGContext(
+                data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), "探针位图创建失败")
+            probe.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            let data = try XCTUnwrap(probe.data, "探针位图数据不可用")
+                .assumingMemoryBound(to: UInt8.self)
+            var sumX = 0.0, sumY = 0.0, total = 0.0
+            for y in 0..<image.height {
+                let row = data.advanced(by: y * probe.bytesPerRow)
+                for x in 0..<image.width {
+                    let pixel = row.advanced(by: x * 4)
+                    let brightness = (Double(pixel[0]) + Double(pixel[1]) + Double(pixel[2])) / 3
+                    guard brightness > 32 else { continue }
+                    sumX += Double(x) * brightness
+                    sumY += Double(y) * brightness
+                    total += brightness
+                }
+            }
+            XCTAssertGreaterThan(total, 0, "变换结果应有可见内容")
+            return (sumX / total, sumY / total)
+        }
+
+        var offset = EditTransform()
+        offset.offsetX = 0.2
+        let plain = try centroid(offset)
+        var mirrored = offset
+        mirrored.flipH = true
+        let flipped = try centroid(mirrored)
+        var scaledRotated = offset
+        scaledRotated.scale = 1.8
+        scaledRotated.rotationDegrees = 30
+        let transformed = try centroid(scaledRotated)
+
+        let expectedX = Double(canvas.midX) + 0.2 * Double(canvas.width) // 140
+        XCTAssertEqual(plain.x, expectedX, accuracy: 1.0, "offsetX 在画布坐标系右移 40px")
+        XCTAssertEqual(flipped.x, expectedX, accuracy: 1.0,
+                       "flipH 下偏移方向不变（旧实现会变成 −40px）")
+        XCTAssertEqual(transformed.x, expectedX, accuracy: 1.5,
+                       "旋转/缩放不改变画布坐标系的偏移量")
+        XCTAssertEqual(flipped.y, plain.y, accuracy: 1.0, "翻转不改纵向位置")
+    }
+
     /// 黑场转场集成钉测（批次 4c-2 Task B）：2s 夹具切两 clip、缝 1 处挂黑场 0.4s
     ///（窗口 [0.8,1.2)）——窗口中点输出帧应接近全黑，窗口外保持正常画面。
     func testRenderBlackTransitionDarkensMidpoint() async throws {
