@@ -1136,6 +1136,53 @@ final class OfflineZoomRendererTests: XCTestCase {
         try assertPixel(following, x: 67, y: 90, near: marker, "后继普通段 1.5s ↔ 源 1.5（frame 45）标记")
     }
 
+    /// 评审 I3：无音轨（纯视频）源上的定格/倒放此前 100% 导出失败——`needsPitchPreservedAudio`
+    /// 无条件走离线音频渲染器，其 `AVAudioFile(forReading:)` 对无音轨源抛 CoreAudio 错误。
+    /// 修复：无音轨完全跳过音频分支，锚点兜底改用合成帧计划首帧（全合成帧文档）。
+    @MainActor
+    func testPureVideoSourceWithSynthesizedClipsExports() async throws {
+        let sourceURL = directory.appendingPathComponent("纯视频夹具源.mp4")
+        try await EditorMovieFixture.makeMovie(at: sourceURL, seconds: 1)
+        let sourceAsset = AVURLAsset(url: sourceURL)
+        let sourceAudioTracks = try await sourceAsset.loadTracks(withMediaType: .audio)
+        XCTAssertTrue(sourceAudioTracks.isEmpty, "夹具无音轨（I3 前提）")
+
+        // 全倒放：reader 无存活样本、无音轨、全合成帧 —— 旧实现先命中 noRenderableSamples/音频抛错
+        let reversedOutput = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [],
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1, reversed: true)],
+            destinationURL: directory.appendingPathComponent("纯视频_全倒放.mp4"),
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+        let reversedAsset = AVURLAsset(url: reversedOutput)
+        let reversedDuration = try await reversedAsset.load(.duration).seconds
+        let reversedAudioTracks = try await reversedAsset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(reversedDuration, 1.0, accuracy: 0.05,
+                       "纯视频源全倒放导出成功且时长正确")
+        XCTAssertTrue(reversedAudioTracks.isEmpty, "纯视频源不得凭空生成音轨")
+
+        // 前导定格 + 普通段：[frozen@0 (0.5s), normal [0,0.5)] → 成片 1.0s
+        let frozenOutput = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [],
+            clips: [EditClip(sourceStart: 0, sourceEnd: 0, frozenDuration: 0.5),
+                    EditClip(sourceStart: 0, sourceEnd: 0.5)],
+            destinationURL: directory.appendingPathComponent("纯视频_前导定格.mp4"),
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+        let frozenAsset = AVURLAsset(url: frozenOutput)
+        let frozenDuration = try await frozenAsset.load(.duration).seconds
+        XCTAssertEqual(frozenDuration, 1.0, accuracy: 0.05,
+                       "纯视频源前导定格导出成功且时长正确")
+        let frozenVideoTracks = try await frozenAsset.loadTracks(withMediaType: .video)
+        let frozenVideo = try XCTUnwrap(frozenVideoTracks.first, "输出应有视频轨")
+        let frozenRange = try await frozenVideo.load(.timeRange)
+        XCTAssertEqual(frozenRange.start.seconds, 0, accuracy: 0.02,
+                       "前导定格首帧即会话首帧（锚点用计划首帧兜底）")
+        XCTAssertEqual(frozenRange.duration.seconds, 1.0, accuracy: 0.05, "视频轨覆盖整条成片")
+    }
+
     /// blend 四模式防拼错钉测（CIFilter 字符串 API 拼错 → outputImage nil → 渲染响亮失败）。
     /// 口径（实测）：黑底是 screen/lighten 的恒等元 → 输出与 normal 同位一致（内容保留）；
     /// overlay/darken 对黑底把内容折成黑 → ≠ normal。

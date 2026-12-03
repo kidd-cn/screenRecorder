@@ -1009,7 +1009,10 @@ enum OfflineZoomRenderer {
         // 含定格/倒放的文档同样整条走离线渲染器（Task 7）：reader 包路径按源 PTS 线性
         // 透传，无法表达倒放段的输出镜像；定格/倒放段静音窗口在离线渲染器内落地
         //（renderPitchPreservedAudio 追加零帧，Task 8——与 mutedOutputWindows 同口径）。
-        let needsPitchPreservedAudio = editDocument.clips.contains {
+        // 无音轨（纯视频录制：系统声关闭 + 麦克风关闭/混音失败的「仅视频轨」形态）→
+        // 完全不进离线音频渲染器（评审 I3：`AVAudioFile(forReading:)` 对无音轨源抛错，
+        // 定格/倒放/变速按钮在纯视频源上 100% 导出失败）。视频侧时序不受影响。
+        let needsPitchPreservedAudio = !audioTracks.isEmpty && editDocument.clips.contains {
             abs($0.speed - 1) > 1e-6 || $0.frozenDuration != nil || $0.reversed
         }
         let fadeSeconds: TimeInterval = 0.5
@@ -1304,18 +1307,23 @@ enum OfflineZoomRenderer {
                 sessionAnchor = a
             case (nil, nil) where stretchAudioAppender != nil:
                 sessionAnchor = .zero // 变调路径：音轨从 0 起整条追加，锚点取视频首帧后置 0
-            default:
-                throw RenderError.noRenderableSamples
+            case (nil, nil):
+                // 全合成帧文档（全片倒放/定格，reader 无存活样本；无音轨时 stretch 也为
+                // nil）——先不抛错，交给下方计划首帧兜底（评审 I3）。
+                sessionAnchor = .invalid
             }
-            // 锚点纳入合成帧计划首帧（Task 7 评审修复 #1）：firstKeptSample 跳过全部合成
-            // 样本后，首个存活 reader 帧可能属**后继**普通段（前导定格/倒放形态），其折叠
-            // PTS 会让锚点抬到前导段之后——flushSynthFrames 的「早于锚点兜底」会把前导段
-            // 整段静默丢弃。计划首帧即成片最早帧，取 min 把锚点钉回前导段起点。
+            // 锚点纳入合成帧计划首帧（Task 7 评审修复 #1；评审 I3 移到兜底判定前）：
+            // firstKeptSample 跳过全部合成样本后，首个存活 reader 帧可能属**后继**普通段
+            //（前导定格/倒放形态），其折叠 PTS 会让锚点抬到前导段之后——flushSynthFrames
+            // 的「早于锚点兜底」会把前导段整段静默丢弃。计划首帧即成片最早帧，取 min 把
+            // 锚点钉回前导段起点；全合成帧文档则直接用它（`.zero` 兜底无可行性判断）。
             if let firstPlan = synthPlan.first {
                 let planFirst = CMTime(seconds: firstPlan.outputTime, preferredTimescale: 60000)
-                if CMTimeCompare(planFirst, sessionAnchor) < 0 {
+                if sessionAnchor.isValid == false || CMTimeCompare(planFirst, sessionAnchor) < 0 {
                     sessionAnchor = planFirst
                 }
+            } else if sessionAnchor.isValid == false {
+                throw RenderError.noRenderableSamples
             }
             writer.startWriting()
             writer.startSession(atSourceTime: sessionAnchor)
