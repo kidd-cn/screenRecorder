@@ -243,6 +243,48 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(moved.sourceTime(forOutputTime: 7)), 7, accuracy: 1e-9)
     }
 
+    /// A：倒放段所属帧也走内容锚定——段前删除/插入/裁剪/接缝移动后，帧仍控制同一源画面
+    ///（倒放镜像映射），不再停在原位控制别的内容。含倒放段**首帧**（源 == sourceEnd，
+    /// 半开源区间外）的 nextDown 特判。
+    func testReversedKeyframesReanchorThroughContentBeforeIt() throws {
+        // [0,2) + reversed [2,4)；帧 @3.0 ↔ 源 3（倒放：4 − (3−2)）
+        let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                                        EditClip(sourceStart: 2, sourceEnd: 4, reversed: true)],
+                                zoomSegments: [],
+                                keyframes: [EditKeyframe(outputTime: 3, volume: 0.7)])
+        XCTAssertEqual(try XCTUnwrap(base.sourceTime(forOutputTime: 3)), 3, accuracy: 1e-9)
+
+        // 1) 删除倒放段前 [0.5,1) → 倒放输出起点 2→1.5；帧源 3 → 1.5+(4−3)=2.5
+        let deleted = base.removingOutputRange(lower: 0.5, upper: 1.0)
+        XCTAssertEqual(try XCTUnwrap(deleted.keyframes.first).outputTime, 2.5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(deleted.sourceTime(forOutputTime: 2.5)), 3, accuracy: 1e-9,
+                       "删除后帧仍锚源 3（旧实现停 @3.0，内容已变 2.5）")
+
+        // 2) 倒放段前插入 1s → 倒放输出起点 2→3；帧源 3 → 3+(4−3)=4
+        let inserted = base.insertingClip(EditClip(sourceStart: 5, sourceEnd: 6), at: 0)
+        XCTAssertEqual(try XCTUnwrap(inserted.keyframes.first).outputTime, 4, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(inserted.sourceTime(forOutputTime: 4)), 3, accuracy: 1e-9)
+
+        // 3) 裁剪倒放段前片段 [0,2)→[0.5,2) → 倒放输出起点 1.5；帧源 3 → 2.5
+        let trimmed = base.trimmedClip(at: 0, sourceStart: 0.5, sourceEnd: 2)
+        XCTAssertEqual(try XCTUnwrap(trimmed.keyframes.first).outputTime, 2.5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(trimmed.sourceTime(forOutputTime: 2.5)), 3, accuracy: 1e-9)
+
+        // 4) 片头接缝右移到源 0.5（前段缩 0.5s）→ 倒放输出起点 1.5；帧源 3 → 2.5
+        let moved = try XCTUnwrap(base.movingSeam(at: 0, toSourceTime: 0.5))
+        XCTAssertEqual(try XCTUnwrap(moved.keyframes.first).outputTime, 2.5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(moved.sourceTime(forOutputTime: 2.5)), 3, accuracy: 1e-9)
+
+        // 倒放段首帧：源恰为 sourceEnd（半开源区间不认领）——插入前移 1s 后落在新段起点。
+        let head = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2, reversed: true)],
+                                zoomSegments: [],
+                                keyframes: [EditKeyframe(outputTime: 0, volume: 0.4)])
+        XCTAssertEqual(try XCTUnwrap(head.sourceTime(forOutputTime: 0)), 2, accuracy: 1e-9)
+        let headMoved = head.insertingClip(EditClip(sourceStart: 2, sourceEnd: 3), at: 0)
+        XCTAssertEqual(try XCTUnwrap(headMoved.keyframes.first).outputTime, 1, accuracy: 1e-6,
+                       "倒放段首帧（源=sourceEnd）映射到新段起点，不被丢")
+    }
+
     /// movingSeam 定格段守卫（Task 5 派单）：seam 两侧任一 clip 是 frozen 段 → nil
     ///（定格时长不经接缝拖拽改，归时长面板）。
     func testMovingSeamAdjacentFrozenRejected() {

@@ -816,9 +816,10 @@ struct EditDocument: Codable, Equatable {
     /// - **定格段帧**：源时间是常量，`outputTime(forSourceTime:)` 无法寻址定格段（零长
     ///   源区间不认领任何源）→ 按「片段内偏移」重锚到新文档中同一冻结点（同 sourceStart）
     ///   的前/后定格段：前段偏移不变、后段左移删除量；落在被删静帧窗口上的帧丢弃。
-    /// - **倒放段帧**：镜像映射在段首（源 = sourceEnd，不被本段认领）以及相邻源区间重叠
-    ///   时可能给错位置 → 保守保持原 outputTime 并钳到新时长（不追求重锚精度，但绝不
-    ///   因往返编辑持续漂移）。
+    /// - **倒放段帧**（round 3 A）：同样走内容锚定。唯一特判是段首（源恰为 `sourceEnd`，
+    ///   而 `outputTime(forSourceTime:)` 用半开 `s < sourceEnd` 不认领）——把边界源钳到
+    ///   `sourceEnd.nextDown` 再映射（误差仅 1 ulp）。此前「保持原位」会让倒放段前的
+    ///   删除/插入/裁剪/接缝移动后，帧停原位、控制的内容却已改变。
     /// 空/异常帧经 `EditKeyframe.validate` 收口（排序/去重/钳制）。纯函数。
     static func reanchoredKeyframes(_ keyframes: [EditKeyframe],
                                     from old: EditDocument, to new: EditDocument) -> [EditKeyframe] {
@@ -847,13 +848,16 @@ struct EditDocument: Codable, Equatable {
                 }
                 return nil // 落在被删掉的静帧窗口
             }
-            if owner.clip.reversed {
-                var kept = frame
-                kept.outputTime = min(kept.outputTime, newDuration)
-                return kept
+            guard let source = old.sourceTime(forOutputTime: frame.outputTime) else { return nil }
+            // 半开源区间边界：帧在正向段输出终点 / 倒放段输出起点 → source == sourceEnd，
+            // `outputTime(forSourceTime:)` 不认领该值 → nextDown 落回本段再映射（A）。
+            var anchor = source
+            if source >= owner.clip.sourceEnd, owner.clip.sourceEnd > owner.clip.sourceStart {
+                anchor = owner.clip.sourceEnd.nextDown
+            } else if source < owner.clip.sourceStart {
+                anchor = owner.clip.sourceStart
             }
-            guard let source = old.sourceTime(forOutputTime: frame.outputTime),
-                  let output = new.outputTime(forSourceTime: source) else { return nil }
+            guard let output = new.outputTime(forSourceTime: anchor) else { return nil }
             var reanchored = frame
             reanchored.outputTime = output
             return reanchored
