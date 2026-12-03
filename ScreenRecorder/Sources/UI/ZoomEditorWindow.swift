@@ -2694,7 +2694,7 @@ struct ZoomEditorView: View {
         Button {
             // 占位：AI 编辑 / AI 效果暂未实现
         } label: {
-            Text(title)
+            Text(LocalizedStringKey(title))
                 .font(.system(size: 11))
                 .foregroundStyle(OmiStyle.subtleText)
                 .lineLimit(1)
@@ -3010,7 +3010,7 @@ struct ZoomEditorView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(isCapsule ? "圆角样式：胶囊（当前）" : "圆角样式：圆角矩形（当前）")
+        .help(LocalizedStringKey(isCapsule ? "圆角样式：胶囊（当前）" : "圆角样式：圆角矩形（当前）"))
     }
 
     /// 混合行：`Toggle("混合")` + 六模式 Picker + ↺（Ruling X：不做预览近似——预览是
@@ -3305,9 +3305,9 @@ struct ZoomEditorView: View {
                 Image(systemName: model.isRecordingVoiceover ? "stop.circle.fill" : "mic.circle")
                     .foregroundStyle(model.isRecordingVoiceover ? Color.red : OmiStyle.accent)
             }
-            .help(model.isRecordingVoiceover
+            .help(LocalizedStringKey(model.isRecordingVoiceover
                 ? "停止配音录制"
-                : "开始配音录制（从播放头所在位置开始，到片尾自动停止）")
+                : "开始配音录制（从播放头所在位置开始，到片尾自动停止）"))
             Divider().frame(height: 16)
             // 右端：缩小 / 既有滑杆 / 放大 / ⋮（1…200，×÷1.2；滑动与 ± 同步钳制）。
             Button {
@@ -3355,7 +3355,7 @@ struct ZoomEditorView: View {
             Image(systemName: symbol)
         }
         .disabled(true)
-        .help(help)
+        .help(LocalizedStringKey(help))
     }
 
     // MARK: 播放行

@@ -88,7 +88,7 @@ private struct InspectorIconButton: View {
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
-        .help(help)
+        .help(LocalizedStringKey(help))
     }
 }
 
@@ -236,7 +236,7 @@ struct CapcutNumberField: View {
                 .frame(width: Self.stepperWidth, height: Self.height / 2)
         }
         .buttonStyle(.plain)
-        .help(help)
+        .help(LocalizedStringKey(help))
     }
 
     /// 宽松解析：剔掉单位等非数字字符（"100%" → 100；"0.0°" → 0.0），剩余不是数则 nil。
@@ -296,7 +296,8 @@ struct PropertyRow<Content: View>: View {
 
     var body: some View {
         HStack(spacing: Self.spacing) {
-            Text(label)
+            // 标签由调用方以 String 传入（非字面量）——显式走本地化表，否则英文环境恒显示中文。
+            Text(LocalizedStringKey(label))
                 .font(.caption)
                 .foregroundStyle(OmiStyle.subtleText)
                 .lineLimit(1)
@@ -402,6 +403,6 @@ struct AlignmentButtonRow: View {
         }
         .buttonStyle(.plain)
         .disabled(!item.isEnabled)
-        .help(item.help)
+        .help(LocalizedStringKey(item.help))
     }
 }
