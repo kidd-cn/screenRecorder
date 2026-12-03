@@ -365,6 +365,10 @@ final class ZoomEditorModel: ObservableObject {
     private let voiceoverRecorder = VoiceoverRecorder()
     /// 本次录制的起点（成品时间轴秒；start 时记播放头，stop 时随 EditVoiceover 落库——Ruling L）。
     private var voiceoverRecordingStart: TimeInterval = 0
+    /// 配音录制期间的配乐播放器（规格 B8：录制时原声+配乐照常播放；停止录制即释放）。
+    private var voiceoverMusicPlayer: AVAudioPlayer?
+    /// 录制期间配乐 URL 的 security-scoped 访问释放闭包（`resolveMusicAccess()` 返回）。
+    private var voiceoverMusicAccessStop: (() -> Void)?
     /// 音量关键帧（成品时间轴；空 = 自动首尾淡入淡出；批次 4c-2）。
     @Published private(set) var keyframes: [EditKeyframe] = []
     /// 接缝转场（键 = 接缝下标；批次 4c-2）。
@@ -566,6 +570,7 @@ final class ZoomEditorModel: ObservableObject {
     ///（草稿已随每次编辑即时落盘，关窗无额外持久化动作）。
     func prepareForClose() {
         if isRecordingVoiceover { stopVoiceoverRecording() }
+        stopVoiceoverMusicPlayback() // 防御：非录制态残留的配乐播放器一并收掉
         player.pause()
         resetPreviewRateState()
         isPlaying = false
@@ -767,10 +772,51 @@ final class ZoomEditorModel: ObservableObject {
 
     func removeMusic() {
         applyClipEdit { $0.backgroundMusic = nil }
+        if isRecordingVoiceover { stopVoiceoverMusicPlayback() }
     }
 
     func setMusicVolume(_ volume: Double) {
-        applyClipEdit { $0.backgroundMusic?.volume = min(max(volume, 0), 1) }
+        let clamped = min(max(volume, 0), 1)
+        applyClipEdit { $0.backgroundMusic?.volume = clamped }
+        // 录制中调音量 → 同步播放器（规格 B8：原声+配乐照常播放）
+        voiceoverMusicPlayer?.volume = Float(clamped)
+    }
+
+    // MARK: 配音录制配乐（规格 B8：录制时原声+配乐照常播放）
+
+    /// 配乐入点偏移（纯函数）：配音录制从播放头开始，配乐循环铺满（`numberOfLoops = -1`），
+    /// 起播位置按配乐时长取模对齐播放头。非有限 / 非正时长 / 负播放头 → 0。可测缝。
+    static func musicStartOffset(playhead: TimeInterval, musicDuration: TimeInterval) -> TimeInterval {
+        guard playhead.isFinite, playhead > 0, musicDuration.isFinite, musicDuration > 0 else { return 0 }
+        return playhead.truncatingRemainder(dividingBy: musicDuration)
+    }
+
+    /// 配音录制开始 → 起播配乐（无配乐 / 书签解析失败 → 无操作）。复用既有播放起停时机：
+    /// `startVoiceoverRecording` 起播后调用、`stopVoiceoverRecording` 停止。
+    private func startVoiceoverMusicPlayback() {
+        stopVoiceoverMusicPlayback()
+        guard let music = backgroundMusic, let access = resolveMusicAccess() else { return }
+        do {
+            let player = try AVAudioPlayer(contentsOf: access.url)
+            player.numberOfLoops = -1 // 循环铺满
+            player.volume = Float(music.volume)
+            player.currentTime = Self.musicStartOffset(playhead: playhead, musicDuration: player.duration)
+            player.prepareToPlay()
+            player.play()
+            voiceoverMusicPlayer = player
+            voiceoverMusicAccessStop = access.stop // 全程持有 security-scoped 访问
+        } catch {
+            NSLog("Editor: 配音录制配乐起播失败：\(error)")
+            access.stop()
+        }
+    }
+
+    /// 停止配乐播放并释放 security-scoped 访问（停止录制 / 关窗 / 移除配乐时调用）。
+    private func stopVoiceoverMusicPlayback() {
+        voiceoverMusicPlayer?.stop()
+        voiceoverMusicPlayer = nil
+        voiceoverMusicAccessStop?()
+        voiceoverMusicAccessStop = nil
     }
 
     // MARK: 配音（Task 11：录制跟随播放头——Ruling L；安全替换归录制器——Ruling N）
@@ -814,6 +860,7 @@ final class ZoomEditorModel: ObservableObject {
         }
         isRecordingVoiceover = true
         voiceoverStartFailure = nil // 成功启动 → 清掉上一次失败提示
+        startVoiceoverMusicPlayback() // 规格 B8：录制时配乐照常播放（原声由播放器照常出）
     }
 
     /// 停止录制配音：暂停播放 → 录制器收尾（时长达标才替换正式文件，否则 nil）→ 有结果则落库
@@ -821,6 +868,7 @@ final class ZoomEditorModel: ObservableObject {
     func stopVoiceoverRecording() {
         guard isRecordingVoiceover else { return }
         endPlayback()
+        stopVoiceoverMusicPlayback()
         if let url = voiceoverRecorder.stop() {
             landVoiceover(fileName: url.lastPathComponent,
                           volume: voiceover?.volume ?? 1,

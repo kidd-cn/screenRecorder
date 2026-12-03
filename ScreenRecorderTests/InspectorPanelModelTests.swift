@@ -765,6 +765,22 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertGreaterThan(model.playhead, 2.0, "播放头跟随拖动落点（不回窗首 1.0）")
     }
 
+    // MARK: 配音录制配乐（规格 B8 / 评审 I5）
+
+    /// 配乐循环入点按播放头对配乐时长取模（可测纯函数缝；播放本体留真机）。
+    func testVoiceoverMusicStartOffsetWrapsByTrackDuration() {
+        XCTAssertEqual(ZoomEditorModel.musicStartOffset(playhead: 0, musicDuration: 12), 0)
+        XCTAssertEqual(ZoomEditorModel.musicStartOffset(playhead: 3, musicDuration: 12), 3, accuracy: 1e-9)
+        XCTAssertEqual(ZoomEditorModel.musicStartOffset(playhead: 15, musicDuration: 12), 3, accuracy: 1e-9,
+                       "第 2 圈：15 − 12 = 3")
+        XCTAssertEqual(ZoomEditorModel.musicStartOffset(playhead: 12, musicDuration: 12), 0, accuracy: 1e-9)
+        XCTAssertEqual(ZoomEditorModel.musicStartOffset(playhead: -1, musicDuration: 12), 0)
+        XCTAssertEqual(ZoomEditorModel.musicStartOffset(playhead: .nan, musicDuration: 12), 0)
+        XCTAssertEqual(ZoomEditorModel.musicStartOffset(playhead: 5, musicDuration: 0), 0,
+                       "未知时长（0）→ 从头播")
+        XCTAssertEqual(ZoomEditorModel.musicStartOffset(playhead: 5, musicDuration: .infinity), 0)
+    }
+
     // MARK: 配音落库（Task 17：模型缝——三字段携带 + 起点收口）
 
     /// 落库缝三字段携带：文件名 / 音量 / 起点都写进文档，且经 `clipsDocument` 回读仍在
