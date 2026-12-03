@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 
 @testable import Hummingbird
@@ -638,6 +639,130 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertFalse(model.isPlaying, "一拍 tick 内接受原生暂停（不依赖 0.25s 观察器）")
         XCTAssertEqual(model.player.rate, 0, accuracy: 1e-9,
                        "ticker 不得把已暂停播放器的 rate 写回（否则暂停被抢回）")
+    }
+
+    // MARK: 合成窗播放端到端（评审 I4：真实 AVPlayer + 手动 ticker 接线）
+
+    /// 构造 `[normal [0,1), frozen@1 0.5s, reversed [1,2), normal [2,4)]`（4s 夹具）：
+    /// 定格窗输出 [1,1.5)、倒放窗 [1.5,2.5) 相邻，尾随普通段 [2.5,4.5)。
+    @MainActor
+    private func makeAdjacentSynthPlaybackModel() async throws -> ZoomEditorModel {
+        let (model, _) = try await makeModel()
+        model.seek(to: 1)
+        model.freezeAtPlayhead(duration: 0.5) // [0,1) + frozen@1(0.5) + [1,4)
+        model.seek(to: 2.5)                  // 源 2 的输出位置（定格窗尾 1.5 + 1）
+        model.splitAtPlayhead()              // [0,1) + frozen + [1,2) + [2,4)
+        model.seek(to: 1.6)                  // 落在源 [1,2) 段
+        model.selectedClipIndex = nil        // 清掉 freeze 留下的选中（否则目标错位）
+        model.toggleReversedAtPlayhead()     // 该段倒放
+        let document = model.clipsDocument
+        XCTAssertEqual(document.clips.count, 4)
+        XCTAssertEqual(document.clips[1].frozenDuration, 0.5)
+        XCTAssertTrue(document.clips[2].reversed, "夹具：定格窗后紧邻倒放窗")
+        XCTAssertEqual(document.clips[2].sourceStart, 1, accuracy: 1e-9)
+        XCTAssertEqual(document.clips[2].sourceEnd, 2, accuracy: 1e-9)
+        return model
+    }
+
+    /// 端到端 ticker：连续播放**进入**合成窗首 → 窗内推进 → 相邻合成窗直接切换 →
+    /// 窗尾**退出并恢复播放**。全部经真实 AVPlayer + `playbackTick()`（Timer 亦在跑，
+    /// 手动拍只是确定性的额外一拍），钉住 Task 15 最复杂运行时路径的接线。
+    @MainActor
+    func testTickerEntersAdvancesSwitchesAndExitsSynthWindows() async throws {
+        let model = try await makeAdjacentSynthPlaybackModel()
+        let document = model.clipsDocument
+        model.seek(to: 0.8)
+        model.togglePlay()
+        defer { if model.isPlaying { model.togglePlay() } }
+
+        // 进入：轮询 tick 直至播放头落在定格窗内（进入时被钉到窗首 1.0）
+        var entered = false
+        for _ in 0..<250 {
+            model.playbackTick()
+            if SynthPlaybackClock.window(containing: model.playhead, document: document) != nil {
+                entered = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(entered, "连续播放应穿越进入定格合成窗")
+        XCTAssertTrue(model.isPlaying, "合成窗内播放继续（虚拟时钟）")
+        XCTAssertEqual(model.playhead, 1.0, accuracy: 0.05, "从窗首进入（不是映射跳变后的窗尾）")
+
+        // 推进：墙钟虚拟时钟把播放头向前推（播放器已暂停，不靠它推进）
+        let before = model.playhead
+        try await Task.sleep(for: .milliseconds(150))
+        model.playbackTick()
+        XCTAssertGreaterThan(model.playhead, before, "合成窗内播放头由虚拟时钟推进")
+        XCTAssertLessThan(model.playhead, 1.5 + 1e-6, "仍在定格窗内")
+
+        // 相邻合成窗直接切换：越过定格窗尾 → 播放头进入紧邻的倒放窗（[1.5,2.5)）且仍在播
+        var switched = false
+        for _ in 0..<250 {
+            model.playbackTick()
+            if let window = SynthPlaybackClock.window(containing: model.playhead, document: document),
+               window.reversed {
+                switched = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(switched, "定格窗尾应直接切到相邻倒放窗")
+        XCTAssertTrue(model.isPlaying, "相邻合成窗切换期间播放不断")
+        XCTAssertGreaterThanOrEqual(model.playhead, 1.5 - 1e-6)
+        XCTAssertLessThan(model.playhead, 2.5)
+
+        // 窗尾退出并恢复播放：倒放窗 [1.5,2.5) 结束后进入普通尾段，播放头不退回窗内
+        var exited = false
+        for _ in 0..<300 {
+            model.playbackTick()
+            if SynthPlaybackClock.window(containing: model.playhead, document: document) == nil,
+               model.playhead >= 2.5 - 1e-6 {
+                exited = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(exited, "倒放窗尾应退出到普通段")
+        XCTAssertTrue(model.isPlaying, "退出合成窗后恢复播放")
+        XCTAssertGreaterThanOrEqual(model.playhead, 2.5 - 1e-6, "恢复闸/钳制：播放头不退回倒放窗")
+    }
+
+    /// 端到端 ticker：播放器**原生控件拖动**（不经过模型 seek → 无 pending 跟踪）跨过合成窗
+    /// 时必须按 seek 处理，不得被判定为「穿越」而强行回窗首重播（评审 I4 接线；
+    /// 变异：删掉未跟踪跳变分支的 `entrySuppressed = true` → 本测试变红）。
+    @MainActor
+    func testTickerTreatsNativeDragAcrossSynthWindowAsSeek() async throws {
+        let (model, _) = try await makeModel()
+        model.seek(to: 1)
+        model.freezeAtPlayhead(duration: 0.5) // [0,1) + frozen@1(0.5) + [1,4)
+        let document = model.clipsDocument
+        XCTAssertEqual(document.clips[1].frozenDuration, 0.5)
+        model.seek(to: 0.5)
+        try await Task.sleep(for: .milliseconds(120)) // 模型 seek 落定（pending 闸解除）
+        model.togglePlay()
+        defer { if model.isPlaying { model.togglePlay() } }
+        try await Task.sleep(for: .milliseconds(80))
+        model.playbackTick() // 建立 lastPlaybackSourceTime（≈0.5）
+        XCTAssertTrue(model.isPlaying)
+
+        // 原生拖动：直接 seek 播放器到源 2.0（成品 1.5+(2−1)=2.5），不经过模型 seek。
+        model.player.seek(to: CMTime(seconds: 2.0, preferredTimescale: 600),
+                          toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        // 原生 seek 异步落定（期间真实 ticker 也可能跑过——它才是被测对象）；等到位置生效
+        // 后再补一拍确定性 tick。
+        var landed = false
+        for _ in 0..<100 {
+            if abs(model.player.currentTime().seconds - 2.0) < 0.1 { landed = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(landed, "原生拖动已生效（模型未跟踪）")
+        model.playbackTick() // 确定性「拖动后下一拍」
+
+        XCTAssertTrue(model.isPlaying, "拖动不应被当成暂停")
+        XCTAssertNil(SynthPlaybackClock.window(containing: model.playhead, document: document),
+                     "未跟踪跳变不得被误判为穿越合成窗")
+        XCTAssertGreaterThan(model.playhead, 2.0, "播放头跟随拖动落点（不回窗首 1.0）")
     }
 
     // MARK: 配音落库（Task 17：模型缝——三字段携带 + 起点收口）
