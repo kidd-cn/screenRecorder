@@ -1346,6 +1346,78 @@ final class OfflineZoomRendererTests: XCTestCase {
         }
     }
 
+    /// Q1（快赢批）：合成帧叠加 zoom 段（自动缩放）——zoom 段锚在**源时间轴**、内容锚定，
+    /// 定格/倒放帧按其 `sourceTime` 与 reader 帧同一查表（appendVideo 的 oriented → zoom →
+    /// canvasScale 顺序）。夹具 [normal [0,0.5) + frozen@0.5 (1.0s) + reversed [0.5,1.5)] →
+    /// 成片 2.5s；zoom 段 A [0.4,0.6)（frozen 点 0.5 恰在满档位处：窗收敛到段长一半、
+    /// fromStart == effectiveIn → progress ≈ 1）+ B [0.6,1.5)（倒放探针源 1.0667 落段中段
+    /// → progress = 1），均 1.9 档、中心 (0.5,0.5)。与「无 zoom 段」对照渲染逐探针判别：
+    /// - 定格帧（输出 1.0，源 frame 15 标记中心 92.8px）：无 zoom 标记在 [83.2,102.4]、
+    ///   满档放大后移到 [14.1,50.6] → x32 标记/x92 背景翻转；
+    /// - 倒放帧（输出 1.9333，源 frame 32 中心 77.3px）：无 zoom 标记在 [67.7,86.9]、
+    ///   放大后 [−15.3,21.2] → x2 标记/x78 背景翻转；
+    /// - 普通段（输出 1/30，源 frame 1 标记中心 81.3px）两渲染同位 → 不受影响。
+    /// 变异（flush 链去掉 zoom 查表）→ 合成帧探针全回无 zoom 位 → 红。
+    func testRenderSynthFramesApplyZoomSegments() async throws {
+        let sourceURL = directory.appendingPathComponent("合成帧zoom夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 0.5),
+                     EditClip(sourceStart: 0.5, sourceEnd: 0.5, frozenDuration: 1.0),
+                     EditClip(sourceStart: 0.5, sourceEnd: 1.5, reversed: true)]
+        let document = EditDocument.validate(EditDocument(clips: clips, zoomSegments: []))
+        XCTAssertEqual(document.outputDuration, 2.5, accuracy: 1e-9, "夹具文档成片时长")
+        let zoomSegments = [
+            ZoomSegment(start: 0.4, end: 0.6, level: 1.9, center: CGPoint(x: 0.5, y: 0.5)),
+            ZoomSegment(start: 0.6, end: 1.5, level: 1.9, center: CGPoint(x: 0.5, y: 0.5)),
+        ]
+
+        func render(_ segments: [ZoomSegment], name: String) async throws -> URL {
+            try await OfflineZoomRenderer.render(
+                sourceURL: sourceURL,
+                segments: segments,
+                clips: clips,
+                destinationURL: directory.appendingPathComponent(name),
+                options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+                progress: { _ in },
+                context: CIContext(options: [.useSoftwareRenderer: true]))
+        }
+        let plainURL = try await render([], name: "合成帧zoom_无缩放.mp4")
+        let zoomedURL = try await render(zoomSegments, name: "合成帧zoom_有缩放.mp4")
+
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: zoomedURL))
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let plainGenerator = AVAssetImageGenerator(asset: AVURLAsset(url: plainURL))
+        plainGenerator.appliesPreferredTrackTransform = true
+        plainGenerator.requestedTimeToleranceBefore = .zero
+        plainGenerator.requestedTimeToleranceAfter = .zero
+
+        // 定格帧（合成帧路径，输出恰为计划帧 PTS）
+        let frozenZoomed = try await generator.image(at: CMTime(seconds: 1.0, preferredTimescale: 600)).image
+        let frozenPlain = try await plainGenerator.image(at: CMTime(seconds: 1.0, preferredTimescale: 600)).image
+        try assertPixel(frozenZoomed, x: 32, y: 90, near: marker, "定格帧 zoom 后标记放大移到 x32")
+        try assertPixel(frozenZoomed, x: 92, y: 90, near: background, "定格帧 zoom 后原标记位 x92 出画 → 背景")
+        try assertPixel(frozenPlain, x: 32, y: 90, near: background, "对照：无 zoom 段定格帧 x32 背景")
+        try assertPixel(frozenPlain, x: 92, y: 90, near: marker, "对照：无 zoom 段定格帧 x92 标记（原位）")
+
+        // 倒放帧（合成帧路径，镜像源帧经 flush 写入）
+        let reversedTime = CMTime(value: 116000, timescale: 60000) // 计划帧 k=13 → 输出 1.9333 / 源 1.0667
+        let reversedZoomed = try await generator.image(at: reversedTime).image
+        let reversedPlain = try await plainGenerator.image(at: reversedTime).image
+        try assertPixel(reversedZoomed, x: 2, y: 90, near: marker, "倒放帧 zoom 后标记放大移到画布左缘 x2")
+        try assertPixel(reversedZoomed, x: 78, y: 90, near: background, "倒放帧 zoom 后原标记位 x78 出画 → 背景")
+        try assertPixel(reversedPlain, x: 2, y: 90, near: background, "对照：无 zoom 段倒放帧 x2 背景")
+        try assertPixel(reversedPlain, x: 78, y: 90, near: marker, "对照：无 zoom 段倒放帧 x78 标记（原位）")
+
+        // 普通段不受影响（zoom 段 [0.4,…) 不含源 1/30）：有 zoom 渲染里仍是原位标记
+        let normalZoomed = try await generator.image(at: CMTime(value: 2000, timescale: 60000)).image
+        let normalPlain = try await plainGenerator.image(at: CMTime(value: 2000, timescale: 60000)).image
+        try assertPixel(normalZoomed, x: 81, y: 90, near: marker, "普通段 1/30s：zoom 段未触及 → 标记原位")
+        try assertPixel(normalZoomed, x: 32, y: 90, near: background, "普通段：x32 背景（未误染 zoom）")
+        try assertPixel(normalPlain, x: 81, y: 90, near: marker, "对照：无 zoom 渲染同位标记（两渲染一致）")
+    }
+
     /// 评审 I3：无音轨（纯视频）源上的定格/倒放此前 100% 导出失败——`needsPitchPreservedAudio`
     /// 无条件走离线音频渲染器，其 `AVAudioFile(forReading:)` 对无音轨源抛 CoreAudio 错误。
     /// 修复：无音轨完全跳过音频分支，锚点兜底改用合成帧计划首帧（全合成帧文档）。

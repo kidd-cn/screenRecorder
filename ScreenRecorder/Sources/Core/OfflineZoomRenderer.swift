@@ -1135,6 +1135,19 @@ enum OfflineZoomRenderer {
             return buffer
         }
 
+        /// zoom 查表（快赢批 Q1 提为局部函数——reader 帧与合成帧**同一函数**，不留第二份
+        /// 拷贝）：该源时刻所在 segment 的进度 → contentTransform（CI 画布 y 向上，
+        /// bounds = 源可视尺寸；源时间轴查找——zoom 段锚在源时间轴，片段流映射不改源坐标）。
+        func zoomTransform(atSourceTime t: Double) -> CGAffineTransform? {
+            timeline.first(where: { $0.start <= t && t < $0.end }).flatMap { segment in
+                ZoomTransforms.contentTransform(
+                    center: segment.center,
+                    level: CGFloat(segment.level),
+                    progress: zoomProgress(for: segment, at: t),
+                    in: CGRect(origin: .zero, size: orientedSize))
+            }
+        }
+
         // 转场窗口 + 溶解取帧器（对侧帧经独立 generator 取；容差 1/60 保可靠）
         let transitionWindows = OfflineZoomRenderer.transitionWindows(
             clips: editDocument.clips, transitions: editDocument.transitions)
@@ -1171,7 +1184,9 @@ enum OfflineZoomRenderer {
         var synthCursor = 0
 
         /// 冲刷合成帧（Task 7）：把计划中 `outputTime < beforeOutput` 的尚未写入帧按序经
-        /// generator 取源帧 → 输出像素缓冲（CI：画面变换 + 混合 + 调整，与 reader 帧同
+        /// generator 取源帧 → 输出像素缓冲（CI：zoom 查表（快赢批 Q1——合成帧按其
+        /// `sourceTime` 与 reader 帧同一查表/concat 顺序：zoom 段锚在源时间轴、内容锚定，
+        /// 定格/倒放经过缩放段画面同样缩放）+ 画面变换 + 混合 + 调整，与 reader 帧同
         /// 路径）→ adaptor 追加。调用时机：每个**将写入**的 reader 样本前（保证成品 PTS
         /// 单调递增——合成帧先于其后继的 reader 帧）、reader 耗尽后（尾段剩余）。
         /// 合成帧恒走渲染路径（generator 出 CGImage 须转像素缓冲，无直通可言）；取帧
@@ -1189,8 +1204,9 @@ enum OfflineZoomRenderer {
                 // preferredTransform 旋转——此处只做 reader 侧 orientedTransform 的**min 补偿**
                 // 对应物（平移到原点），不再叠 orientedTransform（否则双重变换）；maximumSize
                 // 对奇数宽会向下取整 → 等比放大到 ≥ orientedSize 后裁到画布（放大后覆盖
-                // 全画布，无需补边）。随后与 reader 帧同样过 canvasScale 到输出尺寸——合成帧
-                // 与 reader 帧同一几何口径（本应用成片恒 identity，两路径等价）。
+                // 全画布，无需补边）。随后与 reader 帧同序叠 zoom（`zoomTransform(
+                // atSourceTime:)`，oriented → zoom → canvasScale）与 canvasScale 到输出
+                // 尺寸——合成帧与 reader 帧同一几何口径（本应用成片恒 identity，两路径等价）。
                 let width = image.extent.width
                 let height = image.extent.height
                 if width > 0, height > 0, width < orientedSize.width || height < orientedSize.height {
@@ -1202,7 +1218,8 @@ enum OfflineZoomRenderer {
                         translationX: -image.extent.origin.x, y: -image.extent.origin.y))
                 }
                 image = image.cropped(to: CGRect(origin: .zero, size: orientedSize))
-                    .transformed(by: canvasScale)
+                image = image.transformed(by: zoomTransform(atSourceTime: frame.sourceTime) ?? .identity)
+                image = image.transformed(by: canvasScale)
                 let frameTransform = editDocument.effectiveTransform(atOutputTime: frame.outputTime)
                 if !frameTransform.isIdentity || blendMode != .normal {
                     image = OfflineZoomRenderer.applyingFrameTransform(
@@ -1466,17 +1483,10 @@ enum OfflineZoomRenderer {
                 lastKeptTick = tick
             }
 
-            // 缩放变换（与实时同一真源，源时间轴查找——片段流映射不改源坐标）：该时刻
-            // 所在 segment 的进度 → contentTransform（CI 画布 y 向上，bounds = 源可视尺寸）。
-            let zoomTransform = timeline.first(where: { $0.start <= t && t < $0.end }).flatMap { segment in
-                ZoomTransforms.contentTransform(
-                    center: segment.center,
-                    level: CGFloat(segment.level),
-                    progress: zoomProgress(for: segment, at: t),
-                    in: CGRect(origin: .zero, size: orientedSize))
-            }
+            // 缩放变换（与实时同一真源，源时间轴查找——片段流映射不改源坐标；查表在
+            // `zoomTransform(atSourceTime:)`——reader 帧与合成帧同一函数）。
             let total = orientedTransform
-                .concatenating(zoomTransform ?? .identity)
+                .concatenating(zoomTransform(atSourceTime: t) ?? .identity)
                 .concatenating(canvasScale)
 
             // 画面变换（剪映 02.png「画面」面板）：缩放/位置/旋转/圆角——画布不变、余处填黑。
