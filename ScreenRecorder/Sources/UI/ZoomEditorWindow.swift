@@ -2028,7 +2028,19 @@ final class ZoomEditorModel: ObservableObject {
         // **两拍去抖**才接受（见 `playerPausedTickCount`；`play()` 到真正开播之间偶发
         // 一拍 `.paused`），停表并清速率缓存。必须放在合成窗分支之后——合成窗内播放器
         // 是我们主动 `pause()` 的，不能当成用户暂停（那会中断定格/倒放虚拟时钟）。
+        // 合成窗退出后的**恢复落定窗**同样豁免（快赢批 round 2 实测）：exitSynthWindow
+        // 的恢复 seek 落定 → 传输重启之间播放器有几十毫秒 `.paused` 瞬态，负载下超过
+        // 两拍，去抖会把模型自己主动的恢复误判成用户暂停——播放自己停（实测失败态
+        // `isPlaying=false` 而 `timeControlStatus` 已 `.playing`）。恢复闸
+        // （`synthExitResumePlayhead`）未释放前不计数，语义同上方 pendingSeek 豁免；
+        // 用户此刻真按暂停，闸释放（传输重启后的下一拍）即被接受，延迟不可感知。
         if player.timeControlStatus == .paused {
+            if synthExitResumePlayhead != nil {
+                playerPausedTickCount = 0
+                followPlayheadIfNeeded()
+                checkVoiceoverAutoStop()
+                return
+            }
             playerPausedTickCount += 1
             if playerPausedTickCount >= 2 {
                 playerPausedTickCount = 0
@@ -2366,7 +2378,13 @@ final class ZoomEditorModel: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 let status = self.player.timeControlStatus
-                if self.synthWindow == nil {
+                // 合成窗退出后的**恢复落定窗**（synthExitResumePlayhead 未释放）不回写
+                // isPlaying（快赢批 round 2 实测）：恢复 seek 落定 → 传输重启之间播放器
+                // 有几十毫秒 `.paused` 瞬态，0.25s 观察器恰好落在窗里会把模型自己主动的
+                // 恢复写成「已停止」（ticker 随 playbackTick 的 guard 停表、播放头停在
+                // 窗尾，0.25s 后才被下一次观察器扶正）——豁免语义与 playbackTick 原生
+                // 暂停去抖的恢复豁免同一闸；闸释放（传输重启后的下一拍）后照常回写。
+                if self.synthWindow == nil, self.synthExitResumePlayhead == nil {
                     self.isPlaying = status == .playing
                     // 原生控件（AVPlayerView 悬浮播放键）起播：补挂 ticker。
                     if self.isPlaying, self.playbackTicker == nil {
@@ -2378,7 +2396,7 @@ final class ZoomEditorModel: ObservableObject {
                         // 分支只停表——配乐在此补齐（缓冲 .waiting… 不算暂停，不停）。
                         if status == .paused { self.pauseVoiceoverMusic() }
                     }
-                } else {
+                } else if self.synthWindow != nil {
                     self.isPlaying = true // 合成窗内播放器故意暂停，播放仍在进行
                 }
                 if self.playbackTicker == nil, self.pendingSeekSource == nil,

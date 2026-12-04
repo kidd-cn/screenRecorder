@@ -740,6 +740,15 @@ final class InspectorPanelModelTests: XCTestCase {
     /// 端到端 ticker：连续播放**进入**合成窗首 → 窗内推进 → 相邻合成窗直接切换 →
     /// 窗尾**退出并恢复播放**。全部经真实 AVPlayer + `playbackTick()`（Timer 亦在跑，
     /// 手动拍只是确定性的额外一拍），钉住 Task 15 最复杂运行时路径的接线。
+    /// 去脆（快赢批 round 2，控制者复跑打回）：两处时序脆弱。
+    /// ① 窗内推进段曾用「固定睡 150ms + 断言 playhead < 1.5」的绝对上界——负载下睡眠
+    ///    超时 >0.35s 时 30Hz 墙钟已把播放头推出窗外，断言必红。改为**推进性轮询**：
+    ///    紧跟进入先拍一拍钉「窗首锚点生效且仍在窗内」，随后逐拍轮询到退出（>1.5+ε），
+    ///    每拍断言单调不减（墙钟推进语义）并要求观察到窗内渐进推进（严格离开窗首、
+    ///    未到窗尾）——负载下只会「晚一点退出」。
+    /// ② 窗尾退出检测曾逐拍喂手动 tick——恢复落定窗（seek 落定 → 传输重启）的 `.paused`
+    ///    瞬态会被两拍去抖当成用户暂停，模型亲手掐死自己的恢复（详见退出段注释）。
+    ///    改纯观察，节拍与生产一致。
     @MainActor
     func testTickerEntersAdvancesSwitchesAndExitsSynthWindows() async throws {
         let model = try await makeAdjacentSynthPlaybackModel()
@@ -773,12 +782,37 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertTrue(model.isPlaying, "合成窗内播放继续（虚拟时钟）")
         XCTAssertEqual(model.playhead, 1.0, accuracy: 0.05, "从窗首进入（不是映射跳变后的窗尾）")
 
-        // 推进：墙钟虚拟时钟把播放头向前推（播放器已暂停，不靠它推进）
-        let before = model.playhead
-        try await Task.sleep(for: .milliseconds(150))
+        // 推进（去脆 round 2）：紧跟进入先拍一拍——墙钟虚拟时钟从**窗首锚点**起推
+        //（播放器已暂停，不靠它推进），此刻仍在窗内（紧跟进入的两拍之间不依赖睡眠时长）。
         model.playbackTick()
-        XCTAssertGreaterThan(model.playhead, before, "合成窗内播放头由虚拟时钟推进")
-        XCTAssertLessThan(model.playhead, 1.5 + 1e-6, "仍在定格窗内")
+        XCTAssertGreaterThan(model.playhead, 1.0, "窗首锚点生效：播放头离开 1.0（虚拟时钟起推）")
+        XCTAssertLessThanOrEqual(model.playhead, 1.5 + 1e-6, "紧跟进入仍在定格窗内")
+
+        // 随后轮询到退出定格窗（> 1.5 + ε）：每拍断言播放头单调不减（墙钟推进语义——
+        // 不回退），且未退出前不越过窗尾上界（此刻仍在窗内不依赖睡眠时长）；并要求
+        // 至少一拍观察到**窗内渐进推进**（严格离开窗首、未到窗尾）——变异「窗内推进
+        // 去掉（退出立即触发）」→ 该断言红（播放头直接 1.0 → 窗尾，无窗内观测）。
+        var previousInWindow = model.playhead
+        var observedInWindowAdvance = false
+        var exitedFrozen = false
+        for _ in 0..<300 {
+            model.playbackTick()
+            let current = model.playhead
+            XCTAssertGreaterThanOrEqual(current, previousInWindow - 1e-9,
+                                        "合成窗内播放头单调不减（墙钟推进语义）")
+            if current > 1.5 + 1e-6 {
+                exitedFrozen = true
+                break
+            }
+            XCTAssertLessThanOrEqual(current, 1.5 + 1e-6, "未退出定格窗前不越过窗尾")
+            if current > 1.0 + 0.01, current < 1.5 - 0.01 {
+                observedInWindowAdvance = true
+            }
+            previousInWindow = current
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(exitedFrozen, "定格窗应由虚拟墙钟推进到退出（轮询到 > 1.5 + ε）")
+        XCTAssertTrue(observedInWindowAdvance, "窗内观察到渐进推进（不是立即跳到窗尾）")
 
         // 相邻合成窗直接切换：越过定格窗尾 → 播放头进入紧邻的倒放窗（[1.5,2.5)）且仍在播
         var switched = false
@@ -796,18 +830,25 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(model.playhead, 1.5 - 1e-6)
         XCTAssertLessThan(model.playhead, 2.5)
 
-        // 窗尾退出并恢复播放：倒放窗 [1.5,2.5) 结束后进入普通尾段，播放头不退回窗内
+        // 窗尾退出并恢复播放：倒放窗 [1.5,2.5) 结束后进入普通尾段，播放头不退回窗内。
+        // 去脆（round 2 深挖，控制者复跑打回 + 本机 6 连跑 2 红）：退出→恢复的落定窗里
+        // 播放器有几十毫秒的 `.paused` 瞬态（恢复 seek 落定 → 传输重启），ticker 的原生
+        // 暂停两拍去抖（≈66ms，见 testNativePauseIsAcceptedAfterTwoTicks 注释）在测试
+        // **额外手动拍**（20ms 轮询）密集喂入时会把模型自己主动的恢复误判成用户暂停——
+        // 实测失败态 isPlaying=false 而 timeControlStatus == .playing（传输明明已重启）。
+        // 退出检测改**纯观察**（不喂手动拍）：退出由、节拍与生产完全一致（30Hz Timer
+        // 独走），恢复与去抖的赛跑不再被测试放大；语义（退出 → 恢复播放 → 播放头不回
+        // 窗）照旧钉住。
         var exited = false
         for _ in 0..<300 {
-            model.playbackTick()
             if SynthPlaybackClock.window(containing: model.playhead, document: document) == nil,
                model.playhead >= 2.5 - 1e-6 {
                 exited = true
                 break
             }
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertTrue(exited, "倒放窗尾应退出到普通段")
+        XCTAssertTrue(exited, "倒放窗尾应退出到普通段（30Hz Timer 独走驱动）")
         XCTAssertTrue(model.isPlaying, "退出合成窗后恢复播放")
         XCTAssertGreaterThanOrEqual(model.playhead, 2.5 - 1e-6, "恢复闸/钳制：播放头不退回倒放窗")
     }
