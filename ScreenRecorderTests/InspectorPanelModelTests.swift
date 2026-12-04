@@ -838,14 +838,26 @@ final class InspectorPanelModelTests: XCTestCase {
         }
         XCTAssertTrue(advancing, "播放头已开始推进（lastPlaybackSourceTime 已建立）")
 
-        // 原生拖动：直接 seek 播放器到源 2.0（成品 1.5+(2−1)=2.5），不经过模型 seek。
-        model.player.seek(to: CMTime(seconds: 2.0, preferredTimescale: 600),
+        // 先等播放头越过定格窗 [1, 1.5)——「合成窗内的原生拖动被忽略」是 Task 15 已记录
+        // 的限制，测试不改它，而是确定性地在窗外触发拖动（负载下落点漂进窗内会让
+        // window-Nil 断言必红，2026-12-04 08:08 合并复跑即此形态）。
+        var pastFrozen = false
+        for _ in 0..<200 {
+            if model.playhead > 1.6 { pastFrozen = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(pastFrozen, "播放头已越过定格窗（窗外触发原生拖动）")
+
+        // 原生拖动：直接 seek 播放器到源 2.5。此时定格段 [1,1.5) 已占掉成品轴 0.5s，
+        // [1,4) 从成品 1.5 起 → 源 2.5 映射到成品 1.5+(2.5−1)=3.0（期望按正确映射；
+        // 2026-12-04 曾误写 2.5 导致确定性红）。
+        model.player.seek(to: CMTime(seconds: 2.5, preferredTimescale: 600),
                           toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
         // 原生 seek 异步落定（期间真实 ticker 也可能跑过——它才是被测对象）；等到位置生效
         // 后再补一拍确定性 tick。
         var landed = false
         for _ in 0..<100 {
-            if abs(model.player.currentTime().seconds - 2.0) < 0.1 { landed = true; break }
+            if abs(model.player.currentTime().seconds - 2.5) < 0.1 { landed = true; break }
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(landed, "原生拖动已生效（模型未跟踪）")
@@ -854,7 +866,9 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertTrue(model.isPlaying, "拖动不应被当成暂停")
         XCTAssertNil(SynthPlaybackClock.window(containing: model.playhead, document: document),
                      "未跟踪跳变不得被误判为穿越合成窗")
-        XCTAssertGreaterThan(model.playhead, 2.0, "播放头跟随拖动落点（不回窗首 1.0）")
+        // 跟随拖动落点（成品 3.0 ± 播放漂移）；变异（判穿越回窗首 1.0）时此断言与精度断言同红。
+        XCTAssertEqual(model.playhead, 3.0, accuracy: 0.15, "播放头跟随拖动落点（不回窗首 1.0）")
+        XCTAssertGreaterThan(model.playhead, 1.6, "不落在合成窗窗首")
     }
 
     // MARK: 配音录制配乐（规格 B8 / 评审 I5）
