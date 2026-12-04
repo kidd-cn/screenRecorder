@@ -1149,10 +1149,13 @@ enum OfflineZoomRenderer {
             }()
             : nil
 
-        // 合成帧计划（Task 7 定格/倒放）：帧率取源视频轨 nominalFrameRate（回退 30——
-        // 无帧率元数据/非有限/≤0 的外部文件）；计划为空 = 无定格/倒放，渲染路径零变化。
+        // 合成帧计划（Task 7 定格/倒放）：fps 取导出档位 `options.fps`（快赢批 Q2——用户选了
+        // 24/60fps 档时合成帧按档位节奏铺，成片不再是变帧率；nil/≤0 = 沿用源——帧率取源
+        // 视频轨 nominalFrameRate（回退 30——无帧率元数据/非有限/≤0 的外部文件））。
+        // 计划为空 = 无定格/倒放，渲染路径零变化。
         let nominalFrameRate = try await videoTrack.load(.nominalFrameRate)
-        let synthesizedFPS = nominalFrameRate.isFinite && nominalFrameRate > 0 ? Double(nominalFrameRate) : 30
+        let sourceFPS = nominalFrameRate.isFinite && nominalFrameRate > 0 ? Double(nominalFrameRate) : 30
+        let synthesizedFPS = options.fps.flatMap { $0 > 0 ? Double($0) : nil } ?? sourceFPS
         let synthPlan = OfflineZoomRenderer.synthesizedFramePlan(
             clips: editDocument.clips, framesPerSecond: synthesizedFPS)
         /// 合成帧取帧器（定格/倒放帧经独立 generator 按源时刻取；容差 1/60 同 crossfadeGenerator）

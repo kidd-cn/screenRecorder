@@ -1294,6 +1294,58 @@ final class OfflineZoomRendererTests: XCTestCase {
         try assertPixel(following, x: 67, y: 90, near: marker, "后继普通段 1.5s ↔ 源 1.5（frame 45）标记")
     }
 
+    /// Q2（快赢批）：导出 fps 档位作用于合成帧计划——`render` 帧计划 fps =
+    /// `options.fps ?? 源 nominal`（nil/≤0 = 沿用源）。夹具 2s@30fps（含静音音轨），
+    /// 文档 [normal [0,0.5) + frozen@0.5 (1.0s)] → 成片 1.5s；`options.fps = 15`：
+    /// - 普通段 reader 帧按源轴 15fps 等隔保留（t = k/30 中偶数 k，8 帧）；
+    /// - 定格窗 [0.5,1.5) 计划按 1/15 网格铺 15 帧 → 全片 23 帧、窗内相邻 PTS 差 1/15。
+    /// 变异（计划 fps 恒用 nominal 30）→ 全片 38 帧、窗内差 1/30 → 红。
+    func testRenderFpsOptionPacesSynthesizedFramePlan() async throws {
+        let sourceURL = directory.appendingPathComponent("fps档位夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 0.5),
+                     EditClip(sourceStart: 0.5, sourceEnd: 0.5, frozenDuration: 1.0)]
+        let document = EditDocument.validate(EditDocument(clips: clips, zoomSegments: []))
+        XCTAssertEqual(document.outputDuration, 1.5, accuracy: 1e-9, "夹具文档成片时长")
+
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL,
+            segments: [],
+            clips: clips,
+            options: ExportVideoOptions(fps: 15, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        let output = AVURLAsset(url: outputURL)
+        let outputDuration = try await output.load(.duration).seconds
+        XCTAssertEqual(outputDuration, 1.5, accuracy: 0.05, "fps 档位不改成片时长")
+
+        // 逐帧收 PTS（解码读——按呈现序；透传读按解码序且含 B 帧乱序不可断言）
+        let outputVideoTracks = try await output.loadTracks(withMediaType: .video)
+        let videoTrack = try XCTUnwrap(outputVideoTracks.first)
+        let reader = try AVAssetReader(asset: output)
+        let trackOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        ])
+        reader.add(trackOutput)
+        guard reader.startReading() else {
+            return XCTFail("输出读取失败：\(String(describing: reader.error))")
+        }
+        var pts: [Double] = []
+        while let sample = trackOutput.copyNextSampleBuffer() {
+            pts.append(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample)))
+        }
+        XCTAssertEqual(pts.count, 23, "15fps 档：普通段 8 帧 + 定格窗 15 帧")
+        XCTAssertEqual(pts.first ?? -1, 0, accuracy: 1e-6, "首帧 PTS 0")
+        let frozen = pts.filter { $0 >= 0.5 - 1e-9 && $0 < 1.5 - 1e-9 }
+        XCTAssertEqual(frozen.count, 15, "定格窗按 1/15 网格铺帧（变异恒 nominal → 30 → 红）")
+        XCTAssertEqual(frozen.first ?? -1, 0.5, accuracy: 1e-6, "定格窗首帧 = 段起点 0.5")
+        for (previous, next) in zip(frozen, frozen.dropFirst()) {
+            XCTAssertEqual(next - previous, 1.0 / 15.0, accuracy: 1e-6,
+                           "定格窗相邻帧差 1/15（变异恒 nominal → 1/30 → 红）")
+        }
+    }
+
     /// 评审 I3：无音轨（纯视频）源上的定格/倒放此前 100% 导出失败——`needsPitchPreservedAudio`
     /// 无条件走离线音频渲染器，其 `AVAudioFile(forReading:)` 对无音轨源抛 CoreAudio 错误。
     /// 修复：无音轨完全跳过音频分支，锚点兜底改用合成帧计划首帧（全合成帧文档）。
