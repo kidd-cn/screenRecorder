@@ -390,12 +390,37 @@ final class ZoomTimelineCanvas: NSView {
             width: bounds.width, sourceDuration: model.timelineDuration, zoom: model.timelineZoom)
     }
 
+    /// 缩放段块铺排（纯函数，钉测用——快赢批 Q4）：每段的显示源区间（拖拽预览优先）
+    /// 经 `EditDocument.mappedOutputRanges(start:end:)` 铺到**成品轴**（倒放镜像/跨剪切
+    /// 拆分）；一个源段可产出多块，块**下标保留源段下标**——命中/选中/右键删除/拖拽
+    /// 仍按段下标寻址（拖拽端点的既有源坐标提交路径不变，见 currentRanges 残余注记）。
+    nonisolated static func zoomBlockRanges(
+        displayed: [(index: Int, start: TimeInterval, end: TimeInterval)],
+        document: EditDocument
+    ) -> [(index: Int, start: TimeInterval, end: TimeInterval)] {
+        var ranges: [(index: Int, start: TimeInterval, end: TimeInterval)] = []
+        for entry in displayed {
+            for piece in document.mappedOutputRanges(start: entry.start, end: entry.end) {
+                ranges.append((index: entry.index, start: piece.start, end: piece.end))
+            }
+        }
+        return ranges
+    }
+
+    /// 缩放块取数（快赢批 Q4）：显示区间（源坐标，含拖拽预览）→ `zoomBlockRanges`
+    /// 映射到成品轴。时间线比例尺/刻度/接缝/缩略图本就是成品轴——此前块直接画源坐标，
+    /// 有剪切点/倒放时错位。**残余**（最小实现，brief 允许）：拖拽端点的采集（
+    /// `beginZoomDrag`）与提交（`commitDrag`）仍走源坐标、拖拽位移按输出轴像素差 1:1
+    /// 叠加到源坐标——速度 ≠ 1 的片段内块跟手速度 = 光标 ÷ speed；跨剪切拖拽时各块
+    /// 按所在 clip 速度折算，松手提交的是源坐标提案（钳制语义不变）。磁吸候选也仍是
+    /// 源坐标（既有行为）。定格窗内不铺块（源区间退化不认领）。
     private func currentRanges() -> [(index: Int, start: TimeInterval, end: TimeInterval)] {
         guard let model else { return [] }
-        return model.segments.indices.map { index in
+        let displayed = model.segments.indices.map { index -> (index: Int, start: TimeInterval, end: TimeInterval) in
             let range = model.displayedRange(at: index)
             return (index, range.start, range.end)
         }
+        return Self.zoomBlockRanges(displayed: displayed, document: model.clipsDocument)
     }
 
     private func currentBlocks(scale: CGFloat) -> [ZoomTimelineGeometry.Block] {

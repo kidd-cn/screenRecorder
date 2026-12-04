@@ -1234,23 +1234,44 @@ struct EditDocument: Codable, Equatable {
         return document
     }
 
-    /// 缩放段映射到成品时间轴（UI 铺排用；渲染按源时间查找不走此函数）：
-    /// 每个 zoom 段与每 clip 源区间求交 → 截断 → 平移到输出起点 ÷ 速度（拆成多段），
-    /// 再过 ZoomSegment.validate。
-    func mappedZoomSegments() -> [ZoomSegment] {
-        var mapped: [ZoomSegment] = []
+    /// 源区间 → 成品区间铺排（纯函数，快赢批 Q4）：与每 clip 源区间求交 → 截断 →
+    /// 平移到输出起点 ÷ 速度（拆成多段）；**倒放段镜像**——源 a 落输出末端、源 b 落
+    /// 输出起点，与 `outputTime(forSourceTime:)` 的镜像口径同一公式（源区间端点的
+    /// 输出位置 == 映射区间端点）。定格段源区间退化（[s, s)）不认领任何交集。
+    /// `mappedZoomSegments()`（段级映射）与时间线缩放块铺排共用——块画在成品轴
+    /// 不再另算一套坐标。
+    func mappedOutputRanges(start sourceStart: TimeInterval, end sourceEnd: TimeInterval)
+        -> [(start: TimeInterval, end: TimeInterval)] {
+        var ranges: [(start: TimeInterval, end: TimeInterval)] = []
         var outputCursor: TimeInterval = 0
         for clip in clips {
-            for segment in zoomSegments {
-                let a = max(segment.start, clip.sourceStart)
-                let b = min(segment.end, clip.sourceEnd)
-                guard b > a else { continue }
-                let outStart = outputCursor + (a - clip.sourceStart) / clip.speed
-                let outEnd = outputCursor + (b - clip.sourceStart) / clip.speed
-                mapped.append(ZoomSegment(
-                    start: outStart, end: outEnd, level: segment.level, center: segment.center))
+            let a = max(sourceStart, clip.sourceStart)
+            let b = min(sourceEnd, clip.sourceEnd)
+            if b > a {
+                if clip.reversed {
+                    ranges.append((
+                        start: outputCursor + (clip.sourceEnd - b) / clip.speed,
+                        end: outputCursor + (clip.sourceEnd - a) / clip.speed))
+                } else {
+                    ranges.append((
+                        start: outputCursor + (a - clip.sourceStart) / clip.speed,
+                        end: outputCursor + (b - clip.sourceStart) / clip.speed))
+                }
             }
             outputCursor += clip.displayDuration
+        }
+        return ranges
+    }
+
+    /// 缩放段映射到成品时间轴（UI 铺排用；渲染按源时间查找不走此函数）：
+    /// 逐段经 `mappedOutputRanges(start:end:)`（含倒放镜像，快赢批 Q4）铺到成品轴，
+    /// 再过 ZoomSegment.validate。
+    func mappedZoomSegments() -> [ZoomSegment] {
+        let mapped = zoomSegments.flatMap { segment in
+            mappedOutputRanges(start: segment.start, end: segment.end).map {
+                ZoomSegment(start: $0.start, end: $0.end, level: segment.level,
+                            center: segment.center)
+            }
         }
         return ZoomSegment.validate(mapped)
     }

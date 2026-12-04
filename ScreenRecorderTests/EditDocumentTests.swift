@@ -632,6 +632,48 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(mapped.map(\.end), [1.0, 1.5])
     }
 
+    /// Q4（快赢批）：倒放段的 zoom 段映射**镜像**——源 a 落输出末端、源 b 落输出起点
+    ///（与 `sourceTime(forOutputTime:)` / `outputTime(forSourceTime:)` 的镜像口径一致；
+    /// 此前倒放段仍用正向公式，块画错位）。
+    func testMappedZoomSegmentsMirrorsReversedClip() {
+        // 纯倒放 [0,4)：zoom [0.5,1.5) → 输出 [2.5,3.5)（正向公式会得 [0.5,1.5)）
+        let reversed = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 4, reversed: true)],
+            zoomSegments: [ZoomSegment(start: 0.5, end: 1.5, level: 1.6,
+                                       center: CGPoint(x: 0.5, y: 0.5))])
+        let mapped = reversed.mappedZoomSegments()
+        XCTAssertEqual(mapped.count, 1)
+        XCTAssertEqual(mapped[0].start, 2.5, accuracy: 1e-9, "段尾 b=1.5 → 输出 4−1.5 = 2.5（镜像起点）")
+        XCTAssertEqual(mapped[0].end, 3.5, accuracy: 1e-9, "段头 a=0.5 → 输出 4−0.5 = 3.5（镜像终点）")
+        // 与映射真源逐点一致：源区间端点的输出位置 == 映射区间端点
+        XCTAssertEqual(reversed.outputTime(forSourceTime: 0.5) ?? -1, 3.5, accuracy: 1e-9)
+        XCTAssertEqual(reversed.outputTime(forSourceTime: 1.5) ?? -1, 2.5, accuracy: 1e-9)
+        // ÷速度：倒放 [0,4) speed 2，zoom [1,2) → 输出 [(4−2)/2, (4−1)/2) = [1, 1.5)
+        let fast = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 4, speed: 2, reversed: true)],
+            zoomSegments: [ZoomSegment(start: 1, end: 2, level: 1.6,
+                                       center: CGPoint(x: 0.5, y: 0.5))])
+        let fastMapped = fast.mappedZoomSegments()
+        XCTAssertEqual(fastMapped[0].start, 1.0, accuracy: 1e-9, "(4−2)/2 = 1")
+        XCTAssertEqual(fastMapped[0].end, 1.5, accuracy: 1e-9, "(4−1)/2 = 1.5")
+    }
+
+    /// Q4：跨段拆分 + 镜像——zoom 段横跨正向段与倒放段 → 正向部分正向映射、倒放部分
+    /// 镜像映射，一块拆两、按输出位置升序。
+    func testMappedZoomSegmentsSplitsAcrossCutWithMirror() {
+        let document = EditDocument(clips: [
+            EditClip(sourceStart: 0, sourceEnd: 1),
+            EditClip(sourceStart: 1, sourceEnd: 3, reversed: true),
+        ], zoomSegments: [ZoomSegment(start: 0.5, end: 2.0, level: 1.6,
+                                      center: CGPoint(x: 0.5, y: 0.5))])
+        let mapped = document.mappedZoomSegments()
+        XCTAssertEqual(mapped.count, 2, "跨接缝拆两块")
+        XCTAssertEqual(mapped[0].start, 0.5, accuracy: 1e-9, "正向段交集 [0.5,1) 正向映射")
+        XCTAssertEqual(mapped[0].end, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(mapped[1].start, 2.0, accuracy: 1e-9, "倒放段交集 [1,2)：源 2 → 输出 1+(3−2) = 2")
+        XCTAssertEqual(mapped[1].end, 3.0, accuracy: 1e-9, "源 1 → 输出 1+(3−1) = 3")
+    }
+
     // MARK: v1 迁移 + 命名分流
 
     func testMigratingFromCutsAndHasEdits() {

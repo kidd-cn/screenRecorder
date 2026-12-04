@@ -207,6 +207,31 @@ final class ZoomTimelineGeometryTests: XCTestCase {
         XCTAssertFalse(ZoomTimelineGeometry.isAudioLane(y: 10, height: 0), "零高退化")
     }
 
+    /// Q4（快赢批）：时间线缩放块铺排走**成品轴**——倒放镜像/跨剪切拆分；块下标保留
+    /// 源段下标（命中/选中/删除仍按段下标寻址）。此前块直接画 `segments` 源坐标，比例尺
+    /// 却是成品轴——有剪切点/倒放时错位。
+    func testZoomBlockRangesMapToOutputAxisWithReversedMirror() {
+        // clips：正向 [0,1) + 倒放 [1,3)；zoom 段 [0.5,2) 跨接缝
+        let document = EditDocument(clips: [
+            EditClip(sourceStart: 0, sourceEnd: 1),
+            EditClip(sourceStart: 1, sourceEnd: 3, reversed: true),
+        ], zoomSegments: [])
+        let displayed: [(index: Int, start: TimeInterval, end: TimeInterval)] = [(7, 0.5, 2.0)]
+        let ranges = ZoomTimelineCanvas.zoomBlockRanges(displayed: displayed, document: document)
+        XCTAssertEqual(ranges.count, 2, "跨接缝拆两块")
+        XCTAssertEqual(ranges[0].index, 7, "块下标保留源段下标")
+        XCTAssertEqual(ranges[0].start, 0.5, accuracy: 1e-9, "正向段交集 [0.5,1) 原样")
+        XCTAssertEqual(ranges[0].end, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(ranges[1].start, 2.0, accuracy: 1e-9, "倒放镜像：源 2 → 输出 2（块起点）")
+        XCTAssertEqual(ranges[1].end, 3.0, accuracy: 1e-9, "倒放镜像：源 1 → 输出 3（块终点）")
+        // 与映射真源逐点一致
+        XCTAssertEqual(document.outputTime(forSourceTime: 2.0) ?? -1, ranges[1].start, accuracy: 1e-9)
+        XCTAssertEqual(document.outputTime(forSourceTime: 1.0) ?? -1, ranges[1].end, accuracy: 1e-9)
+        // 像素：镜像块画在成品轴 [20,30)（源坐标 [10,20) 会画错位——变异还原正向公式即红）
+        let blocks = ZoomTimelineGeometry.blocks(ranges: ranges, scale: 10, height: 64)
+        XCTAssertEqual(blocks[1].rect, CGRect(x: 20, y: 4, width: 10, height: 56))
+    }
+
     /// 时间码钉测（剪映同款 HH:MM:SS:FF @30）。
     func testTimecodeFormat() {
         XCTAssertEqual(ZoomTimelineGeometry.timecode(0), "00:00:00:00")
