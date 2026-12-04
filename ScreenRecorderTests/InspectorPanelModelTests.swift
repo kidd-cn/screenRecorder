@@ -473,6 +473,22 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertEqual(model.transform.offsetX, 0.5, accuracy: 1e-9, "另一轴不动")
     }
 
+    /// Q3（快赢批）：scale 4 → 带符号 margin = (1 − 4)/2 = −1.5 → left = +1.5、right = −1.5
+    ///（offset 量程 ±1 时代贴边失败——1.5 被钳成 1 饱和；±2 量程下自然合法）。
+    func testAlignTransformAtScaleFourUsesFullMargin() async throws {
+        let (model, _) = try await makeModel()
+        model.setTransformValue(.scale, 4.0)
+        model.alignTransform(.left)
+        XCTAssertEqual(model.transform.offsetX, 1.5, accuracy: 1e-9,
+                       "scale 4 左对齐 = −margin = +1.5（±1 量程会饱和成 1）")
+        model.alignTransform(.right)
+        XCTAssertEqual(model.transform.offsetX, -1.5, accuracy: 1e-9, "scale 4 右对齐 = −1.5")
+        model.alignTransform(.top)
+        XCTAssertEqual(model.transform.offsetY, -1.5, accuracy: 1e-9, "纵向同一 margin（等比 scale 4）")
+        model.alignTransform(.bottom)
+        XCTAssertEqual(model.transform.offsetY, 1.5, accuracy: 1e-9)
+    }
+
     /// 偏移已有关键帧且播放头在帧上 → 改的是该帧（不是被关键帧盖住的静态字段）；帧间 → 落新帧。
     func testAlignTransformEditsKeyframeWhenOffsetHasKeyframesAtPlayhead() async throws {
         let (model, _) = try await makeModel()

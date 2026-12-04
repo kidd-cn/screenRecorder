@@ -72,9 +72,9 @@ struct EditTransform: Codable, Equatable {
     var scale: Double = 1
     /// 垂直缩放（非等比缩放；nil = 等比跟随 scale；0.1…4）。
     var scaleY: Double?
-    /// 水平偏移（画布宽度的比例；−1…1）。
+    /// 水平偏移（画布宽度的比例；−2…2）。
     var offsetX: Double = 0
-    /// 垂直偏移（画布高度的比例；−1…1；正 = 向上）。
+    /// 垂直偏移（画布高度的比例；−2…2；正 = 向上）。
     var offsetY: Double = 0
     /// 旋转角度（度；−180…180）。
     var rotationDegrees: Double = 0
@@ -95,8 +95,10 @@ struct EditTransform: Codable, Equatable {
         EditTransform(
             scale: min(max(scale, 0.1), 4),
             scaleY: scaleY.map { min(max($0, 0.1), 4) },
-            offsetX: min(max(offsetX, -1), 1),
-            offsetY: min(max(offsetY, -1), 1),
+            // offset ±2（快赢批 Q3：±1 会让 alignTransform 的带符号 margin = (1−scale)/2
+            // 在 scale 4 时 ±1.5 被钳饱和——贴边失败，400% 档可达）
+            offsetX: min(max(offsetX, -2), 2),
+            offsetY: min(max(offsetY, -2), 2),
             rotationDegrees: min(max(rotationDegrees, -180), 180),
             cornerRadius: min(max(cornerRadius, 0), 0.5),
             flipH: flipH)
@@ -259,9 +261,9 @@ struct EditKeyframe: Codable, Equatable {
     var scale: Double?
     /// 垂直缩放 0.1…4（非等比缩放）。
     var scaleY: Double?
-    /// 水平偏移（画布宽度比例，−1…1）。
+    /// 水平偏移（画布宽度比例，−2…2）。
     var offsetX: Double?
-    /// 垂直偏移（画布高度比例，−1…1）。
+    /// 垂直偏移（画布高度比例，−2…2）。
     var offsetY: Double?
     /// 旋转角度（度，−180…180）。
     var rotationDegrees: Double?
@@ -308,19 +310,20 @@ struct EditKeyframe: Codable, Equatable {
         }
     }
 
-    /// 单属性钳制（validate 用；区间与 EditTransform.validated 同口径）。
+    /// 单属性钳制（validate 用；区间与 EditTransform.validated 同口径——offset ±2 同
+    /// 快赢批 Q3）。
     static func clamp(_ value: Double, for property: Property) -> Double {
         switch property {
         case .volume: return min(max(value, 0), 1)
         case .scale, .scaleY: return min(max(value, 0.1), 4)
-        case .offsetX, .offsetY: return min(max(value, -1), 1)
+        case .offsetX, .offsetY: return min(max(value, -2), 2)
         case .rotationDegrees: return min(max(value, -180), 180)
         case .cornerRadius: return min(max(value, 0), 0.5)
         }
     }
 
     /// 关键帧集校验 + 规整：时间有限非负、逐属性钳制（volume 0…1 / scale、scaleY
-    /// 0.1…4 / offset ±1 / rotation ±180 / corner 0…0.5；已设属性任一非有限 → 整帧
+    /// 0.1…4 / offset ±2 / rotation ±180 / corner 0…0.5；已设属性任一非有限 → 整帧
     /// 丢弃，延续音量口径）、**至少一属性非 nil 否则丢帧**、**先排序后去重**（1e-6 内
     /// 保留先者——去重若在排序前执行，无序输入会把更早时间误判为重复而丢弃）。
     static func validate(_ keyframes: [EditKeyframe]) -> [EditKeyframe] {

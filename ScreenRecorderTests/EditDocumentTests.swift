@@ -1236,6 +1236,14 @@ final class KeyframeTests: XCTestCase {
         ])
     }
 
+    /// Q3（快赢批）：offset 关键帧钳制与 `EditTransform.validated` 同步扩到 ±2。
+    func testKeyframeClampOffsetRangeExtendsToTwo() {
+        XCTAssertEqual(EditKeyframe.clamp(1.5, for: .offsetX), 1.5, accuracy: 1e-9, "±1.5 保留")
+        XCTAssertEqual(EditKeyframe.clamp(-1.5, for: .offsetY), -1.5, accuracy: 1e-9)
+        XCTAssertEqual(EditKeyframe.clamp(2.5, for: .offsetX), 2, accuracy: 1e-9, "超出 ±2 钳 ±2")
+        XCTAssertEqual(EditKeyframe.clamp(-3, for: .offsetY), -2, accuracy: 1e-9)
+    }
+
     func testVolumeInterpolationThreeStates() throws {
         let keyframes = [
             EditKeyframe(outputTime: 1, volume: 0.2),
@@ -1682,8 +1690,9 @@ final class TransformSplitTests: XCTestCase {
         let wild = EditTransform(scale: 99, offsetX: -9, offsetY: 9,
                                  rotationDegrees: 999, cornerRadius: 5).validated
         XCTAssertEqual(wild.scale, 4, accuracy: 1e-9)
-        XCTAssertEqual(wild.offsetX, -1, accuracy: 1e-9)
-        XCTAssertEqual(wild.offsetY, 1, accuracy: 1e-9)
+        // 快赢批 Q3：offset 量程 ±1 → ±2（野值钳到新界；钳到界的语义不变）
+        XCTAssertEqual(wild.offsetX, -2, accuracy: 1e-9)
+        XCTAssertEqual(wild.offsetY, 2, accuracy: 1e-9)
         XCTAssertEqual(wild.rotationDegrees, 180, accuracy: 1e-9)
         XCTAssertEqual(wild.cornerRadius, 0.5, accuracy: 1e-9)
         XCTAssertTrue(EditTransform().isIdentity)
@@ -1698,6 +1707,26 @@ final class TransformSplitTests: XCTestCase {
         let legacy = try JSONDecoder().decode(EditDocument.self,
                                               from: Data(#"{"clips":[],"zoomSegments":[]}"#.utf8))
         XCTAssertTrue(legacy.transform.isIdentity)
+    }
+
+    /// Q3（快赢批）：offset 量程 ±1 → ±2——alignTransform 的带符号 margin = (1−scale)/2
+    /// 在 scale 4 时为 ±1.5，±1 量程下被钳饱和（贴边失败，400% 档可达）。
+    /// ±1.5 保留、±2.5 钳 ±2；scale/scaleY/rotation/cornerRadius 不变。
+    func testTransformOffsetRangeExtendsToTwo() throws {
+        var wide = EditTransform()
+        wide.offsetX = 1.5
+        wide.offsetY = -1.5
+        let kept = wide.validated
+        XCTAssertEqual(kept.offsetX, 1.5, accuracy: 1e-9, "±1.5 保留（scale 4 对齐可达）")
+        XCTAssertEqual(kept.offsetY, -1.5, accuracy: 1e-9)
+        var wild = EditTransform()
+        wild.offsetX = 2.5
+        wild.offsetY = -2.5
+        let clamped = wild.validated
+        XCTAssertEqual(clamped.offsetX, 2, accuracy: 1e-9, "超出 ±2 钳 ±2")
+        XCTAssertEqual(clamped.offsetY, -2, accuracy: 1e-9)
+        XCTAssertEqual(clamped.scale, 1, accuracy: 1e-9, "其余属性不受影响")
+        XCTAssertNil(clamped.scaleY)
     }
 }
 

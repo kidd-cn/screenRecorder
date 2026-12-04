@@ -3005,14 +3005,16 @@ struct ZoomEditorView: View {
         HStack(spacing: 6) {
             HStack(spacing: 3) {
                 Text("X").font(.caption2).foregroundStyle(OmiStyle.subtleText)
-                CapcutNumberField(value: t.offsetX * 100, range: -100...100, step: 1,
+                // ±200%（快赢批 Q3：与 validated 的 offset ±2 同量程——scale 4 贴边
+                // margin ±1.5 = ±150% 此前进不了面板）
+                CapcutNumberField(value: t.offsetX * 100, range: -200...200, step: 1,
                                   format: "%.0f%%") {
                     model.setTransformValue(.offsetX, $0 / 100)
                 }
             }
             HStack(spacing: 3) {
                 Text("Y").font(.caption2).foregroundStyle(OmiStyle.subtleText)
-                CapcutNumberField(value: t.offsetY * 100, range: -100...100, step: 1,
+                CapcutNumberField(value: t.offsetY * 100, range: -200...200, step: 1,
                                   format: "%.0f%%") {
                     model.setTransformValue(.offsetY, $0 / 100)
                 }
