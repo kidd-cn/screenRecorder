@@ -376,6 +376,70 @@ final class RecordingListViewModelTests: XCTestCase {
             spy.completedOriginalDeleted, [false], "删除缝删败 → 通知载荷 originalDeleted=false")
     }
 
+    // MARK: - 原声音量透传（Task 18b：音频混音与消除原声）
+
+    /// 捕获原声音量的假渲染缝：实现基础重载（协议必需，无缺省）+ sourceVolume 变体
+    ///（记录经缝传入的 sourceVolume / destinationURL），落一个非空真实文件返回
+    ///（同 NonEmptyFileZoomRenderer / DestinationHonoringZoomRenderer 纪律）。
+    private final class SourceVolumeCapturingZoomRenderer: ZoomRendering {
+        let outputURL: URL
+        private let lock = NSLock()
+        private var capturedStorage: (sourceVolume: Double, destinationURL: URL?)?
+        var captured: (sourceVolume: Double, destinationURL: URL?)? {
+            lock.lock()
+            defer { lock.unlock() }
+            return capturedStorage
+        }
+
+        init(outputURL: URL) { self.outputURL = outputURL }
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            options: ExportVideoOptions, progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            try Data("zoomed".utf8).write(to: outputURL)
+            return outputURL
+        }
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            blendMode: EditBlendMode, destinationURL: URL?, sourceVolume: Double,
+            options: ExportVideoOptions, progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            lock.lock()
+            capturedStorage = (sourceVolume, destinationURL)
+            lock.unlock()
+            try Data("zoomed".utf8).write(to: outputURL)
+            return outputURL
+        }
+    }
+
+    /// `renderZoom` 把原声音量透传到渲染缝（参数断言，参照 destinationURL 透传的既有测法）；
+    /// 缺省 1（既有调用零改动）。变异验证：透传改走 destinationURL 变体（丢 sourceVolume）→ 红。
+    func testRenderZoomForwardsSourceVolumeToSeam() async throws {
+        let outputURL = directory.appendingPathComponent("透传夹具_缩放.mp4")
+        let seam = SourceVolumeCapturingZoomRenderer(outputURL: outputURL)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory),
+            durationProvider: { _ in 42.0 },
+            zoomRenderer: seam)
+        let item = makeItem(named: "录屏_2026-12-04_10-00-00.mp4")
+        let options = ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264)
+
+        await vm.renderZoom(item, segments: [], sourceVolume: 0.3, options: options)
+        XCTAssertEqual(seam.captured?.sourceVolume ?? -1, 0.3, accuracy: 1e-9,
+                       "原声音量经缝透传到渲染器")
+        XCTAssertNil(seam.captured?.destinationURL, "整片导出不带目标地址覆盖")
+
+        await vm.renderZoom(item, segments: [], options: options)
+        XCTAssertEqual(seam.captured?.sourceVolume ?? -1, 1, accuracy: 1e-9,
+                       "缺省 1（既有调用零改动）")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outputURL.path),
+                      "编排成功路径照常（假件落盘）")
+    }
+
     // MARK: - 导出片段（02.png Task 10c 独立入口：不删原片、不清草稿、不走导出后动作）
 
     /// 遵从目标地址的假渲染缝：把 VM 经缝传入的 `destinationURL` 落成非空真实文件并原样返回

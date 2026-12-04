@@ -354,7 +354,11 @@ final class ZoomEditorModel: ObservableObject {
     /// 唯一写入口是 `applyClipEdit` 统一闸。
     @Published private(set) var clips: [EditClip] = []
     /// 原声音量（0…1；批次 4b 音轨）。
-    @Published var sourceVolume: Double = 1
+    /// 预览同步（Task 18b）：一切写路径（滑杆/装载/撤销重做/编辑闸回填）经 didSet 统一
+    /// 接到播放器——0% = 消除原声，预览与导出一致；合成窗内播放器本就暂停，改音量不影响。
+    @Published var sourceVolume: Double = 1 {
+        didSet { player.volume = Float(sourceVolume) }
+    }
     /// 配乐轨（nil = 未导入）。
     @Published var backgroundMusic: EditMusicTrack?
     /// 混合模式（normal = 原样；剪映 02.png「混合」；渲染接线后续任务）。
@@ -371,9 +375,15 @@ final class ZoomEditorModel: ObservableObject {
     /// 本次录制的起点（成品时间轴秒；start 时记播放头，stop 时随 EditVoiceover 落库——Ruling L）。
     private var voiceoverRecordingStart: TimeInterval = 0
     /// 配音录制期间的配乐播放器（规格 B8：录制时原声+配乐照常播放；停止录制即释放）。
+    /// Task 18b 起同为**常态预览配乐**的播放器（有配乐即跟随播放，不叠加第二个实例）。
     private var voiceoverMusicPlayer: AVAudioPlayer?
     /// 录制期间配乐 URL 的 security-scoped 访问释放闭包（`resolveMusicAccess()` 返回）。
     private var voiceoverMusicAccessStop: (() -> Void)?
+    /// 配乐播放器是否由配音录制路径起播（`startVoiceoverMusicPlayback`）。录制态沿用
+    /// round 4 语义——合成窗（定格/倒放）内配乐静音、出窗/seek 出窗续播（既有钉测）；
+    /// 常态预览配乐（Task 18b）跨合成窗继续播——导出语义合成窗只静源声、配乐铺满全程。
+    /// 同一播放器实例，合成窗行为差异只由本标记区分。
+    private var voiceoverMusicOwned = false
     /// 录制配乐播放器（只读测试缝：验证暂停/重定位/停止接线，播放本体仍需真机）。
     var voiceoverMusicPlayerForTesting: AVAudioPlayer? { voiceoverMusicPlayer }
     /// 音量关键帧（成品时间轴；空 = 自动首尾淡入淡出；批次 4c-2）。
@@ -536,6 +546,8 @@ final class ZoomEditorModel: ObservableObject {
         adjust = document.adjust
         blendMode = document.blendMode
         voiceover = document.voiceover
+        // init 直赋不触发 didSet：草稿装载的播放器音量在此显式同步（Task 18b）。
+        player.volume = Float(sourceVolume)
         mountTimeObserver()
     }
 
@@ -639,8 +651,9 @@ final class ZoomEditorModel: ObservableObject {
             enterSynthWindow(window, nowWall: ProcessInfo.processInfo.systemUptime)
         } else if wasInSynthWindow {
             player.play()
-            // 合成窗内配乐被静音（enterSynthWindow）；播放中拖出窗 → 随播放恢复，
+            // 录制态合成窗内配乐被静音（enterSynthWindow）；播放中拖出窗 → 随播放恢复，
             // 否则从定格/倒放段拖到普通段后配乐一直静音到手动暂停再播（round 4）。
+            // 常态预览配乐（Task 18b）本就跨窗播：此处分只是按新播放头重对齐。
             resumeVoiceoverMusic()
             appliedPreviewRate = 1
             applyPreviewRate(for: clamped)
@@ -780,11 +793,15 @@ final class ZoomEditorModel: ObservableObject {
         }
         applyClipEdit { $0.backgroundMusic = EditMusicTrack(
             bookmark: bookmark, name: url.lastPathComponent, volume: 0.5) }
+        // 播放中导入 → 配乐立即跟随起播（Task 18b「有配乐即跟随播放」；录制态播放器
+        // 已在，缺位才补建——起录时无配乐的场景由此接上）。
+        if isPlaying { ensurePreviewMusicPlayer() }
     }
 
     func removeMusic() {
         applyClipEdit { $0.backgroundMusic = nil }
-        if isRecordingVoiceover { stopVoiceoverMusicPlayback() }
+        // 删配乐 → 停（Task 18b：常态预览配乐一并收掉；录制态原有行为不变）。
+        stopVoiceoverMusicPlayback()
     }
 
     func setMusicVolume(_ volume: Double) {
@@ -808,26 +825,45 @@ final class ZoomEditorModel: ObservableObject {
     // internal（而非 private）：配音配乐播放的最小测试缝（录音本体需麦克风权限，测试不可达）。
     func startVoiceoverMusicPlayback() {
         stopVoiceoverMusicPlayback()
-        guard let music = backgroundMusic, let access = resolveMusicAccess() else { return }
+        guard let (player, stopAccess) = makeMusicPlayer() else { return }
+        if synthWindow != nil {
+            // 合成窗内（定格/倒放）开始配音录制：录制态保持 round 4 语义——配乐不起播，
+            // 退出窗（exitSynthWindow）/ seek 出窗时由 resumeVoiceoverMusic 续播。
+            player.pause()
+        } else {
+            player.play()
+        }
+        voiceoverMusicPlayer = player
+        voiceoverMusicAccessStop = stopAccess // 全程持有 security-scoped 访问
+        voiceoverMusicOwned = true
+    }
+
+    /// 常态预览配乐就位（Task 18b：有配乐即跟随播放）：播放器缺位且非录制路径所有时
+    /// 补建并起播——合成窗内外都播（导出对合成窗只静源声，配乐循环铺满全程，与源声的
+    /// 静音窗相反）。调用点：起播（beginPlayback）/ 播放中导入配乐（importMusic）。
+    private func ensurePreviewMusicPlayer() {
+        guard voiceoverMusicPlayer == nil, !voiceoverMusicOwned,
+              let (player, stopAccess) = makeMusicPlayer() else { return }
+        player.play()
+        voiceoverMusicPlayer = player
+        voiceoverMusicAccessStop = stopAccess
+    }
+
+    /// 构造配乐播放器（循环铺满、音量 = 配乐音量、入点按播放头取模——与导出 loop-from-0
+    /// 口径一致）。无配乐 / 书签解析失败 / 打开失败 → nil（含释放已取得的访问）。
+    private func makeMusicPlayer() -> (player: AVAudioPlayer, stopAccess: () -> Void)? {
+        guard let music = backgroundMusic, let access = resolveMusicAccess() else { return nil }
         do {
             let player = try AVAudioPlayer(contentsOf: access.url)
             player.numberOfLoops = -1 // 循环铺满
             player.volume = Float(music.volume)
             player.currentTime = Self.musicStartOffset(playhead: playhead, musicDuration: player.duration)
             player.prepareToPlay()
-            if synthWindow != nil {
-                // 合成窗内（定格/倒放）开始配音录制：导出对合成窗静音源声，配乐在窗内
-                // 同样不响——保持暂停不起播，退出窗（exitSynthWindow）/ seek 出窗时由
-                // resumeVoiceoverMusic 续播（round 4）。
-                player.pause()
-            } else {
-                player.play()
-            }
-            voiceoverMusicPlayer = player
-            voiceoverMusicAccessStop = access.stop // 全程持有 security-scoped 访问
+            return (player, access.stop)
         } catch {
-            NSLog("Editor: 配音录制配乐起播失败：\(error)")
+            NSLog("Editor: 配乐起播失败：\(error)")
             access.stop()
+            return nil
         }
     }
 
@@ -837,21 +873,23 @@ final class ZoomEditorModel: ObservableObject {
         voiceoverMusicPlayer = nil
         voiceoverMusicAccessStop?()
         voiceoverMusicAccessStop = nil
+        voiceoverMusicOwned = false
     }
 
-    /// 配乐按当前播放头重定位（保持当前音量与播放/暂停状态）。仅录制期间有播放器。
-    /// 规格 B8 / round 3 D：暂停、拖时间线、合成窗静音期间配乐必须与成片时间线一致。
+    /// 配乐按当前播放头重定位（保持当前音量与播放/暂停状态）。录制态与常态预览共用
+    ///（Task 18b 起 preview 也持有播放器）。规格 B8 / round 3 D：暂停、拖时间线、合成窗
+    /// 静音期间配乐必须与成片时间线一致。
     func repositionVoiceoverMusic() {
         guard let player = voiceoverMusicPlayer else { return }
         player.currentTime = Self.musicStartOffset(playhead: playhead, musicDuration: player.duration)
     }
 
-    /// 暂停录制配乐（播放暂停 / 进入合成窗——导出对这些窗口静音）。
+    /// 暂停配乐（播放暂停 / 录制态进入合成窗——round 4 钉测语义）。
     func pauseVoiceoverMusic() {
         voiceoverMusicPlayer?.pause()
     }
 
-    /// 恢复录制配乐：先按当前播放头重定位再播（暂停期间播放头可能已移动）。
+    /// 恢复配乐：先按当前播放头重定位再播（暂停期间播放头可能已移动）。
     func resumeVoiceoverMusic() {
         guard let player = voiceoverMusicPlayer else { return }
         player.currentTime = Self.musicStartOffset(playhead: playhead, musicDuration: player.duration)
@@ -1638,6 +1676,7 @@ final class ZoomEditorModel: ObservableObject {
                 keyframes: document.keyframes, transitions: document.transitions,
                 transform: document.transform, adjust: document.adjust,
                 blendMode: document.blendMode,
+                sourceVolume: document.sourceVolume, // Task 18b：原声音量接进导出（0 = 消除原声）
                 options: exportOptions)
             guard let rendered else { return }
             // 混音轨编排：配乐（书签 → 可访问 URL，混音期间保持访问）+ 配音（成片同目录按
@@ -1903,6 +1942,7 @@ final class ZoomEditorModel: ObservableObject {
     private func beginPlayback() {
         isPlaying = true
         playerPausedTickCount = 0 // 起播：清原生暂停去抖
+        ensurePreviewMusicPlayer() // 常态配乐就位（Task 18b；录制态播放器已由起录路径建好）
         let now = ProcessInfo.processInfo.systemUptime
         if let window = SynthPlaybackClock.window(containing: playhead, document: clipsDocument) {
             enterSynthWindow(window, nowWall: now)
@@ -2117,7 +2157,11 @@ final class ZoomEditorModel: ObservableObject {
     private func enterSynthWindow(_ window: (start: TimeInterval, end: TimeInterval, reversed: Bool),
                                   nowWall: TimeInterval) {
         playerPausedTickCount = 0 // 进合成窗：播放器主动暂停，去抖计数作废
-        pauseVoiceoverMusic()     // 导出对合成窗静音：录制配乐同步暂停（round 3 D）
+        if voiceoverMusicOwned {
+            pauseVoiceoverMusic()  // 录制态（round 4 钉测）：合成窗内配乐静音，出窗续播
+        } else {
+            resumeVoiceoverMusic() // 常态预览（Task 18b）：合成窗只静源声，配乐继续播
+        }
         synthWindow = window
         // 锚点取当前播放头：穿越进入时调用方已把它钉到窗起点；窗内起播则从落点续推。
         synthClock = SynthPlaybackClock(anchorWall: nowWall, anchorOutput: playhead)
@@ -2168,7 +2212,7 @@ final class ZoomEditorModel: ObservableObject {
         seekPlayer(toSource: source) // 落定前 ticker 不读旧暂停位置（防重入合成窗）
         appliedPreviewRate = 1
         player.play()
-        resumeVoiceoverMusic() // 窗尾恢复播放：配乐按新播放头续播（round 3 D）
+        resumeVoiceoverMusic() // 窗尾恢复播放：配乐按新播放头续播（round 3 D；常态预览 Task 18b 重对齐后续播）
         // 窗尾后第一段的目标速率（边界用极小 ε 归到下一段，避免映射 `<=` 把窗尾归前段）。
         applyPreviewRate(for: min(window.end + 1e-6, max(outputDuration, window.end)))
     }
@@ -2176,6 +2220,7 @@ final class ZoomEditorModel: ObservableObject {
     private func finishPlaybackAtEnd() {
         playhead = max(outputDuration, 0)
         player.pause()
+        pauseVoiceoverMusic() // 常态配乐随播放收束（Task 18b；录制态由自动停录路径一并释放）
         resetPreviewRateState()
         isPlaying = false
         stopPlaybackTicker()
@@ -3566,6 +3611,7 @@ struct ZoomEditorView: View {
                     Slider(value: Binding(
                         get: { model.sourceVolume },
                         set: { model.setSourceVolume($0) }), in: 0...1)
+                        .help("0% = 消除原声，导出与预览一致")
                     Text("\(Int((model.sourceVolume * 100).rounded()))%")
                         .font(.system(.footnote, design: .monospaced))
                         .frame(width: 44, alignment: .trailing)
@@ -3589,7 +3635,7 @@ struct ZoomEditorView: View {
                         .help("移除配乐")
                     } else {
                         Button("导入音频…") { model.importMusic() }
-                        Text("循环铺满成片，导出时混音")
+                        Text("预览与导出均生效，循环铺满成片")
                             .font(.caption)
                             .foregroundStyle(OmiStyle.faintText)
                     }

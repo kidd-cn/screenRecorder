@@ -954,12 +954,16 @@ enum OfflineZoomRenderer {
     /// `destinationURL`（02.png Task 10c 导出片段）：nil → 既有命名分流逐位不变（含剪辑痕迹
     /// `_剪辑.mp4` / 纯缩放段 `_缩放.mp4`）；非 nil → 直接用该地址（调用方负责保证不冲突，
     /// 片段导出经 `clipDestinationURL` 取无冲突地址）——只换落盘位置，渲染语义不变。
+    /// `sourceVolume`（Task 18b 原声音量接线）：0…1，构造 `editDocument` 时传入——两条音频
+    /// 路径按各自既有机制消费（pitch 离线路径逐帧增益、reader PCM 路径 `scaledAudioSample`
+    /// 逐包缩放），默认 1 = 既有调用零改动，0 = 消除原声。
     /// `context` 供 headless 测试注入软件渲染上下文。
     static func render(sourceURL: URL, segments: [ZoomSegment], clips: [EditClip]? = nil,
                        keyframes: [EditKeyframe] = [], transitions: [Int: EditTransition] = [:],
                        transform: EditTransform = .identity,
                        adjust: EditAdjust = .identity,
                        blendMode: EditBlendMode = .normal,
+                       sourceVolume: Double = 1,
                        destinationURL: URL? = nil,
                        options: ExportVideoOptions,
                        progress: @escaping (Double) -> Void,
@@ -968,7 +972,8 @@ enum OfflineZoomRenderer {
         // clips nil = 未剪辑（全程直通，纯缩放渲染兼容）；[] = 无内容保留（全删 →
         // noRenderableSamples）；非空 = 片段流成品轨。
         let validatedDocument = clips.map { request in
-            EditDocument.validate(EditDocument(clips: request, zoomSegments: [], keyframes: keyframes,
+            EditDocument.validate(EditDocument(clips: request, zoomSegments: [],
+                                               sourceVolume: sourceVolume, keyframes: keyframes,
                                                transitions: transitions, transform: transform,
                                                adjust: adjust, blendMode: blendMode))
         }
@@ -984,7 +989,7 @@ enum OfflineZoomRenderer {
         guard durationSeconds.isFinite, durationSeconds > 0 else { throw ExportError.emptySource }
         let editDocument = EditDocument(
             clips: validatedClips ?? EditDocument.initial(duration: durationSeconds).clips,
-            zoomSegments: [], keyframes: keyframes,
+            zoomSegments: [], sourceVolume: sourceVolume, keyframes: keyframes,
             transitions: validatedTransitions, transform: transform, adjust: adjust,
             blendMode: blendMode)
 

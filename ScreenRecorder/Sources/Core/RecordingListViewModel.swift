@@ -46,6 +46,17 @@ protocol ZoomRendering {
         blendMode: EditBlendMode, destinationURL: URL?, options: ExportVideoOptions,
         progress: @escaping (Double) -> Void
     ) async throws -> URL
+
+    /// 原声音量变体（Task 18b 音频混音）：同 Task 6/10c 模式——协议要求（存在 existential
+    /// 调用须动态派发到具体 witness），既有实现（含无头测试假件）缺省落 extension 转发
+    ///（sourceVolume 丢弃，落 destinationURL 变体）；生产实现覆写本要求真转发（渲染器构造
+    /// `editDocument` 时传入，两条音频路径按既有机制消费——0 = 消除原声）。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, destinationURL: URL?, sourceVolume: Double,
+        options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL
 }
 
 extension ZoomRendering {
@@ -72,6 +83,20 @@ extension ZoomRendering {
         try await render(sourceURL: sourceURL, segments: segments, clips: clips,
                          keyframes: keyframes, transitions: transitions, transform: transform,
                          adjust: adjust, blendMode: blendMode, options: options, progress: progress)
+    }
+
+    /// sourceVolume 缺省实现（既有假实现零改动缝）：丢弃 sourceVolume 落 destinationURL
+    /// 变体——假件消费面只钉进度/编排语义，原声音量与其无关。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, destinationURL: URL?, sourceVolume: Double,
+        options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await render(sourceURL: sourceURL, segments: segments, clips: clips,
+                         keyframes: keyframes, transitions: transitions, transform: transform,
+                         adjust: adjust, blendMode: blendMode, destinationURL: destinationURL,
+                         options: options, progress: progress)
     }
 }
 
@@ -111,6 +136,20 @@ struct OfflineZoomRendererService: ZoomRendering {
             sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
             transitions: transitions, transform: transform, adjust: adjust,
             blendMode: blendMode, destinationURL: destinationURL,
+            options: options, progress: progress)
+    }
+
+    /// 原声音量真转发（覆写 extension 缺省——sourceVolume 落渲染器 `editDocument`）。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, destinationURL: URL?, sourceVolume: Double,
+        options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
+            transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, sourceVolume: sourceVolume, destinationURL: destinationURL,
             options: options, progress: progress)
     }
 }
@@ -496,6 +535,8 @@ final class RecordingListViewModel: ObservableObject {
     /// 门 / 代际 / 进度 hop / 自动入列 / 通知）。本入口的差异：
     /// - validate：编辑器统一闸已过 validate，编排边界再过一道（幂等）——渲染缝的
     ///   「**用**」前置闸不依赖调用方自律；
+    /// - `sourceVolume`（Task 18b 原声音量接线）：经缝透传到渲染器 `editDocument`（缺省 1，
+    ///   既有调用零改动；0 = 消除原声）——导出与预览同源；
     /// - 成功（`onSuccess`）：编辑导出后动作（Q6：`PostExportActions.plan` 纯函数计划 →
     ///   按序执行 reveal → delete）→ 清编辑草稿；完成通知携带 `originalDeleted`。输出现状
     ///   （存在性/字节数）以生产同款 FileManager 现场取数喂 plan（计划面纯函数不做 IO）；
@@ -507,6 +548,7 @@ final class RecordingListViewModel: ObservableObject {
                     transitions: [Int: EditTransition] = [:],
                     transform: EditTransform = .identity, adjust: EditAdjust = .identity,
                     blendMode: EditBlendMode = .normal,
+                    sourceVolume: Double = 1,
                     options: ExportVideoOptions) async -> URL? {
         await runZoomRender(
             render: { progress in
@@ -518,6 +560,7 @@ final class RecordingListViewModel: ObservableObject {
                     transform: transform.validated,
                     adjust: adjust.validated,
                     blendMode: blendMode,
+                    destinationURL: nil, sourceVolume: sourceVolume,
                     options: options, progress: progress)
             },
             onSuccess: { outputURL in

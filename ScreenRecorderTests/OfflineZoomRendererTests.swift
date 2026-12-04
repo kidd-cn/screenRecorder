@@ -531,6 +531,108 @@ final class OfflineZoomRendererTests: XCTestCase {
         XCTAssertEqual(duration, 2.0, accuracy: 0.05, "转发目标地址不改渲染语义")
     }
 
+    // MARK: - 原声音量接线（Task 18b：render(sourceVolume:) → 两条音频路径）
+
+    /// `render` 的原声音量随两条音频路径生效（Task 18b 既有缺陷修复）：变速 clips（速度 ≠ 1）
+    /// → 整条音轨走离线渲染器（pitch 路径按 `editDocument.sourceVolume` 逐帧增益）；原速
+    ///（无 clips = 全程恒等直通）→ reader PCM 包路径（appendAudio 既有 sourceVolume ×
+    /// `scaledAudioSample` 逐包缩放——本次只接参数穿透，消费面此前已在线）。断言：
+    /// sourceVolume 0.5 → 输出中段探针幅值 ≈ 半振幅（对照 1.0，同位对比消掉 AAC 编码噪声）；
+    /// 0 = 消除原声（探针全静音）。探针取成片中段，离两端 ≥ 0.2s（AAC 重编码边缘糊开口径）
+    /// 且在 0.5s 自动淡入淡出窗外。
+    func testRenderSourceVolumeScalesAudioAmplitudeOnBothPaths() async throws {
+        let options = ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264)
+        let software = CIContext(options: [.useSoftwareRenderer: true])
+
+        // pitch 路径：[0,2) 速度 2 → 成片 1s；探针 0.5s（淡入淡出窗外）
+        let pitchSource = directory.appendingPathComponent("音量夹具变速源.mp4")
+        try await makeFixtureVideo(at: pitchSource, toneAmplitude: 0.5)
+        let pitchFull = try await OfflineZoomRenderer.render(
+            sourceURL: pitchSource, segments: [],
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2.0, speed: 2)],
+            sourceVolume: 1.0, destinationURL: directory.appendingPathComponent("变速满音量.mp4"),
+            options: options, progress: { _ in }, context: software)
+        let pitchHalf = try await OfflineZoomRenderer.render(
+            sourceURL: pitchSource, segments: [],
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2.0, speed: 2)],
+            sourceVolume: 0.5, destinationURL: directory.appendingPathComponent("变速半音量.mp4"),
+            options: options, progress: { _ in }, context: software)
+        let pitchMuted = try await OfflineZoomRenderer.render(
+            sourceURL: pitchSource, segments: [],
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2.0, speed: 2)],
+            sourceVolume: 0, destinationURL: directory.appendingPathComponent("变速静音.mp4"),
+            options: options, progress: { _ in }, context: software)
+        let pitchFullWave = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: pitchFull, bucketSeconds: 0.05)
+        let pitchHalfWave = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: pitchHalf, bucketSeconds: 0.05)
+        let pitchMutedWave = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: pitchMuted, bucketSeconds: 0.05)
+        let pitchPeak = peak(at: 0.5, in: pitchFullWave)
+        XCTAssertGreaterThan(pitchPeak, 0.25, "pitch 路径基线有声（夹具 440Hz × 0.5）")
+        XCTAssertEqual(peak(at: 0.5, in: pitchHalfWave), pitchPeak / 2, accuracy: 0.06,
+                       "pitch 路径：sourceVolume 0.5 ≈ 半振幅")
+        XCTAssertLessThan(peak(at: 0.5, in: pitchMutedWave), 0.02,
+                          "pitch 路径：sourceVolume 0 = 消除原声")
+
+        // reader PCM 路径：无 clips（原速直通）→ 成片 2s；探针 1.0s
+        let readerSource = directory.appendingPathComponent("音量夹具原速源.mp4")
+        try await makeFixtureVideo(at: readerSource, toneAmplitude: 0.5)
+        let readerFull = try await OfflineZoomRenderer.render(
+            sourceURL: readerSource, segments: [], sourceVolume: 1.0,
+            destinationURL: directory.appendingPathComponent("原速满音量.mp4"),
+            options: options, progress: { _ in }, context: software)
+        let readerHalf = try await OfflineZoomRenderer.render(
+            sourceURL: readerSource, segments: [], sourceVolume: 0.5,
+            destinationURL: directory.appendingPathComponent("原速半音量.mp4"),
+            options: options, progress: { _ in }, context: software)
+        let readerMuted = try await OfflineZoomRenderer.render(
+            sourceURL: readerSource, segments: [], sourceVolume: 0,
+            destinationURL: directory.appendingPathComponent("原速静音.mp4"),
+            options: options, progress: { _ in }, context: software)
+        let readerFullWave = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: readerFull, bucketSeconds: 0.05)
+        let readerHalfWave = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: readerHalf, bucketSeconds: 0.05)
+        let readerMutedWave = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: readerMuted, bucketSeconds: 0.05)
+        let readerPeak = peak(at: 1.0, in: readerFullWave)
+        XCTAssertGreaterThan(readerPeak, 0.25, "reader 路径基线有声（夹具 440Hz × 0.5）")
+        XCTAssertEqual(peak(at: 1.0, in: readerHalfWave), readerPeak / 2, accuracy: 0.06,
+                       "reader PCM 路径：sourceVolume 0.5 ≈ 半振幅")
+        XCTAssertLessThan(peak(at: 1.0, in: readerMutedWave), 0.02,
+                          "reader PCM 路径：sourceVolume 0 = 消除原声")
+    }
+
+    /// 生产渲染缝真转发原声音量（Task 18b，destinationURL 同款覆盖缺口缝）：`ZoomRendering`
+    /// 的 sourceVolume 变体是协议要求（existential 调用动态派发到具体 witness），
+    /// `OfflineZoomRendererService` 覆写它并真转发到渲染器——被当成冗余删掉时，假件层的
+    /// 透传钉测（RecordingListViewModelTests）全绿（它们不经生产实现）。本钉测走
+    /// existential → 生产实现 → 真实夹具渲染：sourceVolume 0 → 输出音轨探针全静音
+    ///（消除原声落到成片的硬证明；转发被丢则输出满幅、探针响亮变红）。
+    func testProductionSeamForwardsSourceVolume() async throws {
+        let sourceURL = directory.appendingPathComponent("音量缝转发夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL, toneAmplitude: 0.5)
+        let seam: ZoomRendering = OfflineZoomRendererService()
+        let destination = directory.appendingPathComponent("音量缝转发目标.mp4")
+
+        let output = try await seam.render(
+            sourceURL: sourceURL, segments: [],
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2.0)],
+            keyframes: [], transitions: [:], transform: .identity, adjust: .identity,
+            blendMode: .normal, destinationURL: destination, sourceVolume: 0,
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in })
+
+        XCTAssertEqual(output, destination, "生产缝把 destinationURL 真转发（同既有钉测口径）")
+        let waveform = await OfflineZoomRenderer.sampleWaveform(sourceURL: output, bucketSeconds: 0.05)
+        XCTAssertGreaterThanOrEqual(waveform.count, 40, "波形覆盖整条成片")
+        for probe in [0.3, 1.0, 1.7] {
+            XCTAssertLessThan(peak(at: probe, in: waveform), 0.02,
+                              "sourceVolume 0 经生产缝生效：\(probe)s 处静音（消除原声）")
+        }
+    }
+
     // MARK: - R1 F2 看门狗（waitForInputReady 提参缝，headless 毫秒级档）
 
     /// isReady 即真 → 立即返回不 sleep 不抛（生产默认参数走同一主体）。

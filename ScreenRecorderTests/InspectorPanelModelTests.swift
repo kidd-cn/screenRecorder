@@ -1044,6 +1044,124 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertTrue(musicPaused, "原生暂停 → 录制配乐随停（ticker 去抖或观察器先到者生效）")
     }
 
+    // MARK: 预览原声 + 常态配乐（Task 18b：音频混音与消除原声）
+
+    /// 预览原声：`setSourceVolume` 同步预览播放器音量（0% = 消除原声的预览半边；导出半边由
+    /// OfflineZoomRendererTests 的振幅钉测覆盖）。滑杆写入、越界钳制两条都接。
+    @MainActor
+    func testSetSourceVolumeSyncsPreviewPlayerVolume() async throws {
+        let (model, _) = try await makeModel()
+        XCTAssertEqual(model.player.volume, 1.0, accuracy: 1e-9, "默认 100%")
+        model.setSourceVolume(0.3)
+        XCTAssertEqual(model.player.volume, 0.3, accuracy: 1e-9, "滑杆即播放器音量（预览与导出一致）")
+        model.setSourceVolume(0)
+        XCTAssertEqual(model.player.volume, 0, accuracy: 1e-9, "0% = 消除原声（预览静音）")
+        model.setSourceVolume(1.5)
+        XCTAssertEqual(model.player.volume, 1, accuracy: 1e-9, "越界钳 0…1")
+        model.setSourceVolume(-0.5)
+        XCTAssertEqual(model.player.volume, 0, accuracy: 1e-9, "负值钳 0")
+    }
+
+    /// 预览原声：草稿装载同步播放器音量——重开带 sourceVolume 的草稿（init 全字段装载）
+    /// 与空 clips 草稿经 `loadMediaInfo` 的迁移装载分支，两条路径都接。
+    @MainActor
+    func testDraftLoadSyncsPreviewPlayerVolume() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("InspectorPanel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("原声装载夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url, seconds: 4)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let draftURL = RecordingListViewModel.draftURL(for: url)
+
+        // 路径一：clips 非空草稿在先 → init 全字段装载（setSourceVolume 不经过）
+        try JSONEncoder().encode(
+            EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 4)], zoomSegments: [],
+                         sourceVolume: 0.4)).write(to: draftURL)
+        let reopened = ZoomEditorModel(item: item, listViewModel: vm)
+        XCTAssertEqual(reopened.sourceVolume, 0.4, accuracy: 1e-9, "草稿字段已装载")
+        XCTAssertEqual(reopened.player.volume, 0.4, accuracy: 1e-9, "init 装载同步播放器音量")
+
+        // 路径二：模型先建（默认 100%）→ 落空 clips 草稿 → loadMediaInfo 迁移装载
+        try FileManager.default.removeItem(at: draftURL)
+        let fresh = ZoomEditorModel(item: item, listViewModel: vm)
+        XCTAssertEqual(fresh.player.volume, 1, accuracy: 1e-9, "无草稿默认 100%")
+        try JSONEncoder().encode(
+            EditDocument(clips: [], zoomSegments: [], sourceVolume: 0.4)).write(to: draftURL)
+        await fresh.loadMediaInfo()
+        XCTAssertEqual(fresh.player.volume, 0.4, accuracy: 1e-9, "loadMediaInfo 装载同步播放器音量")
+    }
+
+    /// 常态预览配乐（Task 18b：把录制期配乐扩展为「有配乐即跟随播放」，非录制态）：
+    /// 播放起配乐播（音量/循环）、seek 重定位、暂停停（播放器保留复用）、暂停态 seek 只
+    /// 重定位、**合成窗内继续播**（导出语义合成窗只静源声、配乐铺满全程——与录制态钉测的
+    /// 「窗内静音」是两种状态的刻意差异）、播放中拖出窗续播、删配乐停。复用配音录制同一
+    /// 播放器（`voiceoverMusicPlayerForTesting` 测试缝）。
+    @MainActor
+    func testPreviewMusicFollowsPlaybackOutsideRecording() async throws {
+        let (model, _) = try await makeModel()
+        let audioURL = model.item.url.deletingLastPathComponent()
+            .appendingPathComponent("预览配乐夹具.caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1))
+        let file = try AVAudioFile(forWriting: audioURL, settings: format.settings)
+        let frameCount = AVAudioFrameCount(44100 * 3) // 3s
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+        silence.frameLength = frameCount
+        try file.write(from: silence)
+        model.backgroundMusic = EditMusicTrack(
+            bookmark: try audioURL.bookmarkData(),
+            name: audioURL.lastPathComponent, volume: 0.4)
+
+        // 播放 → 配乐起播（音量取配乐音量；播放器为常态新建）
+        model.togglePlay()
+        defer {
+            if model.isPlaying { model.togglePlay() }
+            model.stopVoiceoverMusicPlayback()
+        }
+        let music = try XCTUnwrap(model.voiceoverMusicPlayerForTesting, "播放起 → 常态配乐播放器就位")
+        XCTAssertTrue(music.isPlaying, "播放中配乐播")
+        XCTAssertEqual(music.volume, 0.4, accuracy: 0.01, "音量取配乐音量")
+
+        // seek → 按播放头重定位（保持播放）
+        model.seek(to: 2.0)
+        XCTAssertTrue(music.isPlaying, "seek 不改变播放状态")
+        XCTAssertEqual(music.currentTime, 2.0, accuracy: 0.1, "按新播放头重定位")
+
+        // 暂停 → 配乐停；播放器保留（复用同一实例，不拆不重建）
+        model.togglePlay()
+        XCTAssertFalse(music.isPlaying, "暂停 → 配乐停")
+        XCTAssertTrue(model.voiceoverMusicPlayerForTesting === music, "播放器保留复用")
+
+        // 暂停态 seek 只重定位，不起播
+        model.seek(to: 0.5)
+        XCTAssertFalse(music.isPlaying, "暂停态 seek 不起播")
+        XCTAssertEqual(music.currentTime, 0.5, accuracy: 0.1, "只重定位")
+
+        // 合成窗内继续播：定格窗 [1.0,1.5)——源声静音（播放器暂停）但配乐照播
+        model.seek(to: 1) // 在 1s 处下刀再定格（round 4 钉测同款：窗输出 [1.0,1.5)）
+        model.freezeAtPlayhead(duration: 0.5) // [0,1) + frozen@1(0.5) + [1,4)
+        model.seek(to: 1.1)
+        model.togglePlay()
+        XCTAssertTrue(model.isPlaying, "合成窗内播放继续")
+        XCTAssertTrue(music.isPlaying, "合成窗内配乐继续播（导出语义：只静源声）")
+
+        // 播放中拖出窗 → 配乐仍在播并按新播放头重定位（3s 夹具取模 → 0）
+        model.seek(to: 3.0)
+        XCTAssertTrue(model.isPlaying, "拖出合成窗恢复播放")
+        XCTAssertTrue(music.isPlaying, "出窗配乐继续")
+        XCTAssertEqual(music.currentTime,
+                       ZoomEditorModel.musicStartOffset(playhead: 3.0, musicDuration: music.duration),
+                       accuracy: 0.1, "按新播放头重定位")
+
+        // 删配乐 → 停并释放
+        model.removeMusic()
+        XCTAssertNil(model.voiceoverMusicPlayerForTesting, "删配乐释放播放器")
+    }
+
     // MARK: 配音落库（Task 17：模型缝——三字段携带 + 起点收口）
 
     /// 落库缝三字段携带：文件名 / 音量 / 起点都写进文档，且经 `clipsDocument` 回读仍在
