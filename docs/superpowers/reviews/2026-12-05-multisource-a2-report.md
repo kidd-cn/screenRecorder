@@ -140,3 +140,54 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild test \
 - PCM 音频包跨片段边界时按包起始 PTS 归属（与既有单 reader 行为一致）；
   包中部越界样本可能被整包纳入（≤ 一个解码包 ≈ 0.19s 的边缘量级）。
 - 本段未改 UI/预览（设计既定）；模型侧导入/插入入口仍归 Phase B。
+
+---
+
+## 附录：修复 round 1（2026-12-05，评审 Important ×3 + Minor ×2）
+
+提交：`08f1841` fix: A-2 评审 round 1——关键帧重映射/跨源对侧归一/变调音频补齐
+
+### Important 1：跳过来源片段后关键帧随有效时间线重映射
+- 新增纯函数 `OfflineZoomRenderer.remappedKeyframes(_:placements:keptClipIndices:)`：
+  按**原输出落位**把关键帧搬到跳过片段被移除后的时间线——跳过区间内帧丢弃、其后帧
+  按累计跳过的 `displayDuration` 前移（半开口径与波纹删除一致）。
+- `renderDocument` 统一使用重映射集合：视频 `effectiveTransform`、PCM 音量增益、
+  变调路径音量关键帧全部锚在有效输出时间轴。
+- 钉测：
+  - `testSkippedSourceRemapsKeyframesToEffectiveTimeline`：A/B(缺失)/C 三片段，
+    C 段起点帧由 2.0 → 1.0，`effectiveTransform(atOutputTime: 1.0).scale == 0.5`、
+    `sourceGain(atOutputTime: 1.0) == 0.2`；跳过段内 scaleY 帧丢弃；无跳过幂等。
+  - `testRenderSkippedSourceKeepsKeyframeTimeline`：端到端像素——输出 1.0s 标记按
+    scale 0.5 落在 x≈120（未重映射为 x≈93）。
+  - 变异（`renderDocument` 用原 keyframes）→ 端到端测红。
+
+### Important 2：跨源溶解对侧帧画布归一
+- 对侧帧改为与合成帧同一几何链：generator 已施 preferredTransform → 平移到原点 →
+  等比放大到 ≥ **对侧来源** `orientedSize` → 裁到该尺寸 → zoom（主源）→ 该来源
+  `canvasScale`；替代原「只按基准宽度等比缩放」。
+- 钉测 `testRenderCrossSourceCrossfadeNormalizesOtherSourceAspect`：主源 200×100、
+  池源 100×200（上下双色）跨源溶解，窗口内上下两行亮度差 > 0.15；变异（去掉垂直
+  归一，回退旧等比缩放）→ 差值 0.0 → 红。
+
+### Important 3：变调音频逐片段补齐到 displayDuration
+- `renderPitchPreservedAudio` 每片段经 `defer` 补齐/截平到
+  `ceil(displayDuration × targetRate)` 帧；来源音频短于片段源区间时后续片段不再前移。
+- 钉测 `testPitchAudioPadsShortSourceSegment`：池源音轨仅 0.3s、片段源区间 1s（2×）；
+  0.3s 处静音、主源段 0.5–1.0s 有声；变异（不补齐）→ 0.3s 处 0.21 → 红。
+
+### Minor
+- 视频 reader 复用加 **2s 间隙上限**：同源大间隔不再线性解码跳帧，改新开 reader +
+  `timeRange` seek。
+- `resolveSourceURLs`：`startAccessingSecurityScopedResource()` 返回 false 视为该来源
+  解析失败（不放入 `poolURLs`）——`exportSelectedClip` 的「解析失败不启动」预检覆盖之。
+
+### 验证
+- 定向 `OfflineZoomRendererTests` 51/51、全量 **865/865 绿**（861 + 4 条修复钉测）。
+- 构建成功，零新增警告；三处变异均先红后恢复绿。
+
+### 明确接受 / 记账（评审裁定）
+- `renderClip` 传 `validated.sourceVolume`（此前默认 1）为**有意**行为：片段导出应尊重
+  文档级原声音量。
+- PCM 音频整段后写（此前交错）：有效且测试通过，长片跨轨配速归真机验证。
+- `firstDecodableAudioFormat` 取首个可解码来源的采样率/声道：记账，Phase B / 真机反馈再议。
+- zoom 段只作用主源片段：A-2 范围裁定。
