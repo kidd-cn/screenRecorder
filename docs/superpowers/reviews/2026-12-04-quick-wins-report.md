@@ -221,3 +221,86 @@ SwitchesAndExitsSynthWindows`，断言「退出合成窗后恢复播放」。rou
 `testTransformValidateAndCodable` 仍能区分「野值钳到界」：`offsetX: -9 → -2`、
 `offsetY: 9 → 2`（远超新界的野值钳到界），另有 `testTransformOffsetRangeExtendsToTwo`
 的 `2.5 → 2`（超界钳）与 `1.5` 保留（界内不钳）双向覆盖——无需动作，已确认。
+
+## Round 3：恢复闸豁免加 0.5s 有限上界（提交 `18dd2f6`）
+
+评审 g2（Important，控制者裁定采用「选项 b 廉价加固」）：round 2 的两处暂停豁免
+（ticker 去抖分支 + 0.25s 观察器）以「恢复闸未释放」为豁免条件且**无上界**——用户
+真暂停落在 `player.play()` 之后、传输真正起播之前的瞬态（或落在下一拍 30Hz 观察
+之前）时，此后每拍都走豁免分支早退，闸释放检查（位于 `.paused` 早退分支之后的普通
+路径里）永不可达 → 闸永不释放 → 暂停被无限期忽略（`isPlaying` 恒 true、播放头钉在
+窗尾、ticker 空转），需任意 app 侧交互才恢复。
+
+### 改了什么（`ZoomEditorWindow.swift`）
+
+1. 新增纯函数判定 + 上界常量：`exemptsSynthExitResumePause(sinceWall:nowWall:pendingSeek:)`
+   / `synthExitResumeExemptionLimit = 0.5`——豁免成立 = 闸持有中（锚点非 nil）且持有
+   墙钟 < 0.5s 且无在飞 seek（pending 分支已前置，此条件为显式防御）；锚点缺失不豁免
+   （保守）。超过 0.5s 后停止豁免，照常接受暂停（两拍去抖语义保持）。0.5s ≫ 实测
+   落定窗（几十 ms），负载下复活 round 2「模型自己恢复被误判暂停」竞态的概率可忽略。
+2. 两处豁免点都改走该判定（ticker 去抖分支 + 观察器回写分支）。
+3. 墙钟锚点 `synthExitResumeSinceWall` 随闸设置（`exitSynthWindow`），并在四处清闸点
+   同步清零：双轴追上释放 / `seek(to:)` 清闸 / `enterSynthWindow` 重入 / 未跟踪跳变
+   （`resetSynthPlaybackState` 亦覆盖）。
+4. 测试缝：`synthExitResumePlayheadForTesting` / `synthExitResumeSinceWallForTesting` /
+   `pendingSeekSourceForTesting`（闸持有态的确定性构造、检查与回拨）。
+
+### 测试（+4，全量 808 → 812）
+
+- `PlaybackClockTests.testSynthExitResumePauseExemptionPredicateBoundToHalfSecond`：
+  纯函数表钉——无锚点不豁免、在飞 seek 不豁免、界内豁免、恰 0.5s 与超界不豁免。
+- `InspectorPanelModelTests.testSynthExitResumeGatePauseExemptionIsBoundedToHalfSecond`
+  （核心钉测）：真实播放器构造闸持有态——夹具 `[0,1)+frozen@1(0.5)+[1,4)`，起播穿越
+  进入窗首后**睡到窗尾前 60ms，再无让出紧拍**到退出（闸设置发生在测试自己的手动拍里，
+  主 actor 全程不让出 → 真实 ticker/观察器无法穿插、闸不会被提前释放）；紧拍返回后
+  同步段内立即 `player.pause()` 锁死源（双轴追不上，闸持有态稳定，正是 g2 卡死形态），
+  等恢复 seek 落定（`pendingSeekSource` 清零）并把锚点前推回「刚设置」消除轮询耗时。
+  断言：0.5s 内两拍 `.paused` 被豁免（`isPlaying` 保持 true）；回拨锚点 0.6s 后两拍
+  去抖**接受**（`isPlaying == false`，ticker 由下一拍 guard 停表）。
+- `testSynthExitResumeSeekClearsWallClockAnchor`：seek 清闸 → 闸与锚点同步 nil。
+- `testSynthExitResumeReleaseClearsWallClockAnchor`：双轴追上释放 → 锚点同步 nil
+  （不断言 isPlaying：异常负载下即使上界过期、暂停被接受，ticker guard 也清闸）。
+
+### 变异验证
+
+豁免判定去掉上界（`return true`，锚点非 nil 即豁免）：
+```
+InspectorPanelModelTests.swift:1274: error: ... testSynthExitResumeGatePause
+ExemptionIsBoundedToHalfSecond : XCTAssertFalse failed - 闸持有 > 0.5s：豁免失效，
+用户真暂停被接受（g2）
+Executed 1 test, with 1 failure
+PlaybackClockTests.swift:1725/1727: error: ... 恰在上界 → 不豁免 / 超界 → 不豁免（g2 上界）
+Executed 1 test, with 2 failures
+```
+还原后复绿（46/0 + 24/0）。
+
+### 命令与输出
+
+```
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild test \
+  -project Hummingbird.xcodeproj -scheme Hummingbird -destination 'platform=macOS' \
+  -derivedDataPath .build [-only-testing:...]
+```
+- 定向：`InspectorPanelModelTests` **46/0**、`PlaybackClockTests` **24/0**。
+- 全量连续两次（最终树，提交 `18dd2f6`）：
+```
+第 1 次：Executed 812 tests, with 0 failures (0 unexpected)  TEST SUCCEEDED
+第 2 次：Executed 812 tests, with 0 failures (0 unexpected)  TEST SUCCEEDED
+```
+
+### 顾虑与注记
+
+1. **观察器豁免的 pending 子句**：裁定条件「闸持有墙钟 < 0.5s 且 `pendingSeekSource
+   == nil`」在观察器处生效时，恢复 seek 在飞（pending 未清）的瞬态窗内观察器**不豁免**、
+   会照常回写 `isPlaying`——若观察器恰逢落定窗内触发，会短暂把模型主动恢复写成「已停
+   止」（round 2 原竞态的一个窄子窗，≤0.25s 后被下一次观察器扶正的抖动，非死锁）。
+   实测落定窗几十 ms、观察器 0.25s 步进，概率与影响均小于被消除的 g2 死锁；ticker 侧
+   因 pending 分支前置不受影响。如需彻底闭合，可让观察器豁免只带墙上界不带 pending
+   子句（一行改动），由控制者裁定。
+2. **紧拍循环的行为依赖**：核心钉测依赖「主线程被占满时 AVPlayer.currentTime 不推进」
+   的实测行为（探针实证：紧拍期间 src 恒 0.800）——它保证闸设与锁源之间零空窗；同时
+   紧拍期间任何 `.paused` 都不会误计数（闸持有豁免/pending 前置）。若未来 macOS 行为
+   变化使紧拍期间时间照走，测试会以「闸未设置/提前释放」红（而非假绿），可发现。
+3. 报告者曾误将新测试写进 `PlaybackClockTests` 后又在重写中整类误删——已从 HEAD
+   逐字节恢复该类（diff 仅剩 +新增，无既有测试改动），最终 `git diff --stat`：
+   两文件 +198/−2，其中 −2 为 `.paused` 豁免分支的条件替换行。
