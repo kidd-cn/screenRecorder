@@ -1630,10 +1630,13 @@ final class ZoomEditorModel: ObservableObject {
                 NSLog("Editor: 媒体池来源书签解析失败，导出时跳过该来源（%@）", source.name)
                 continue
             }
-            let scoped = url.startAccessingSecurityScopedResource()
-            if scoped {
-                stops.append { url.stopAccessingSecurityScopedResource() }
+            // startAccessing 返回 false → 该来源访问未获授权，按解析失败处理（不放进
+            // poolURLs）；导出侧跳过其片段，片段导出的「解析失败不启动」预检同样覆盖。
+            guard url.startAccessingSecurityScopedResource() else {
+                NSLog("Editor: 媒体池来源访问未获授权，导出时按解析失败跳过（%@）", source.name)
+                continue
             }
+            stops.append { url.stopAccessingSecurityScopedResource() }
             poolURLs[source.id] = url
         }
         let stop = { stops.forEach { $0() } }

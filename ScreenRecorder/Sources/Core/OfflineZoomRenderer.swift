@@ -271,6 +271,22 @@ enum OfflineZoomRenderer {
         output.reserveCapacity(Int((expectedDuration * targetRate).rounded(.up)) * 2)
         try player.play()
         for clip in clips {
+            // 每段补齐/截平到恰 displayDuration × targetRate（Important 3）：来源音频文件
+            // 短于片段源区间时，`frameCount` 被文件长度截断——若不补齐，变调路径把逐段样本
+            // 顺序拼接，后续片段音频会整体前移（音画不同步）。分支 `continue` 亦经 defer 收口。
+            let segmentStart = output.count
+            defer {
+                if clip.displayDuration.isFinite, clip.displayDuration > 0 {
+                    let targetFrames = Int((clip.displayDuration * targetRate).rounded(.up))
+                    let currentFrames = (output.count - segmentStart) / 2
+                    if currentFrames < targetFrames {
+                        output.append(contentsOf: [Float](
+                            repeating: 0, count: (targetFrames - currentFrames) * 2))
+                    } else if currentFrames > targetFrames {
+                        output.removeLast((currentFrames - targetFrames) * 2)
+                    }
+                }
+            }
             // 定格/倒放段：音频静音（Task 8）——追加 displayDuration × targetRate 帧零，
             // 不排任何源段。**须先于下方 `clipSourceFrames > 0.05` 早退**：frozen 段源长
             // 为 0，若落到该 guard 会被整段跳过 → 不产出样本 → 音轨塌缩（成片短于视频）。
@@ -678,6 +694,38 @@ enum OfflineZoomRenderer {
             }
         }
         return plan
+    }
+
+    /// 跳过来源片段后的关键帧重映射（多源 Phase A-2 修复 round 1）：按**原输出时间轴**
+    /// 的片段落位，把关键帧搬到跳过片段被移除后的有效输出时间轴——跳过区间内的帧丢弃、
+    /// 其后帧按累计跳过的 `displayDuration` 前移（与波纹删除半开口径一致：恰在跳过区间
+    /// 右边界 `end` 的帧保留并平移）。空跳过集 → 原样（仅过 validate，既有行为不变）。
+    /// 关键帧属性（变换/音量）共用同一时间轴，一并重映射。
+    static func remappedKeyframes(
+        _ keyframes: [EditKeyframe],
+        placements: [CompositionPlacement],
+        keptClipIndices: Set<Int>
+    ) -> [EditKeyframe] {
+        let skipped = placements
+            .filter { !keptClipIndices.contains($0.clipIndex) }
+            .map { (start: $0.outputStart, end: $0.outputStart + $0.outputDuration) }
+        guard !skipped.isEmpty else { return EditKeyframe.validate(keyframes) }
+        var remapped: [EditKeyframe] = []
+        remapped.reserveCapacity(keyframes.count)
+        for var frame in keyframes {
+            let t = frame.outputTime
+            var shift: TimeInterval = 0
+            var dropped = false
+            for interval in skipped {
+                if t < interval.start - 1e-9 { break }
+                if t < interval.end - 1e-9 { dropped = true; break }
+                shift += interval.end - interval.start
+            }
+            if dropped { continue }
+            frame.outputTime = max(0, t - shift)
+            remapped.append(frame)
+        }
+        return EditKeyframe.validate(remapped)
     }
 
     /// 画面调整（剪映 02.png「调整」面板）：亮度/对比度/饱和度 → CIColorControls。
@@ -1175,6 +1223,12 @@ enum OfflineZoomRenderer {
             newIndexByOld[placement.clipIndex] = effectiveClips.count
             effectiveClips.append(requestedDocument.clips[placement.clipIndex])
         }
+        // 关键帧按跳过片段重映射（Important 1）：视频 effectiveTransform、PCM 音量增益、
+        // 变调路径音量关键帧全部锚在有效输出时间轴，被跳过段之后的帧不得提前播放。
+        let renderKeyframes = OfflineZoomRenderer.remappedKeyframes(
+            keyframes,
+            placements: EditDocument.compositionPlacements(requestedDocument),
+            keptClipIndices: Set(kept.map { $0.placement.clipIndex }))
         for (seam, transition) in validatedDocument?.transitions ?? [:] {
             guard let leftNew = newIndexByOld[seam - 1],
                   let rightNew = newIndexByOld[seam], rightNew == leftNew + 1 else { continue }
@@ -1182,7 +1236,7 @@ enum OfflineZoomRenderer {
         }
         let renderDocument = EditDocument(
             clips: effectiveClips, zoomSegments: [], sourceVolume: sourceVolume,
-            keyframes: keyframes, transitions: effectiveTransitions, transform: transform,
+            keyframes: renderKeyframes, transitions: effectiveTransitions, transform: transform,
             adjust: adjust, blendMode: blendMode, mediaSources: mediaSources)
         let placements = EditDocument.compositionPlacements(renderDocument)
         let outDuration = renderDocument.outputDuration
@@ -1602,13 +1656,37 @@ enum OfflineZoomRenderer {
                         let otherClip = renderDocument.clips[otherIndex]
                         if let otherSource = OfflineZoomRenderer.crossfadeOtherSourceTime(
                             t: outSeconds, window: window, clips: renderDocument.clips),
+                           let otherContext = contextCache[otherClip.sourceID],
                            let generator = imageGenerator(for: otherClip.sourceID),
                            let otherCG = try? await generator.image(
                             at: CMTime(seconds: otherSource, preferredTimescale: 600)).image {
+                            // 对侧帧按**其来源**的几何归一到输出画布（Important 2）：
+                            // generator 已施 preferredTransform → 平移到原点 → 等比放大到
+                            // ≥ 该来源可视尺寸后裁到它 → zoom（主源）→ 该来源 canvasScale。
+                            // 与合成帧/基准帧同一几何口径；池来源宽高比与首来源不同时也不会
+                            // 因「只按基准宽度等比缩放」而错位。
                             var other = CIImage(cgImage: otherCG)
-                            let scale = baseImage.extent.width / max(other.extent.width, 1)
-                            other = other.transformed(
-                                by: CGAffineTransform(scaleX: scale, y: scale))
+                            let width = other.extent.width
+                            let height = other.extent.height
+                            if width > 0, height > 0,
+                               width < otherContext.orientedSize.width
+                                || height < otherContext.orientedSize.height {
+                                let fit = max(otherContext.orientedSize.width / width,
+                                              otherContext.orientedSize.height / height)
+                                other = other.transformed(
+                                    by: CGAffineTransform(scaleX: fit, y: fit))
+                            }
+                            if other.extent.origin != .zero {
+                                other = other.transformed(by: CGAffineTransform(
+                                    translationX: -other.extent.origin.x,
+                                    y: -other.extent.origin.y))
+                            }
+                            other = other.cropped(
+                                to: CGRect(origin: .zero, size: otherContext.orientedSize))
+                            other = other.transformed(by: zoomTransform(
+                                atSourceTime: otherSource,
+                                sourceID: otherClip.sourceID) ?? .identity)
+                            other = other.transformed(by: canvasScale(for: otherContext))
                             let half = window.boundary
                             // 前半：main=A → target=B（time=progress）；后半：main=B → target=A
                             //（time=1−progress）——中点两侧皆 50/50 连续。
@@ -1665,10 +1743,12 @@ enum OfflineZoomRenderer {
                     continue
                 }
                 guard let context = contextCache[placement.sourceID] else { continue }
-                // 同源连续片段复用 reader（同源不重开）；源区间回跳 → 新 reader 重定位。
+                // 同源连续片段复用 reader（同源不重开）；源区间回跳或大间隔 → 新 reader
+                // 重定位（间隙 > 2s 时复用 reader 会线性解码跳帧，改由 timeRange seek）。
+                let gap = placement.sourceStart - activeSourceEnd
                 let canReuse = activeReader != nil
                     && activeContext?.sourceID == placement.sourceID
-                    && placement.sourceStart >= activeSourceEnd - 1e-9
+                    && gap >= -1e-9 && gap <= 2.0
                 if !canReuse {
                     closeActiveReader()
                     let reader = try AVAssetReader(asset: context.asset)

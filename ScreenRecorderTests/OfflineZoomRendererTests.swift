@@ -696,12 +696,19 @@ final class OfflineZoomRendererTests: XCTestCase {
     ///     视频后移 0.5s 量级的外部文件形态）。平台注记：AVAssetWriter 会把该头部
     ///     空档结构化进容器（AAC 档转写为 elst 空编辑——结构在容器里，解码层从 0
     ///     静音填充），音轨 timeRange 仍自容器起点起算（空档含在内）。
-    private func makeFixtureVideo(at url: URL, audioStartOffset: TimeInterval = 0,
-                                  toneAmplitude: Float = 0,
-                                  fill: (Double, Double, Double) = (0.10, 0.10, 0.10)) async throws {
-        let width = 320
-        let height = 180
+    private func makeFixtureVideo(
+        at url: URL, audioStartOffset: TimeInterval = 0,
+        toneAmplitude: Float = 0,
+        fill: (Double, Double, Double) = (0.10, 0.10, 0.10),
+        splitFill: (Double, Double, Double)? = nil,
+        width: Int = 320, height: Int = 180,
+        audioSeconds: TimeInterval? = nil
+    ) async throws {
         let fps = 30
+        // 音频段数：默认铺满 2s；audioSeconds 非 nil → 只写到该时长（模拟音轨短于视频）。
+        let audioChunks = audioSeconds.map {
+            min(20, max(0, Int(($0 / 0.1).rounded(.up))))
+        } ?? 20
         // 60 帧 = 20 音频段 × 3 帧（3 帧 @30fps = 0.1s = 每段 4410 帧 @44.1kHz）
         // toneAmplitude > 0 → 音轨改铺 440Hz 正弦（Task 8 静音窗钉测需有声源；默认仍全零静音）
 
@@ -776,13 +783,15 @@ final class OfflineZoomRendererTests: XCTestCase {
                 let buffer = try XCTUnwrap(makePixelBuffer(width: width, height: height),
                                            "夹具像素缓冲创建失败")
                 try drawFixtureFrame(index: frame, into: buffer,
-                                     width: CGFloat(width), height: CGFloat(height), fill: fill)
+                                     width: CGFloat(width), height: CGFloat(height),
+                                     fill: fill, splitFill: splitFill)
                 let pts = CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps))
                 try waitForReady(videoInput, what: "夹具帧 \(frame)")
                 XCTAssertTrue(
                     adaptor.append(buffer, withPresentationTime: pts),
                     "夹具帧 \(frame) 写入失败：\(String(describing: writer.error))")
             }
+            guard chunk < audioChunks else { continue }
             let pcm = try XCTUnwrap(
                 AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: AVAudioFrameCount(framesPerChunk)),
                 "夹具 PCM 缓冲创建失败")
@@ -830,7 +839,8 @@ final class OfflineZoomRendererTests: XCTestCase {
     /// BGRA 缓冲配 little-endian premultipliedFirst 位图（与 PiPCompositorTests 取色口径同族）。
     private func drawFixtureFrame(index: Int, into buffer: CVPixelBuffer,
                                   width: CGFloat, height: CGFloat,
-                                  fill: (Double, Double, Double) = (0.10, 0.10, 0.10)) throws {
+                                  fill: (Double, Double, Double) = (0.10, 0.10, 0.10),
+                                  splitFill: (Double, Double, Double)? = nil) throws {
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         let context = try XCTUnwrap(
@@ -846,6 +856,13 @@ final class OfflineZoomRendererTests: XCTestCase {
             "夹具 CGContext 创建失败")
         context.setFillColor(CGColor(red: fill.0, green: fill.1, blue: fill.2, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        // 垂直双色（下半/上半各一色）：跨源纵横比归一钉测用（等比误缩放会把画面压成
+        // 单色区，探针两行同色即可判别）。
+        if let splitFill {
+            context.setFillColor(CGColor(
+                red: splitFill.0, green: splitFill.1, blue: splitFill.2, alpha: 1))
+            context.fill(CGRect(x: 0, y: height / 2, width: width, height: height / 2))
+        }
         let phase = Double(index) / 60.0 * 2 * Double.pi
         let markerCenterX = (0.25 + 0.04 * sin(phase)) * width
         context.setFillColor(CGColor(red: marker.0, green: marker.1, blue: marker.2, alpha: 1))
@@ -1522,6 +1539,126 @@ final class OfflineZoomRendererTests: XCTestCase {
             sourceURL: pitchOutput, bucketSeconds: 0.05)
         XCTAssertGreaterThan(peak(at: 0.25, in: pitchWave), 0.05, "变调主源段有声")
         XCTAssertGreaterThan(peak(at: 0.75, in: pitchWave), 0.05, "变调池源段有声")
+    }
+
+    /// 返回修复 round 1（Important 1）：跳过来源片段后，关键帧按有效输出时间轴重映射。
+    /// 纯函数断言 `effectiveTransform` / `sourceGain` 在 C 段新起点的值。
+    func testSkippedSourceRemapsKeyframesToEffectiveTimeline() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "b.mp4")
+        let raw = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+                    EditClip(sourceStart: 1, sourceEnd: 2)],
+            zoomSegments: [],
+            keyframes: [
+                EditKeyframe(outputTime: 0.5, volume: 1.0, scale: 1.0),
+                EditKeyframe(outputTime: 2.0, volume: 0.2, scale: 0.5), // C 原起点
+                EditKeyframe(outputTime: 1.5, scaleY: 2.0),             // 跳过段内 → 丢弃
+            ],
+            mediaSources: [pool])
+        let placements = EditDocument.compositionPlacements(raw)
+        let remapped = OfflineZoomRenderer.remappedKeyframes(
+            raw.keyframes, placements: placements, keptClipIndices: [0, 2])
+        XCTAssertEqual(remapped.map(\.outputTime), [0.5, 1.0],
+                       "C 段起点帧前移到 1.0；跳过段内帧丢弃")
+
+        let effective = EditDocument(
+            clips: [raw.clips[0], raw.clips[2]], zoomSegments: [], keyframes: remapped)
+        XCTAssertEqual(effective.effectiveTransform(atOutputTime: 1.0).scale, 0.5,
+                       accuracy: 1e-9, "C 段新起点：变换关键帧已到位（未重映射会停在 0.75）")
+        XCTAssertEqual(effective.effectiveTransform(atOutputTime: 0.75).scale, 0.75,
+                       accuracy: 1e-9, "前段内插值位置不变")
+        XCTAssertEqual(effective.sourceGain(atOutputTime: 1.0, fadeSeconds: 0), 0.2,
+                       accuracy: 1e-9, "音量关键帧同样重映射")
+        XCTAssertNil(EditKeyframe.value(of: .scaleY, atOutputTime: 1.0, keyframes: remapped),
+                     "跳过区间内的关键帧丢弃")
+
+        // 无跳过 → 原样（既有文档行为不变）
+        let unchanged = OfflineZoomRenderer.remappedKeyframes(
+            raw.keyframes, placements: placements, keptClipIndices: [0, 1, 2])
+        XCTAssertEqual(unchanged, raw.keyframes, "无跳过时幂等")
+    }
+
+    /// 修复 round 1（Important 1）端到端：三片段（A、池B 缺失、A）导出后，C 段起点的
+    /// 缩放关键帧落在新时间线——输出 1.0s 的标记位置按 scale 0.5 落在 x≈120；未重映射
+    /// 则 scale 插值到 0.833、标记在 x≈93（x=120 为背景）。
+    func testRenderSkippedSourceKeepsKeyframeTimeline() async throws {
+        let mainURL = directory.appendingPathComponent("关键帧重映射主源.mp4")
+        try await makeFixtureVideo(at: mainURL)
+        let pool = EditMediaSource(id: "pool-missing", bookmark: Data([0x01]), name: "缺失.mp4")
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-missing"),
+                     EditClip(sourceStart: 1, sourceEnd: 2)]
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: mainURL, segments: [], clips: clips,
+            keyframes: [EditKeyframe(outputTime: 0.5, scale: 1.0),
+                        EditKeyframe(outputTime: 2.0, scale: 0.5)],
+            transitions: [:], transform: .identity, adjust: .identity, blendMode: .normal,
+            sourceVolume: 1,
+            destinationURL: directory.appendingPathComponent("关键帧重映射.mp4"),
+            mediaSources: [pool], poolSourceURLs: [:], // pool-missing 故意缺失
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
+        XCTAssertEqual(duration, 2.0, accuracy: 0.05, "跳过段后时长 = 两段之和")
+        let frame = try await exactFrame(assetURL: outputURL, seconds: 1.0)
+        try assertPixel(frame, x: 120, y: 90, near: marker,
+                        "C 段起点 scale 0.5：标记在 x≈120（未重映射会落在 x≈93）")
+        try assertPixel(frame, x: 93, y: 90, near: background,
+                        "未重映射位置 x≈93 为背景")
+    }
+
+    /// 修复 round 1（Important 2）：跨源溶解的对侧帧按**其来源**的纵横比归一到画布。
+    /// 主源 200×100、池源 100×200（上下双色）：窗口内输出上下两行亮度不同；若只按
+    /// 基准宽度等比缩放（旧实现），池源画面在基准可见区内被压成单色 → 两行同色。
+    func testRenderCrossSourceCrossfadeNormalizesOtherSourceAspect() async throws {
+        let mainURL = directory.appendingPathComponent("纵横比主源.mp4")
+        let poolURL = directory.appendingPathComponent("纵横比池源.mp4")
+        try await makeFixtureVideo(at: mainURL, width: 200, height: 100)
+        try await makeFixtureVideo(at: poolURL, fill: (0.10, 0.10, 0.10),
+                                   splitFill: (0.85, 0.85, 0.85), width: 100, height: 200)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "池源.mp4")
+        let outputURL = try await renderMultiSource(
+            mainURL: mainURL,
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")],
+            mediaSources: [pool], poolURLs: ["pool-b": poolURL],
+            transitions: [1: EditTransition(kind: .crossfade, duration: 0.4)],
+            destinationName: "纵横比溶解.mp4")
+
+        let frame = try await exactFrame(assetURL: outputURL, seconds: 0.9)
+        let upper = try pixelComponents(of: frame, x: 150, y: 25)
+        let lower = try pixelComponents(of: frame, x: 150, y: 75)
+        XCTAssertGreaterThan(abs(upper.0 - lower.0), 0.15,
+                             "对侧帧纵横比归一：上下两行应一明一暗（旧等比缩放两行同色）")
+    }
+
+    /// 修复 round 1（Important 3）：变调路径中某来源音轨明显短于片段源区间时，该片段
+    /// 音频须补齐到 displayDuration——后续片段不得整体前移。
+    func testPitchAudioPadsShortSourceSegment() async throws {
+        let mainURL = directory.appendingPathComponent("短音主源.mp4")
+        let poolURL = directory.appendingPathComponent("短音池源.mp4")
+        try await makeFixtureVideo(at: mainURL, toneAmplitude: 0.5)
+        try await makeFixtureVideo(at: poolURL, toneAmplitude: 0.5, audioSeconds: 0.3)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "池源.mp4")
+        // 池源片段 [0,1) 2× → 输出 0.5s（音轨仅 0.3s）；主源片段 [1,2) 2× → 0.5s。
+        let outputURL = try await renderMultiSource(
+            mainURL: mainURL,
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1, speed: 2, sourceID: "pool-b"),
+                    EditClip(sourceStart: 1, sourceEnd: 2, speed: 2)],
+            mediaSources: [pool], poolURLs: ["pool-b": poolURL],
+            destinationName: "短音补齐.mp4")
+
+        let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
+        XCTAssertEqual(duration, 1.0, accuracy: 0.05, "两段各 0.5s")
+        let waveform = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: outputURL, bucketSeconds: 0.05)
+        XCTAssertLessThan(peak(at: 0.3, in: waveform), 0.02,
+                          "池源段补齐静音到 0.5s——后续主源音频不得前移到 0.3s")
+        XCTAssertGreaterThan(peak(at: 0.7, in: waveform), 0.1,
+                             "主源段在自己的输出时间 0.5–1.0s 有声")
     }
 
     /// 测试 5：来源解析失败——池 URL 缺失的片段跳过、其余正常导出，时长 = 剩余之和
