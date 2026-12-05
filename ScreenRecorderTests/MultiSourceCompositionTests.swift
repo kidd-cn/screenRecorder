@@ -179,9 +179,18 @@ final class MultiSourceCompositionTests: XCTestCase {
 
         let videoTracks = composition.tracks(withMediaType: .video)
         XCTAssertEqual(videoTracks.count, 1)
-        XCTAssertEqual(videoTracks[0].segments.count,
+        let videoSegments = videoTracks[0].segments.filter { !$0.isEmpty }
+        XCTAssertEqual(videoSegments.count,
                        EditDocument.compositionPlacements(document).count,
                        "视频轨段数 == placements 数")
+        // 含变速段（1–3s 池源 0.5×）的落位对齐：段起点按 placement.outputStart（±1e-3）。
+        let targetStarts = videoSegments.map { $0.timeMapping.target.start.seconds }
+        for (actual, expected) in zip(targetStarts, [0.0, 1.0, 3.0, 3.4]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-3,
+                           "视频段落位对齐（actual=\(actual) expected=\(expected)）")
+        }
+        XCTAssertEqual(videoSegments.last?.timeMapping.target.end.seconds ?? -1, 4.0,
+                       accuracy: 1e-3, "合成轨末 == 成品时长")
 
         let audioTracks = composition.tracks(withMediaType: .audio)
         XCTAssertEqual(audioTracks.count, 1, "普通片段来源含音轨 → 合成音轨存在")
@@ -261,6 +270,29 @@ final class MultiSourceCompositionTests: XCTestCase {
         XCTAssertLessThan(lastLuma, 0.25, "末帧像素探针：源 0s 处灰度")
     }
 
+    /// 缓存键含来源文件 mtime（评审 round 1 Minor 3）：同路径换文件不复用陈旧辅助片段。
+    func testHelperCacheKeyInvalidatesWhenSourceMTimeChanges() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sourceURL = directory.appendingPathComponent("换文件源.mp4")
+        try await makePlainMovie(at: sourceURL, seconds: 1)
+        let store = HelperSegmentStore(
+            cacheDirectory: directory.appendingPathComponent("helpers", isDirectory: true))
+        let request = HelperSegmentRequest(
+            sourceURL: sourceURL, sourceStart: 0.2, sourceEnd: 0.2,
+            speed: 1, kind: .frozen, duration: 0.2)
+
+        let first = try await store.segmentURL(for: request)
+        XCTAssertEqual(store.generatedSegmentCount, 1)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(60)],
+            ofItemAtPath: sourceURL.path)
+        let second = try await store.segmentURL(for: request)
+
+        XCTAssertNotEqual(first, second, "来源 mtime 变化 → 新缓存键")
+        XCTAssertEqual(store.generatedSegmentCount, 2, "陈旧缓存不复用（重新生成）")
+    }
+
     // MARK: - 3. 模型分流（单源零变化 / 多源合成播放器）
 
     @MainActor
@@ -324,6 +356,118 @@ final class MultiSourceCompositionTests: XCTestCase {
                        "seek(to:) 直接 seek 合成（播放器时间 == 目标 ±0.05s）")
         XCTAssertEqual(model.playhead, 0.3, accuracy: 0.05)
         model.prepareForClose()
+    }
+
+    /// 评审 round 1 Important 1：首次构建恒失败 → 自动重试一次后 `.failed`；
+    /// 未就绪期间播放不启动（不静默死锁）、seek 仍更新模型播放头；重试可恢复。
+    @MainActor
+    func testFailedPreparationStateRetriesBlocksPlaybackButAllowsSeek() async throws {
+        struct InjectedBuildFailure: Error, CustomStringConvertible {
+            var description: String { "注入的合成失败" }
+        }
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-b": poolURL]), {})
+        }
+        model.previewCompositionBuilderForTesting = { _, _, _ in
+            throw InjectedBuildFailure()
+        }
+        await model.awaitPreviewBuildForTesting()
+
+        guard case let .failed(reason) = model.previewPreparation else {
+            return XCTFail("恒失败构建后应进入 .failed（实际 \(model.previewPreparation)）")
+        }
+        XCTAssertTrue(reason.contains("注入的合成失败"), "失败原因进入 UI 文案")
+        XCTAssertEqual(model.previewBuildAttemptCountForTesting, 2,
+                       "失败后自动重试一次（共两次尝试）")
+        XCTAssertNil(model.previewCompositionPlayer, "失败态无合成播放器")
+        XCTAssertFalse(model.isPlaying, "失败态不得自行启动播放")
+
+        model.seek(to: 0.4)
+        XCTAssertEqual(model.playhead, 0.4, accuracy: 1e-9,
+                       "未就绪时 seek 仍更新模型播放头（时间线/面板可用）")
+        model.togglePlay()
+        XCTAssertFalse(model.isPlaying, "未就绪点播放不得进入假播放态（不静默死锁）")
+
+        // 「重试」按钮路径：恢复真实构造器 → 成功换人、按播放头落位。
+        model.previewCompositionBuilderForTesting = nil
+        model.retryPreviewBuild()
+        await model.awaitPreviewBuildForTesting()
+        XCTAssertEqual(model.previewPreparation, .ready, "重试成功后状态复位")
+        XCTAssertEqual(model.previewBuildAttemptCountForTesting, 3, "两次失败 + 一次成功")
+        let compositionPlayer = try XCTUnwrap(model.previewCompositionPlayer)
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            let current = compositionPlayer.currentTime().seconds
+            if current.isFinite, abs(current - 0.4) <= 0.05 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(compositionPlayer.currentTime().seconds, 0.4, accuracy: 0.05,
+                       "重试成功后按失败期间保留的播放头落位")
+        model.prepareForClose()
+    }
+
+    /// 评审 round 1 Important 2：来源资产时长短于 placement.sourceEnd → 视频区间钳制，
+    /// 完全越界段黑场占位；后续段落位仍按时间线正确。
+    func testBuildClampsOutOfRangeSourceAndKeepsFollowingPlacementsAligned() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolAURL = directory.appendingPathComponent("池A.mp4")
+        let poolBURL = directory.appendingPathComponent("池B.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 1)
+        try await makePlainMovie(at: poolAURL, seconds: 1)
+        try await makePlainMovie(at: poolBURL, seconds: 1)
+
+        let poolA = EditMediaSource(id: "pool-a", bookmark: Data(), name: "池A.mp4")
+        let poolB = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池B.mp4")
+        let document = EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 2),                 // 资产仅 1s → 钳制
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-a"),
+                EditClip(sourceStart: 5, sourceEnd: 6, sourceID: "pool-b"), // 完全越界 → 黑场
+                EditClip(sourceStart: 0, sourceEnd: 0.5, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [poolA, poolB])
+        let resolution = OfflineZoomRenderer.EditSourceResolution(
+            mainURL: mainURL,
+            poolURLs: ["pool-a": poolAURL, "pool-b": poolBURL])
+        let store = HelperSegmentStore(
+            cacheDirectory: directory.appendingPathComponent("helpers", isDirectory: true))
+
+        let composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+            document: document, resolution: resolution, helpers: store)
+
+        XCTAssertEqual(composition.duration.seconds, 4.5, accuracy: 1e-3,
+                       "越界段不塌缩时间线（2 + 1 + 1 + 0.5）")
+        let videoSegments = try XCTUnwrap(
+            composition.tracks(withMediaType: .video).first?.segments.filter { !$0.isEmpty })
+        XCTAssertEqual(videoSegments.count, 4, "每段都有视频（越界段黑场占位）")
+        let starts = videoSegments.map { $0.timeMapping.target.start.seconds }
+        for (actual, expected) in zip(starts, [0.0, 2.0, 3.0, 4.0]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-3,
+                           "越界/黑场段后仍按 placement 落位（actual=\(actual)）")
+        }
+        XCTAssertEqual(videoSegments[0].timeMapping.target.duration.seconds, 2.0,
+                       accuracy: 1e-3, "钳制后的 1s 内容拉伸占满 2s 段")
     }
 
     // MARK: - 4. 重建防抖
