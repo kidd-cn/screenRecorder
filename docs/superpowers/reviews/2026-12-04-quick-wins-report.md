@@ -331,3 +331,26 @@ Executed 1 test, with 1 failure
 上界，无界豁免即覆盖该站点；观察器与 ticker 的区分输入（pending）恰是本次删除项。
 
 验收：定向 46/0 + 24/0；全量连续两次 **812/0** TEST SUCCEEDED。
+
+## 格线复刻：时间线秒级穿透 + 帧级行为级 + 刻度高度微调（提交 `f8cb014`）
+
+Task 19b（jy.png + 02.png 双参照，brief 见 `2026-12-04-gridlines-brief.md`，全文见
+`2026-12-04-gridlines-report.md`）。三项：
+
+1. **秒级格线穿透轨道区**（jy.png）：细分刻度位置竖向格线，ruler 底 → 视图底、1px、
+   `secondaryLabelColor` alpha 0.10，画在最底层——被片段内容覆盖，只在空白轨道区可见。
+2. **帧格线（行为级，无参照）**：`pxPerFrame ≥ 6` 启用（fps 取 `effectiveFPS`：`.source`→30、
+   改档按档）——标尺细分切逐帧刻度（1px × 4pt）、轨道区逐帧格线 alpha 0.06；主刻度与标签
+   不变。待帧级参照图校准。
+3. **刻度高度微调**：主 10→14pt、细分 5→7pt；**主刻度阶梯与选档规则零改动**。
+
+未决落地：细分密度维持 major/5（02.png 的 major/15-16 密细分差异记账）。随附最小修正申明：
+`tickTimes` 枚举上界补 `offset`（旧循环 zoom>1 平移后右半 ruler/格线空白；offset=0 序列与旧
+实现逐条相同）。
+
+测试：`TimelineGridlineTests` 10 条（阈值 on/off、步长切换、枚举含平移补齐、格线几何、高度
+常量、effectiveFPS）+ `testTimelineGridlinesSnapshot` 两张快照（`2026-12-04-gridlines.png`
+major=1s 档 / `2026-12-04-framegrid.png` pxPerFrame=8.33；暗底平铺离屏渲染，音频子行逐列亮度
+断言即变异靶：去格线绘制 0/0 红 → 还原 158/238）。RED 8 断言红 → GREEN → 变异 2 红。
+全量 **823/823 绿**（基线 812 + 11）；改动文件零新增警告（5 条既有警告逐一对照基线实证）。
+待真机验证：暗色下两种格线可辨度/观感密度、alpha 取值。
