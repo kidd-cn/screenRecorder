@@ -298,6 +298,53 @@ final class ZoomEditorModel: ObservableObject {
     private let listViewModel: RecordingListViewModel
     private var timeObserver: Any?
 
+    // MARK: 多源合成预览（Phase B-1）
+
+    /// 单源判定（brief 口径）：媒体池为空**且**全部片段无来源引用 → 既有路径。
+    /// 其余一律走合成路径（多源预览是本期新增的第二条路径，单源行为逐位不变）。
+    var isMultiSourceDocument: Bool {
+        !(mediaSources.isEmpty && clips.allSatisfy { $0.sourceID == nil })
+    }
+
+    /// 预览播放器真源：多源 → 合成播放器；单源 → 既有源片播放器（原样）。
+    /// 视图只读本属性，单源路径拿到的仍是同一个 `player` 实例。
+    var activePlayer: AVPlayer { previewCompositionPlayer ?? player }
+
+    /// 合成播放器（多源文档；nil = 尚未构建完成 / 单源文档）。
+    /// @Published：重建换人时驱动 `PlayerPreview` 重挂 AVPlayerView。
+    @Published private(set) var previewCompositionPlayer: AVPlayer?
+    /// 正在准备/重建合成预览（UI「正在准备预览…」状态）。
+    @Published private(set) var isPreparingPreview = false
+    /// 辅助片段生成器（可注入测试假件；默认内容寻址临时缓存）。
+    private let helperStore: HelperSegmentStore
+    /// 合成播放器的 periodic 观察器（原生传输控件起播检测；ticker 仍是播放中的唯一写者）。
+    private var compositionTimeObserver: Any?
+    /// 文档变化防抖重建任务（300ms；连续编辑只建一次）。
+    private var previewRebuildTask: Task<Void, Never>?
+    /// 构建代次（旧代次完成即丢弃——编辑已产生新文档）。
+    private var previewBuildGeneration = 0
+    /// 合成路径的模型 seek 在飞目标（ticker 在此期间不读播放器旧位置）。
+    private var pendingCompositionSeek: TimeInterval?
+    /// seek 完成回调代次（只处理最后一次 seek 的落定）。
+    private var compositionSeekToken = 0
+    /// 媒体池 security-scoped 访问的释放闭包（合成播放期间持有）。
+    private var previewSourceAccessStop: (() -> Void)?
+    /// 已安装合成对应的输入（clips + mediaSources）——未变化不重建。
+    private var installedPreviewInput: PreviewCompositionInput?
+    /// 防抖间隔（测试可缩短；生产 300ms）。
+    var previewRebuildDebounceForTesting: TimeInterval = 0.3
+    /// 测试缝：媒体池来源解析注入（默认走 `resolveSourceURLs` 的 security-scoped 书签）。
+    var previewSourceResolutionProviderForTesting:
+        (() -> (resolution: OfflineZoomRenderer.EditSourceResolution, stop: () -> Void)?)?
+    /// 测试缝：成功构建次数（防抖/缓存钉测）。
+    private(set) var previewBuildCountForTesting = 0
+
+    /// 合成重建的输入签名（只含影响合成结构的字段——关键帧/画面变换不改轨道）。
+    private struct PreviewCompositionInput: Equatable {
+        let clips: [EditClip]
+        let mediaSources: [EditMediaSource]
+    }
+
     // MARK: 播放时钟状态（Task 15：定格/倒放合成窗 + 30Hz ticker）
 
     /// 播放 ticker（主运行循环 `.common` 模式，1/30s）。CADisplayLink 自 macOS 14 才有，
@@ -365,7 +412,10 @@ final class ZoomEditorModel: ObservableObject {
     /// 预览同步（Task 18b）：一切写路径（滑杆/装载/撤销重做/编辑闸回填）经 didSet 统一
     /// 接到播放器——0% = 消除原声，预览与导出一致；合成窗内播放器本就暂停，改音量不影响。
     @Published var sourceVolume: Double = 1 {
-        didSet { player.volume = Float(sourceVolume) }
+        didSet {
+            player.volume = Float(sourceVolume)
+            previewCompositionPlayer?.volume = Float(sourceVolume)
+        }
     }
     /// 配乐轨（nil = 未导入）。
     @Published var backgroundMusic: EditMusicTrack?
@@ -552,9 +602,11 @@ final class ZoomEditorModel: ObservableObject {
         }
     }
 
-    init(item: RecordingFileMetadata, listViewModel: RecordingListViewModel) {
+    init(item: RecordingFileMetadata, listViewModel: RecordingListViewModel,
+         helperStore: HelperSegmentStore = HelperSegmentStore()) {
         self.item = item
         self.listViewModel = listViewModel
+        self.helperStore = helperStore
         self.player = AVPlayer(url: item.url)
         let document = listViewModel.loadDraft(for: item, sourceDuration: 0) // 时长就绪后补初始 clip
         segments = document.zoomSegments
@@ -575,6 +627,8 @@ final class ZoomEditorModel: ObservableObject {
         // init 直赋不触发 didSet：草稿装载的播放器音量在此显式同步（Task 18b）。
         player.volume = Float(sourceVolume)
         mountTimeObserver()
+        // 多源草稿（重开编辑器）：异步准备合成预览（单源不触发，行为不变）。
+        schedulePreviewRebuild()
     }
 
     /// 源时长补齐（视图 `.task` 调用）：时间线比例尺 + 预估大小 + 新增段贴界的数据面。
@@ -609,6 +663,7 @@ final class ZoomEditorModel: ObservableObject {
             clampTimelineOffset()
             saveDocument()
         }
+        schedulePreviewRebuild()
     }
 
     /// 关窗清理（窗口 opener 的 willClose 通知调用）：录制中先停录（成片的录音保留并落草稿，
@@ -629,6 +684,7 @@ final class ZoomEditorModel: ObservableObject {
             player.removeTimeObserver(timeObserver)
             self.timeObserver = nil
         }
+        teardownMultiSourcePreview()
     }
 
     /// 选中下标钳制（clips/segments 数量变化——波纹删除/validate 丢弃——后，过期下标
@@ -656,6 +712,12 @@ final class ZoomEditorModel: ObservableObject {
 
     func seek(to outputTime: TimeInterval) {
         let clamped = outputDuration > 0 ? min(max(0, outputTime), outputDuration) : max(0, outputTime)
+        // 多源（Phase B-1）：播放头 = 播放器时间 = 成品时间，直接 seek 合成。
+        // 单源路径保持下方既有映射/合成窗逻辑逐位不变。
+        if isMultiSourceDocument {
+            seekComposition(to: clamped)
+            return
+        }
         // 用户改落位 → 既有合成窗锚点作废（否则合成分支会用旧墙钟把播放头盖回去）；
         // 窗尾恢复闸也一并作废（评审 M2：来源未追上期间 seek 会被 ticker 钳回窗尾）。
         let wasInSynthWindow = synthWindow != nil
@@ -1814,6 +1876,7 @@ final class ZoomEditorModel: ObservableObject {
         voiceover = validated.voiceover
         mediaSources = validated.mediaSources
         commitDraftSave()
+        schedulePreviewRebuild() // 多源：防抖重建合成（单源 guard 直接返回）
     }
 
     /// 剪除段统一闸：修改 → `CutSegment.validate` → 落库 → 草稿即时存盘（同 applyEdit 纪律）
@@ -1860,6 +1923,7 @@ final class ZoomEditorModel: ObservableObject {
         selectedIndex = nil
         saveDocument()
         selectedIndex = nil
+        schedulePreviewRebuild() // 撤销/重做等整文档替换：多源按新文档重建
     }
 
     func undo() {
@@ -1969,6 +2033,7 @@ final class ZoomEditorModel: ObservableObject {
         clampTimelineOffset() // 时长可能变短（波纹删除）——平移不得越界
         clampSelections() // 过期选中下标置 nil（防 SwiftUI Binding 越界）
         commitDraftSave()
+        schedulePreviewRebuild() // 多源：防抖重建合成（单源 guard 直接返回）
     }
 
     /// 草稿落盘（两段表合一文档；尽力而为）。
@@ -2021,6 +2086,33 @@ final class ZoomEditorModel: ObservableObject {
         isPlaying = true
         playerPausedTickCount = 0 // 起播：清原生暂停去抖
         ensurePreviewMusicPlayer() // 常态配乐就位（Task 18b；录制态播放器已由起录路径建好）
+        // 多源（Phase B-1）：合成即成品时间线（变速已由 scaleTimeRange 表达）——
+        // 直接播放合成，不进入源↔成品映射/合成窗虚拟时钟。
+        if isMultiSourceDocument {
+            player.pause() // 源片播放器在合成路径不参与播放
+            if let compositionPlayer = previewCompositionPlayer {
+                let target = min(max(playhead, 0), max(outputDuration, 0))
+                pendingCompositionSeek = target
+                compositionSeekToken += 1
+                let token = compositionSeekToken
+                compositionPlayer.seek(
+                    to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero
+                ) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.compositionSeekToken == token else { return }
+                        self.pendingCompositionSeek = nil
+                    }
+                }
+                compositionPlayer.play()
+                resumeVoiceoverMusic()
+            } else {
+                // 合成未就绪：落定后由安装路径按播放头起播。
+                pendingCompositionSeek = min(max(playhead, 0), max(outputDuration, 0))
+            }
+            startPlaybackTicker()
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if let window = SynthPlaybackClock.window(containing: playhead, document: clipsDocument) {
             enterSynthWindow(window, nowWall: now)
@@ -2036,6 +2128,17 @@ final class ZoomEditorModel: ObservableObject {
     /// 停播：暂停在倒放窗中间时先把播放器钉到当前镜像源帧（覆盖层随即隐藏，
     /// 暂停态预览仍是当前画面）；定格窗播放器本就在冻结点，无需处理。
     private func endPlayback() {
+        // 多源（Phase B-1）：停合成播放器即可（无合成窗/镜像源帧钉位需求）。
+        if isMultiSourceDocument {
+            previewCompositionPlayer?.pause()
+            pauseVoiceoverMusic()
+            resetPreviewRateState()
+            playerPausedTickCount = 0
+            isPlaying = false
+            stopPlaybackTicker()
+            resetSynthPlaybackState()
+            return
+        }
         if let window = synthWindow, window.reversed,
            let source = synthSourceTime(at: playhead) {
             // 钉到当前镜像帧；落定前观察器不得用旧位置反写播放头。
@@ -2092,6 +2195,11 @@ final class ZoomEditorModel: ObservableObject {
         guard isPlaying else {
             stopPlaybackTicker()
             resetSynthPlaybackState()
+            return
+        }
+        // 多源（Phase B-1）：合成路径独立单拍（播放器时间 = 成品时间，无需映射/合成窗）。
+        if isMultiSourceDocument {
+            multiSourcePlaybackTick()
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
@@ -2250,6 +2358,12 @@ final class ZoomEditorModel: ObservableObject {
     /// 按播放头所在片段速度设置预览速率。只在正常播放（非合成窗）时写 `player.rate`；
     /// 与缓存相同则跳过（避免每拍重复赋值打断播放器）。
     private func applyPreviewRate(for playhead: TimeInterval) {
+        // 多源（Phase B-1）：合成已用 scaleTimeRange 表达速度，播放速率恒 1×；
+        // 再按片段速度写 rate 会二次变速（合成路径不复用该逻辑）。
+        guard !isMultiSourceDocument else {
+            appliedPreviewRate = 1
+            return
+        }
         guard isPlaying, synthClock == nil, synthWindow == nil else { return }
         let desired = PreviewPlaybackRate.desired(playhead: playhead, document: clipsDocument)
         // 「在播」判定：playing，或已请求播放但仍在缓冲（rate > 0）。paused 时 rate 为 0
@@ -2338,6 +2452,7 @@ final class ZoomEditorModel: ObservableObject {
     private func finishPlaybackAtEnd() {
         playhead = max(outputDuration, 0)
         player.pause()
+        previewCompositionPlayer?.pause() // 多源（Phase B-1）；单源恒 nil
         pauseVoiceoverMusic() // 常态配乐随播放收束（Task 18b；录制态由自动停录路径一并释放）
         resetPreviewRateState()
         isPlaying = false
@@ -2469,6 +2584,226 @@ final class ZoomEditorModel: ObservableObject {
         }
     }
 
+    // MARK: 多源合成预览（Phase B-1：防抖重建 / 播放器换人 / 合成路径单拍）
+
+    /// 文档变化 → 多源文档防抖（~300ms）重建合成。单源文档：清理可能残留的合成
+    /// （池被清空等降级场景）后直接返回——既有路径零副作用。
+    private func schedulePreviewRebuild() {
+        guard isMultiSourceDocument else {
+            if previewCompositionPlayer != nil || previewRebuildTask != nil
+                || previewSourceAccessStop != nil || isPreparingPreview {
+                teardownMultiSourcePreview()
+            }
+            return
+        }
+        let input = PreviewCompositionInput(clips: clips, mediaSources: mediaSources)
+        // 结构未变（如仅关键帧/画面变换编辑）→ 不重建。
+        if input == installedPreviewInput, previewCompositionPlayer != nil { return }
+        previewBuildGeneration += 1
+        let generation = previewBuildGeneration
+        previewRebuildTask?.cancel()
+        previewRebuildTask = Task { [weak self] in
+            guard let self else { return }
+            let debounce = self.previewRebuildDebounceForTesting
+            if debounce > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(debounce * 1_000_000_000))
+            }
+            guard !Task.isCancelled else { return }
+            await self.rebuildPreviewComposition(generation: generation, input: input)
+        }
+    }
+
+    /// 异步构建合成（来源 security-scoped 访问在构建期间持有；成功后转交播放生命周期）。
+    private func rebuildPreviewComposition(generation: Int,
+                                           input: PreviewCompositionInput) async {
+        defer {
+            if generation == previewBuildGeneration {
+                previewRebuildTask = nil
+                isPreparingPreview = false
+            }
+        }
+        guard generation == previewBuildGeneration else { return }
+        isPreparingPreview = true
+        let document = EditDocument(clips: input.clips, zoomSegments: [],
+                                    mediaSources: input.mediaSources)
+        let access = previewSourceResolutionProviderForTesting?() ?? resolveSourceURLs()
+        guard let access else {
+            NSLog("多源预览：媒体池来源解析不可用，保留旧播放器")
+            return
+        }
+        do {
+            let composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+                document: document, resolution: access.resolution, helpers: helperStore)
+            // 代次已过期（构建期间又编辑）/ 任务取消 / 文档已降级单源 → 丢弃本次结果。
+            guard generation == previewBuildGeneration, !Task.isCancelled,
+                  isMultiSourceDocument else {
+                access.stop()
+                return
+            }
+            installedPreviewInput = input
+            previewBuildCountForTesting += 1
+            // 先换人（暂停旧播放器）再释放旧来源访问：旧合成在换人前仍可能读源。
+            let previousAccessStop = previewSourceAccessStop
+            previewSourceAccessStop = access.stop
+            installCompositionPlayer(AVPlayer(playerItem: AVPlayerItem(asset: composition)))
+            previousAccessStop?()
+        } catch is CancellationError {
+            access.stop()
+        } catch {
+            // 失败回退：保留旧播放器（重建期间旧播放器可播；首次构建失败则源片预览）。
+            access.stop()
+            NSLog("多源预览：合成构建失败，保留旧播放器（%@）", String(describing: error))
+        }
+    }
+
+    /// 换人：旧播放器停播；新播放器按当前播放头 seek，并保持原有播放状态。
+    private func installCompositionPlayer(_ newPlayer: AVPlayer) {
+        let wasPlaying = isPlaying
+        let target = min(max(playhead, 0), max(outputDuration, 0))
+        removeCompositionTimeObserver()
+        previewCompositionPlayer?.pause()
+        newPlayer.volume = Float(sourceVolume)
+        previewCompositionPlayer = newPlayer
+        installCompositionTimeObserver(on: newPlayer)
+        seekCompositionPlayer(newPlayer, to: target)
+        if wasPlaying {
+            newPlayer.play()
+            ensurePreviewMusicPlayer()
+            resumeVoiceoverMusic()
+            if playbackTicker == nil { startPlaybackTicker() }
+        }
+    }
+
+    /// 合成 seek（零容差：播放头 = 播放器时间，±0.05s 钉测口径）。
+    private func seekCompositionPlayer(_ player: AVPlayer, to time: TimeInterval) {
+        pendingCompositionSeek = time
+        compositionSeekToken += 1
+        let token = compositionSeekToken
+        player.seek(
+            to: CMTime(seconds: time, preferredTimescale: 600),
+            toleranceBefore: .zero, toleranceAfter: .zero
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.compositionSeekToken == token else { return }
+                self.pendingCompositionSeek = nil
+            }
+        }
+    }
+
+    /// 合成路径 seek：播放头直接落位（无源↔成品映射），播放中保持播放状态。
+    private func seekComposition(to outputTime: TimeInterval) {
+        playhead = outputTime
+        playerPausedTickCount = 0
+        player.pause() // 源片播放器不参与合成预览
+        resetSynthPlaybackState()
+        resetPreviewRateState()
+        if let compositionPlayer = previewCompositionPlayer {
+            seekCompositionPlayer(compositionPlayer, to: outputTime)
+            if isPlaying { compositionPlayer.play() }
+        } else {
+            pendingCompositionSeek = outputTime // 合成就绪时由安装路径落位
+        }
+        repositionVoiceoverMusic()
+    }
+
+    /// 合成播放器 periodic 观察器：只负责「原生传输控件起播」补挂 ticker/配乐
+    ///（播放中播放头单一写者仍是 30Hz ticker）。
+    private func installCompositionTimeObserver(on player: AVPlayer) {
+        compositionTimeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main
+        ) { [weak self, weak player] _ in
+            Task { @MainActor in
+                guard let self, let player, self.previewCompositionPlayer === player,
+                      self.pendingCompositionSeek == nil else { return }
+                if player.timeControlStatus == .playing, !self.isPlaying {
+                    self.isPlaying = true
+                    self.ensurePreviewMusicPlayer()
+                    self.resumeVoiceoverMusic()
+                    if self.playbackTicker == nil { self.startPlaybackTicker() }
+                }
+            }
+        }
+    }
+
+    private func removeCompositionTimeObserver() {
+        if let compositionTimeObserver {
+            previewCompositionPlayer?.removeTimeObserver(compositionTimeObserver)
+        }
+        compositionTimeObserver = nil
+    }
+
+    /// 合成路径单拍：播放器时间 = 成品时间；原生暂停两拍去抖（与单源路径同语义）。
+    private func multiSourcePlaybackTick() {
+        if pendingCompositionSeek != nil {
+            playerPausedTickCount = 0
+            followPlayheadIfNeeded()
+            checkVoiceoverAutoStop()
+            return
+        }
+        guard let compositionPlayer = previewCompositionPlayer else {
+            followPlayheadIfNeeded()
+            checkVoiceoverAutoStop()
+            return
+        }
+        if compositionPlayer.timeControlStatus == .paused {
+            playerPausedTickCount += 1
+            if playerPausedTickCount >= 2 {
+                playerPausedTickCount = 0
+                isPlaying = false
+                pauseVoiceoverMusic()
+                stopPlaybackTicker()
+                resetPreviewRateState()
+                return
+            }
+            followPlayheadIfNeeded()
+            checkVoiceoverAutoStop()
+            return
+        }
+        playerPausedTickCount = 0
+        let current = compositionPlayer.currentTime().seconds
+        if current.isFinite {
+            playhead = min(max(current, 0), max(outputDuration, 0))
+        }
+        if outputDuration > 0, playhead >= outputDuration - 0.05 {
+            finishPlaybackAtEnd()
+            return
+        }
+        followPlayheadIfNeeded()
+        checkVoiceoverAutoStop()
+    }
+
+    /// 关窗/降级清理：停播、摘除合成观察器、释放来源访问与临时合成。
+    private func teardownMultiSourcePreview() {
+        guard previewCompositionPlayer != nil || previewRebuildTask != nil
+                || previewSourceAccessStop != nil || isPreparingPreview else { return }
+        previewBuildGeneration += 1
+        previewRebuildTask?.cancel()
+        previewRebuildTask = nil
+        removeCompositionTimeObserver()
+        previewCompositionPlayer?.pause()
+        previewCompositionPlayer?.replaceCurrentItem(with: nil)
+        previewCompositionPlayer = nil
+        previewSourceAccessStop?()
+        previewSourceAccessStop = nil
+        pendingCompositionSeek = nil
+        compositionSeekToken += 1
+        isPreparingPreview = false
+        installedPreviewInput = nil
+    }
+
+    /// 测试缝：等待当前（及被替换后的）防抖重建任务完成。
+    func awaitPreviewBuildForTesting() async {
+        for _ in 0..<8 {
+            guard let task = previewRebuildTask else { return }
+            await task.value
+        }
+    }
+
+    /// 测试缝：清零成功构建计数（防抖断言用）。
+    func resetPreviewBuildCountForTesting() {
+        previewBuildCountForTesting = 0
+    }
+
     deinit {
         playbackTicker?.invalidate()
     }
@@ -2484,6 +2819,9 @@ final class ZoomEditorModel: ObservableObject {
         ) { [weak self] time in
             Task { @MainActor in
                 guard let self else { return }
+                // 多源（Phase B-1）：源片播放器不参与合成预览；播放状态/播放头由合成
+                // 播放器的 ticker + 专属观察器负责。单源路径逐位不变。
+                guard !self.isMultiSourceDocument else { return }
                 let status = self.player.timeControlStatus
                 // 合成窗退出后的**恢复落定窗**（synthExitResumePlayhead 未释放）不回写
                 // isPlaying（快赢批 round 2 实测）：恢复 seek 落定 → 传输重启之间播放器
@@ -2846,6 +3184,12 @@ struct ZoomEditorView: View {
                     .saturation(model.adjust.saturation)
             }
             .frame(maxHeight: .infinity)
+            // 多源（Phase B-1）：合成准备/重建期间的轻量状态提示（单源恒不显示）。
+            if model.isMultiSourceDocument, model.isPreparingPreview {
+                Text("正在准备预览…")
+                    .font(.caption)
+                    .foregroundStyle(OmiStyle.subtleText)
+            }
             transportRow
         }
         .padding(10)
@@ -3942,7 +4286,7 @@ private struct PlayerPreview: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PlayerPreviewContainerView {
         let container = PlayerPreviewContainerView()
-        container.playerView.player = model.player
+        container.playerView.player = model.activePlayer
         context.coordinator.container = container
         model.previewOverlayHandler = { [weak container] image in
             container?.setOverlay(image)
@@ -3951,8 +4295,9 @@ private struct PlayerPreview: NSViewRepresentable {
     }
 
     func updateNSView(_ view: PlayerPreviewContainerView, context: Context) {
-        if view.playerView.player !== model.player {
-            view.playerView.player = model.player
+        // 多源（Phase B-1）：合成播放器就绪/重建换人时由 @Published 驱动本更新。
+        if view.playerView.player !== model.activePlayer {
+            view.playerView.player = model.activePlayer
         }
         if context.coordinator.container !== view {
             context.coordinator.container = view
