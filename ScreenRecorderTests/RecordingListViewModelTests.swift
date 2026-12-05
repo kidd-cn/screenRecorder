@@ -447,15 +447,12 @@ final class RecordingListViewModelTests: XCTestCase {
     /// 非空真实文件返回（既有 fake 同纪律）。
     private final class MultiSourceCapturingZoomRenderer: ZoomRendering {
         let outputURL: URL
-        private let lock = NSLock()
-        private var capturedStorage:
+        /// 测试单线程读写（@MainActor 测试顺序 await）；用 unsafe 存储避免 async 上下文
+        /// NSLock 的 Swift 6 警告。
+        nonisolated(unsafe) private var capturedStorage:
             (clips: [EditClip], mediaSources: [EditMediaSource], poolURLs: [String: URL])?
         var captured: (clips: [EditClip], mediaSources: [EditMediaSource],
-                       poolURLs: [String: URL])? {
-            lock.lock()
-            defer { lock.unlock() }
-            return capturedStorage
-        }
+                       poolURLs: [String: URL])? { capturedStorage }
 
         init(outputURL: URL) { self.outputURL = outputURL }
 
@@ -475,9 +472,7 @@ final class RecordingListViewModelTests: XCTestCase {
             mediaSources: [EditMediaSource], poolSourceURLs: [String: URL],
             options: ExportVideoOptions, progress: @escaping (Double) -> Void
         ) async throws -> URL {
-            lock.lock()
             capturedStorage = (clips, mediaSources, poolSourceURLs)
-            lock.unlock()
             try Data("zoomed".utf8).write(to: outputURL)
             return outputURL
         }
