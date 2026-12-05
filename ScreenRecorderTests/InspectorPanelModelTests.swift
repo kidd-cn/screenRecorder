@@ -1250,6 +1250,130 @@ final class InspectorPanelModelTests: XCTestCase {
             XCTAssertEqual(model.clipsDocument.voiceover?.startOutputTime, 0, "文档读面同样归一化")
         }
     }
+
+    // MARK: 恢复闸暂停豁免的 0.5s 有限上界（round 5，评审 g2）
+
+    /// 核心钉测（g2）：闸持有态下用户**真暂停**——
+    /// - 闸持有墙钟 < 0.5s：`.paused` 被豁免（恢复落定窗语义，快赢批 round 2）；
+    /// - 闸持有墙钟 > 0.5s（回拨锚点模拟）：豁免失效，两拍去抖照常接受
+    ///  （`isPlaying == false`；ticker 由下一拍 guard 停表）。
+    /// 无上界时释放检查在 `.paused` 早退分支之后永不可达 → 暂停被无限期忽略。
+    /// 变异验证：豁免判定去掉上界（锚点非 nil 即豁免）→ 本测试「上界」半段红。
+    func testSynthExitResumeGatePauseExemptionIsBoundedToHalfSecond() async throws {
+        let model = try await makeGateResumePlaybackModel()
+        defer { if model.isPlaying { model.togglePlay() } }
+        try await holdGateAtExit(model)
+        // 对照（0.5s 内）：锚点已前推回「刚设置」（holdGateAtExit 内）→ 两拍 `.paused` 被豁免
+        model.playbackTick()
+        model.playbackTick()
+        XCTAssertTrue(model.isPlaying, "闸持有 < 0.5s：`.paused` 被豁免（恢复落定窗语义）")
+        // 上界（>0.5s）：回拨锚点 0.6s → 豁免失效 → 两拍去抖接受用户真暂停
+        model.backdateSynthExitResumeWallForTesting(by: 0.6)
+        model.playbackTick() // 去抖第 1 拍
+        model.playbackTick() // 去抖第 2 拍 → 接受
+        XCTAssertFalse(model.isPlaying, "闸持有 > 0.5s：豁免失效，用户真暂停被接受（g2）")
+    }
+
+    /// seek 清闸时豁免墙钟锚点**同步清零**（清锚点遗漏会让豁免以陈旧锚点复活）。
+    func testSynthExitResumeSeekClearsWallClockAnchor() async throws {
+        let model = try await makeGateResumePlaybackModel()
+        defer { if model.isPlaying { model.togglePlay() } }
+        try await holdGateAtExit(model)
+        model.seek(to: 2.0) // 播放中拖回普通段：seek 清闸
+        XCTAssertNil(model.synthExitResumePlayheadForTesting, "seek 清闸")
+        XCTAssertNil(model.synthExitResumeSinceWallForTesting, "豁免锚点同步清零")
+    }
+
+    /// 正常路径：传输重启后双轴追上 → 闸释放，豁免锚点**同步清零**（此后暂停照常接受）。
+    /// 不锁源、不干预——异常负载下即使豁免上界过期、暂停被接受，ticker guard 也会清闸，
+    /// 两种路径锚点都必须归零（故不断言 isPlaying）。
+    func testSynthExitResumeReleaseClearsWallClockAnchor() async throws {
+        let model = try await makeGateResumePlaybackModel()
+        defer { if model.isPlaying { model.togglePlay() } }
+        // 闸刚由本测试的手动拍设置（见夹具）；让出主 actor → 真实节拍恢复传输 → 双轴追上释放
+        var released = false
+        for _ in 0..<250 {
+            model.playbackTick()
+            if model.synthExitResumePlayheadForTesting == nil { released = true; break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(released, "双轴追上 → 闸释放")
+        XCTAssertNil(model.synthExitResumeSinceWallForTesting, "闸释放 → 豁免锚点同步清零")
+    }
+
+    /// 闸持有态夹具：`[0,1) + frozen@1(0.5) + [1,4)`（4.5s）——定格窗输出 [1,1.5)，
+    /// 窗尾恢复点 1.5、恢复源 1.0。起播 → 等真正开播 → 等穿越进入窗首 → 睡到窗尾前
+    /// ~60ms → **无让出紧拍**到退出。退出（设闸 + 恢复 seek + play()）发生在本函数的
+    /// 手动拍里且主 actor 全程不让出——真实 ticker/观察器无法穿插，闸设置与返回之间
+    /// 零空窗（探针实证：主线程被占满时 AVPlayer.currentTime 不推进，紧拍不会让
+    /// 传输在闸设置后自行重启）。
+    private func makeGateResumePlaybackModel() async throws -> ZoomEditorModel {
+        let (model, _) = try await makeModel()
+        model.seek(to: 1)
+        model.freezeAtPlayhead(duration: 0.5)
+        let document = model.clipsDocument
+        model.seek(to: 0.8)
+        model.togglePlay()
+        var started = false
+        for _ in 0..<200 {
+            if model.player.timeControlStatus != .paused || model.player.rate > 0 {
+                started = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(started, "播放器真正开播（起播瞬态 `.paused` 不算）")
+        // 穿越进入定格窗：窗首钉住 1.0、播放器被模型暂停、虚拟时钟接管（I4 同款轮询）
+        var entered = false
+        for _ in 0..<250 {
+            model.playbackTick()
+            if SynthPlaybackClock.window(containing: model.playhead, document: document) != nil,
+               model.playhead < 1.5 {
+                entered = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(entered, "连续播放应穿越进入定格窗（窗首锚定）")
+        // 睡到窗尾前 60ms（留出手动拍可覆盖的墙钟余量；不足则退化为立即紧拍）
+        let lead = max(1.5 - model.playhead - 0.06, 0.02)
+        try await Task.sleep(for: .milliseconds(UInt64(lead * 1000)))
+        // 无让出紧拍到退出：闸设置与下一行 pause 之间零空窗
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        while ProcessInfo.processInfo.systemUptime < deadline,
+              model.synthExitResumePlayheadForTesting == nil {
+            model.playbackTick()
+        }
+        XCTAssertNotNil(model.synthExitResumePlayheadForTesting, "退出定格窗 → 恢复闸设置（闸持有态）")
+        XCTAssertNotNil(model.synthExitResumeSinceWallForTesting, "豁免墙钟锚点随闸设置")
+        return model
+    }
+
+    /// 锁源持有：紧拍返回后**同步段内**立即 `player.pause()`（在 play() 之后微秒级，
+    /// 传输未及重启）→ 源不再前进 → 双轴追不上 → 闸持有态稳定（正是 g2 卡死形态）。
+    /// 再等恢复 seek 落定（pending 清、落点 = 窗尾后第一帧源 1.0）并把豁免锚点前推回
+    /// 「刚设置」（消除轮询耗时对 0.5s 窗的侵蚀——期间真实拍持续豁免，不误收暂停）。
+    private func holdGateAtExit(_ model: ZoomEditorModel) async throws {
+        model.player.pause() // play() 之后微秒级 → 传输未及重启即锁死（源不再前进）
+        // 等恢复 seek 的完成回调出队（pendingSeekSource 清零）——位置更新可能早于回调，
+        // pending 不清则后续手动拍全部走 pending 豁免分支（去抖永不计数，对照失真）。
+        var landed = false
+        for _ in 0..<200 {
+            if model.pendingSeekSourceForTesting == nil,
+               abs(model.player.currentTime().seconds - 1.0) < 0.1 {
+                landed = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(landed, "恢复 seek 已落定（pending 豁免不再主导）")
+        // 锚点前推回「刚设置」：消除落定轮询耗时对 0.5s 窗的侵蚀（期间真实拍持续豁免，
+        // 不会误收暂停；seek 完成先于 post-seek 观察器回调出队 → pending 清后豁免成立）
+        if let since = model.synthExitResumeSinceWallForTesting {
+            model.backdateSynthExitResumeWallForTesting(
+                by: -(ProcessInfo.processInfo.systemUptime - since))
+        }
+    }
 }
 
 /// Task 15 播放时钟钉测：`PlayheadTick`（源时间 → 成品播放头 + 纠偏）与
@@ -1582,5 +1706,25 @@ final class PlaybackClockTests: XCTestCase {
             playerRate: 1, desired: 1, isPlayerPlaying: true), "播放中且速率相符 → 不写")
         XCTAssertFalse(PreviewPlaybackRate.shouldWrite(
             playerRate: 0, desired: 0.5, isPlayerPlaying: false), "暂停 + 变速目标 → 不写")
+    }
+    // MARK: 恢复闸暂停豁免的 0.5s 有限上界（round 5，评审 g2；模型级钉测见
+    // InspectorPanelModelTests——纯函数表钉放本类，与其余纯结构钉测同址）
+
+    /// 豁免判定的纯函数表钉：无锚点不豁免（保守）、在飞 seek 不豁免、
+    /// 恰在 0.5s 上界与超界不豁免、界内豁免。
+    func testSynthExitResumePauseExemptionPredicateBoundToHalfSecond() {
+        let now = 1_000.0
+        XCTAssertFalse(ZoomEditorModel.exemptsSynthExitResumePause(
+            sinceWall: nil, nowWall: now, pendingSeek: false), "无锚点（闸未设置）→ 不豁免")
+        XCTAssertFalse(ZoomEditorModel.exemptsSynthExitResumePause(
+            sinceWall: now, nowWall: now, pendingSeek: true), "在飞 seek → 不豁免（pending 分支语义）")
+        XCTAssertTrue(ZoomEditorModel.exemptsSynthExitResumePause(
+            sinceWall: now, nowWall: now, pendingSeek: false), "闸刚设置 → 豁免")
+        XCTAssertTrue(ZoomEditorModel.exemptsSynthExitResumePause(
+            sinceWall: now, nowWall: now + 0.49, pendingSeek: false), "界内 → 豁免")
+        XCTAssertFalse(ZoomEditorModel.exemptsSynthExitResumePause(
+            sinceWall: now, nowWall: now + 0.5, pendingSeek: false), "恰在上界 → 不豁免")
+        XCTAssertFalse(ZoomEditorModel.exemptsSynthExitResumePause(
+            sinceWall: now, nowWall: now + 0.6, pendingSeek: false), "超界 → 不豁免（g2 上界）")
     }
 }
