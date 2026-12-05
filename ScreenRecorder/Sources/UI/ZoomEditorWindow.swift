@@ -1597,11 +1597,48 @@ final class ZoomEditorModel: ObservableObject {
         guard let target else { return }
         let sub = clipsDocument.subDocument(forClipAt: target)
         guard !sub.clips.isEmpty else { return }
+        // 多源（Phase A-2）：池来源解析失败 → 不启动并记日志（brief 既定——片段导出
+        // 无从「跳过再继续」，宁可明确不导出）。
+        let access = resolveSourceURLs()
+        let poolURLs = access?.resolution.poolURLs ?? [:]
+        if let missing = sub.clips.compactMap(\.sourceID).first(where: { poolURLs[$0] == nil }) {
+            NSLog("Editor: 导出片段取消——来源解析失败（sourceID=%@）", missing)
+            access?.stop()
+            return
+        }
         let itemRef = item
         let options = exportOptions
         Task { @MainActor in
-            await listViewModel.renderClip(itemRef, document: sub, options: options)
+            defer { access?.stop() }
+            await listViewModel.renderClip(
+                itemRef, document: sub, poolSourceURLs: poolURLs, options: options)
         }
+    }
+
+    /// 多源导出：解析媒体池来源的 security-scoped 书签（多源拼接 Phase A-2）。
+    /// 返回解析结果 + **一个总的 stop 闭包**（逐来源 startAccessing 的释放——由调用方
+    /// 持有到整次导出结束）。解析失败的来源不阻断导出：不放进 `poolURLs`，渲染侧按
+    /// 「该来源片段跳过并记日志」处理（brief 既定）。无池来源时仍返回主源解析（空池）。
+    func resolveSourceURLs() -> (resolution: OfflineZoomRenderer.EditSourceResolution, stop: () -> Void)? {
+        var poolURLs: [String: URL] = [:]
+        var stops: [() -> Void] = []
+        for source in mediaSources {
+            var isStale = false
+            guard let url = try? URL(
+                resolvingBookmarkData: source.bookmark, options: [], relativeTo: nil,
+                bookmarkDataIsStale: &isStale) else {
+                NSLog("Editor: 媒体池来源书签解析失败，导出时跳过该来源（%@）", source.name)
+                continue
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            if scoped {
+                stops.append { url.stopAccessingSecurityScopedResource() }
+            }
+            poolURLs[source.id] = url
+        }
+        let stop = { stops.forEach { $0() } }
+        return (OfflineZoomRenderer.EditSourceResolution(mainURL: item.url, poolURLs: poolURLs),
+                stop)
     }
 
     /// 配乐 URL 解析（书签 → 可访问 URL；渲染/混音期间保持访问，由调用方 stop）。
@@ -1699,13 +1736,18 @@ final class ZoomEditorModel: ObservableObject {
         let document = currentDocument()
         let hasEditsFlag = hasEdits
         let itemRef = item
+        // 多源（Phase A-2）：池来源 security-scoped 访问由本次导出持有，渲染结束后统一释放。
+        let access = resolveSourceURLs()
         Task { @MainActor in
+            defer { access?.stop() }
             let rendered = await listViewModel.renderZoom(
                 itemRef, segments: document.zoomSegments, clips: document.clips,
                 keyframes: document.keyframes, transitions: document.transitions,
                 transform: document.transform, adjust: document.adjust,
                 blendMode: document.blendMode,
                 sourceVolume: document.sourceVolume, // Task 18b：原声音量接进导出（0 = 消除原声）
+                mediaSources: document.mediaSources,
+                poolSourceURLs: access?.resolution.poolURLs ?? [:],
                 options: exportOptions)
             guard let rendered else { return }
             // 混音轨编排：配乐（书签 → 可访问 URL，混音期间保持访问）+ 配音（成片同目录按

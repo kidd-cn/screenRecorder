@@ -935,6 +935,23 @@ enum OfflineZoomRenderer {
         }
     }
 
+    // MARK: - 来源解析（多源拼接 Phase A-2）
+
+    /// 来源解析结果：`sourceID → 可读 URL`（nil 键 = 隐式主源）。由模型侧解析书签后
+    /// 传入渲染；池中某来源解析失败 → 该来源的片段在导出时跳过并记日志（不整次失败）。
+    struct EditSourceResolution {
+        /// 打开编辑器的那条录屏（`sourceID == nil` 的片段恒取它）。
+        let mainURL: URL
+        /// 媒体池来源（sourceID → security-scoped 可访问 URL）。
+        let poolURLs: [String: URL]
+
+        /// 片段来源 URL：nil → 主源；池 id 缺失 → nil（调用方按解析失败跳过）。
+        func url(for sourceID: String?) -> URL? {
+            guard let sourceID else { return mainURL }
+            return poolURLs[sourceID]
+        }
+    }
+
     // MARK: - 渲染
 
     /// 录像 → 缩放/剪辑成片 MP4（剪辑 v2 片段流）。`segments`/`clips` 各先经 validate
@@ -965,17 +982,22 @@ enum OfflineZoomRenderer {
                        blendMode: EditBlendMode = .normal,
                        sourceVolume: Double = 1,
                        destinationURL: URL? = nil,
+                       mediaSources: [EditMediaSource] = [],
+                       poolSourceURLs: [String: URL] = [:],
                        options: ExportVideoOptions,
                        progress: @escaping (Double) -> Void,
                        context: CIContext = CIContext(options: [.useSoftwareRenderer: false])) async throws -> URL {
         let timeline = ZoomSegment.validate(segments)
         // clips nil = 未剪辑（全程直通，纯缩放渲染兼容）；[] = 无内容保留（全删 →
         // noRenderableSamples）；非空 = 片段流成品轨。
+        // 多源（Phase A-2）：re-validate 必须携带 mediaSources——漏带会让带 sourceID 的
+        // 片段被当悬空丢弃，多源导出直接为空。
         let validatedDocument = clips.map { request in
             EditDocument.validate(EditDocument(clips: request, zoomSegments: [],
                                                sourceVolume: sourceVolume, keyframes: keyframes,
                                                transitions: transitions, transform: transform,
-                                               adjust: adjust, blendMode: blendMode))
+                                               adjust: adjust, blendMode: blendMode,
+                                               mediaSources: mediaSources))
         }
         let validatedClips = validatedDocument?.clips
         let validatedTransitions = validatedDocument?.transitions ?? [:]
@@ -991,7 +1013,7 @@ enum OfflineZoomRenderer {
             clips: validatedClips ?? EditDocument.initial(duration: durationSeconds).clips,
             zoomSegments: [], sourceVolume: sourceVolume, keyframes: keyframes,
             transitions: validatedTransitions, transform: transform, adjust: adjust,
-            blendMode: blendMode)
+            blendMode: blendMode, mediaSources: mediaSources)
 
         let naturalSize = try await videoTrack.load(.naturalSize)
         let preferredTransform = try await videoTrack.load(.preferredTransform)

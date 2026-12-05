@@ -57,6 +57,18 @@ protocol ZoomRendering {
         blendMode: EditBlendMode, destinationURL: URL?, sourceVolume: Double,
         options: ExportVideoOptions, progress: @escaping (Double) -> Void
     ) async throws -> URL
+
+    /// 多源变体（多源拼接 Phase A-2）：媒体池 + 来源 URL 解析结果经缝透传到渲染器
+    ///（re-validate 携带 `mediaSources`，逐片段 reader 按 `poolSourceURLs` 开来源）。
+    /// 同既有变体模式——协议要求（existential 调用动态派发），既有假件经 extension
+    /// 缺省转发（两参丢弃）；生产实现覆写真转发。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, destinationURL: URL?, sourceVolume: Double,
+        mediaSources: [EditMediaSource], poolSourceURLs: [String: URL],
+        options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL
 }
 
 extension ZoomRendering {
@@ -97,6 +109,22 @@ extension ZoomRendering {
                          keyframes: keyframes, transitions: transitions, transform: transform,
                          adjust: adjust, blendMode: blendMode, destinationURL: destinationURL,
                          options: options, progress: progress)
+    }
+
+    /// 多源变体缺省实现（既有假实现零改动缝）：丢弃 mediaSources / poolSourceURLs 落
+    /// sourceVolume 变体——假件只钉编排/进度语义，多源参数与其无关。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, destinationURL: URL?, sourceVolume: Double,
+        mediaSources: [EditMediaSource], poolSourceURLs: [String: URL],
+        options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await render(
+            sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
+            transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, destinationURL: destinationURL, sourceVolume: sourceVolume,
+            options: options, progress: progress)
     }
 }
 
@@ -150,6 +178,22 @@ struct OfflineZoomRendererService: ZoomRendering {
             sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
             transitions: transitions, transform: transform, adjust: adjust,
             blendMode: blendMode, sourceVolume: sourceVolume, destinationURL: destinationURL,
+            options: options, progress: progress)
+    }
+
+    /// 多源真转发（覆写 extension 缺省——mediaSources / poolSourceURLs 落渲染器）。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, destinationURL: URL?, sourceVolume: Double,
+        mediaSources: [EditMediaSource], poolSourceURLs: [String: URL],
+        options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
+            transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, sourceVolume: sourceVolume, destinationURL: destinationURL,
+            mediaSources: mediaSources, poolSourceURLs: poolSourceURLs,
             options: options, progress: progress)
     }
 }
@@ -549,18 +593,24 @@ final class RecordingListViewModel: ObservableObject {
                     transform: EditTransform = .identity, adjust: EditAdjust = .identity,
                     blendMode: EditBlendMode = .normal,
                     sourceVolume: Double = 1,
+                    mediaSources: [EditMediaSource] = [],
+                    poolSourceURLs: [String: URL] = [:],
                     options: ExportVideoOptions) async -> URL? {
         await runZoomRender(
             render: { progress in
+                // 多源（Phase A-2）：重校验必须携带媒体池——否则带 sourceID 的片段会
+                // 被当悬空丢弃，多源导出为空（评审点名的隐患）。
                 try await zoomRenderer.render(
                     sourceURL: item.url, segments: ZoomSegment.validate(segments),
-                    clips: EditDocument.validate(EditDocument(clips: clips, zoomSegments: [])).clips,
+                    clips: EditDocument.validate(EditDocument(
+                        clips: clips, zoomSegments: [], mediaSources: mediaSources)).clips,
                     keyframes: EditKeyframe.validate(keyframes),
                     transitions: transitions,
                     transform: transform.validated,
                     adjust: adjust.validated,
                     blendMode: blendMode,
                     destinationURL: nil, sourceVolume: sourceVolume,
+                    mediaSources: mediaSources, poolSourceURLs: poolSourceURLs,
                     options: options, progress: progress)
             },
             onSuccess: { outputURL in
@@ -612,16 +662,21 @@ final class RecordingListViewModel: ObservableObject {
     /// - 失败：同 `renderZoom` 透传错误通知，返回 nil。
     @discardableResult
     func renderClip(_ item: RecordingFileMetadata, document: EditDocument,
+                    poolSourceURLs: [String: URL] = [:],
                     options: ExportVideoOptions) async -> URL? {
         let validated = EditDocument.validate(document)
         return await runZoomRender(
             render: { progress in
+                // 多源（Phase A-2）：单片段子文档的来源引用随 mediaSources 一并透传——
+                // 池来源片段的重校验不能当悬空丢弃。
                 try await zoomRenderer.render(
                     sourceURL: item.url, segments: validated.zoomSegments,
                     clips: validated.clips, keyframes: EditKeyframe.validate(validated.keyframes),
                     transitions: [:], transform: validated.transform, adjust: validated.adjust,
                     blendMode: validated.blendMode,
                     destinationURL: OfflineZoomRenderer.clipDestinationURL(for: item.url),
+                    sourceVolume: validated.sourceVolume,
+                    mediaSources: validated.mediaSources, poolSourceURLs: poolSourceURLs,
                     options: options, progress: progress)
             },
             onSuccess: { _ in false })
