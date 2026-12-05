@@ -556,4 +556,96 @@ final class MultiSourceCompositionTests: XCTestCase {
                        "黑场占位可正常 seek/播放")
         model.prepareForClose()
     }
+
+    // MARK: - 6. Phase B-2 顺手项
+
+    /// 辅助片段缓存键首段是版本号 `v2`（键结构变更 → 整体失效旧缓存）。
+    func testHelperCacheKeyStartsWithVersionSegment() {
+        let request = HelperSegmentRequest(
+            sourceURL: URL(fileURLWithPath: "/tmp/夹具.mp4"),
+            sourceStart: 0, sourceEnd: 1, speed: 1, kind: .frozen, duration: 0.5)
+        let key = HelperSegmentStore.cacheKey(for: request)
+        XCTAssertEqual(HelperSegmentStore.cacheKeyVersion, "v2")
+        XCTAssertEqual(key.split(separator: "|").first.map(String.init), "v2",
+                       "键首段 = 版本号（v1 旧缓存不再命中）")
+    }
+
+    /// 视频段插入抛错 → 回滚分支清掉「部分插入」的残留，再以黑场占满该段：
+    /// 注入方先往合成轨写 1s 再抛错；若回滚缺失，黑场会落在 1s 之后，时长变 2s。
+    func testVideoInsertFailureRollsBackPartialInsertBeforeBlackFallback() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 1)
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1)], zoomSegments: [])
+        let resolution = OfflineZoomRenderer.EditSourceResolution(
+            mainURL: mainURL, poolURLs: [:])
+        let store = HelperSegmentStore(
+            cacheDirectory: directory.appendingPathComponent("helpers", isDirectory: true))
+
+        struct InjectedFailure: Error {}
+        let composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+            document: document, resolution: resolution, helpers: store,
+            videoInsertFailureHook: { track, _ in
+                // 模拟 insertTimeRange 部分成功：先写 1s 再抛错。
+                let asset = AVURLAsset(url: mainURL)
+                let videoTracks = try await asset.loadTracks(withMediaType: .video)
+                let sourceTrack = try XCTUnwrap(videoTracks.first)
+                let duration = try await asset.load(.duration).seconds
+                try track.insertTimeRange(
+                    CMTimeRange(
+                        start: .zero,
+                        duration: CMTime(seconds: duration, preferredTimescale: 600)),
+                    of: sourceTrack, at: .zero)
+                throw InjectedFailure()
+            })
+
+        XCTAssertEqual(composition.duration.seconds, 1.0, accuracy: 0.05,
+                       "回滚清残留后黑场占满整段（缺失回滚 → 2s）")
+        let segments = try XCTUnwrap(
+            composition.tracks(withMediaType: .video).first?.segments.filter { !$0.isEmpty })
+        XCTAssertEqual(segments.count, 1, "只留黑场占位一段")
+        XCTAssertEqual(segments[0].timeMapping.target.start.seconds, 0, accuracy: 1e-3,
+                       "黑场从 0 开始（残留已回滚）")
+        XCTAssertEqual(segments[0].timeMapping.target.duration.seconds, 1.0, accuracy: 0.05)
+    }
+
+    /// 多源首次构建失败（.failed）后降级单源：即使无播放器/无任务/无访问，清理仍要
+    /// 触达并复位 `previewPreparation`（两处 guard 均纳入 `!= .ready` 的钉测）。
+    @MainActor
+    func testDegradingToSingleSourceResetsFailedPreparationState() async throws {
+        struct BuildFailure: Error {}
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 1)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        // 池条目未被引用 → 可移除；它的存在让文档先判为多源。
+        let pool = EditMediaSource(id: "pool-x", bookmark: Data(), name: "未用.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1)],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(mainURL: mainURL, poolURLs: [:]), {})
+        }
+        model.previewCompositionBuilderForTesting = { _, _, _ in throw BuildFailure() }
+        await model.awaitPreviewBuildForTesting()
+
+        guard case .failed = model.previewPreparation else {
+            XCTFail("首次构建失败（自动重试一次后）应进入 .failed，实际 \(model.previewPreparation)")
+            return
+        }
+        XCTAssertNil(model.previewCompositionPlayer, "失败态无播放器")
+
+        model.removeMediaSource(id: "pool-x") // 降级单源 → schedulePreviewRebuild 清理
+        XCTAssertFalse(model.isMultiSourceDocument, "池空且片段无来源 → 单源")
+        XCTAssertEqual(model.previewPreparation, .ready,
+                       "降级单源后失败状态复位（两处 guard 含 != .ready）")
+        model.prepareForClose()
+    }
 }

@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - 纯逻辑缝（无头钉测面：ZoomEditorLogicTests 消费）
 
@@ -427,6 +428,24 @@ final class ZoomEditorModel: ObservableObject {
     /// 媒体池（多源拼接 Phase A-1：片段经 `EditClip.sourceID` 认领；空 = 单源旧文档）。
     /// 七处携带面之一（见 `clipsDocument` 警示）：漏带 = 无关编辑抹空池。
     @Published private(set) var mediaSources: [EditMediaSource] = []
+    /// 媒体池条目的展示元信息（时长/自然尺寸/首帧缩略图；Phase B-2）。
+    /// 导入时异步解析填充（条目先入池 → 卡片显示进度圈 → 解析完成替换卡片内容）；
+    /// 重开编辑器时由 `loadMediaSourceInfos` 按书签重新解析。
+    @Published private(set) var mediaSourceInfos: [String: MediaSourceInfo] = [:]
+    /// 媒体素材操作失败提示（导入书签失败 / 插入时来源解析失败 / 被引用不可删除；
+    /// 素材页红字显示，下一次成功操作清空。不弹窗——手建窗弹 alert 风险大）。
+    @Published private(set) var sourceImportFailure: String?
+    /// 首帧缩略图进程级缓存（同 filmstrip 先例：同一文件重开编辑器零抽帧）。
+    nonisolated(unsafe) private static var mediaSourceThumbnailCache: [URL: NSImage] = [:]
+    /// 元信息解析去重（重开草稿的多个 `.task` 防御；按来源 id）。
+    private var mediaSourceInfoLoads: Set<String> = []
+
+    /// 媒体池条目展示元信息（Phase B-2；nil = 解析中/解析失败，UI 显示进度/占位）。
+    struct MediaSourceInfo {
+        var duration: TimeInterval?
+        var size: CGSize?
+        var thumbnail: NSImage?
+    }
     /// 原声音量（0…1；批次 4b 音轨）。
     /// 预览同步（Task 18b）：一切写路径（滑杆/装载/撤销重做/编辑闸回填）经 didSet 统一
     /// 接到播放器——0% = 消除原声，预览与导出一致；合成窗内播放器本就暂停，改音量不影响。
@@ -682,6 +701,7 @@ final class ZoomEditorModel: ObservableObject {
             clampTimelineOffset()
             saveDocument()
         }
+        loadMediaSourceInfos() // 重开草稿：媒体池卡片按书签异步补齐时长/尺寸/缩略图
         schedulePreviewRebuild()
     }
 
@@ -906,6 +926,211 @@ final class ZoomEditorModel: ObservableObject {
         // 播放中导入 → 配乐立即跟随起播（Task 18b「有配乐即跟随播放」；录制态播放器
         // 已在，缺位才补建——起录时无配乐的场景由此接上）。
         if isPlaying { ensurePreviewMusicPlayer() }
+    }
+
+    // MARK: 媒体池（多源拼接 Phase B-2：导入 / 插入末尾 / 移除）
+
+    /// 素材页「导入视频…」（NSOpenPanel，多选；只走按钮——手建窗拖拽手势层不响应）。
+    /// 每个选中文件各起一个导入任务（模型主 actor 串行落库，互不覆盖）。
+    func importVideoSources() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.movie, .video, .quickTimeMovie]
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        for url in panel.urls {
+            Task { _ = await importVideoSource(from: url) }
+        }
+    }
+
+    /// 导入一条本地视频到媒体池（brief：`EditMediaSource` + security-scoped bookmark，
+    /// 与配乐 `importMusic` 同模式）。返回新来源 id；书签创建失败 → nil + 可见提示。
+    /// 元信息（时长/自然尺寸/首帧缩略图）在返回前解析完成——条目已经先落池，UI 在
+    /// await 期间显示进度圈；解析失败不影响导入（元信息置 nil）。草稿经 `applyClipEdit`
+    /// 即时存盘（撤销可恢复）。
+    @discardableResult
+    func importVideoSource(from url: URL) async -> String? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let bookmark = try? url.bookmarkData() else {
+            sourceImportFailure = "无法创建素材书签：\(url.lastPathComponent)"
+            return nil
+        }
+        let id = UUID().uuidString
+        // 导入完成前 mediaSourceInfos[id] 恒 nil → 卡片位显示进度圈。
+        applyClipEdit { $0 = $0.addingMediaSource(EditMediaSource(
+            id: id, bookmark: bookmark, name: url.lastPathComponent)) }
+        guard mediaSources.contains(where: { $0.id == id }) else {
+            sourceImportFailure = "素材导入失败：\(url.lastPathComponent)"
+            return nil
+        }
+        let info = await Self.resolveMediaSourceInfo(url: url)
+        // 解析期间条目可能已被移除（防御：不回填孤儿元信息）。
+        if mediaSources.contains(where: { $0.id == id }) {
+            mediaSourceInfos[id] = info
+        }
+        sourceImportFailure = nil
+        return id
+    }
+
+    /// 插入媒体池来源到时间线末尾（设计决定 3：只追加末尾）。时长取已解析元信息；
+    /// 未就绪（重开草稿后立刻点击）→ 按书签异步补齐后再插入。
+    func insertSourceToTimeline(id: String) {
+        guard let source = mediaSources.first(where: { $0.id == id }) else { return }
+        if let duration = mediaSourceInfos[id]?.duration, duration.isFinite, duration > 0 {
+            appendPoolSourceToTimeline(id: id, duration: duration)
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            guard let url = Self.resolveMediaSourceURL(source.bookmark) else {
+                self.sourceImportFailure = "素材解析失败：\(source.name)"
+                return
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            let info = await Self.resolveMediaSourceInfo(url: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            guard self.mediaSources.contains(where: { $0.id == id }) else { return }
+            self.mediaSourceInfos[id] = info
+            guard let duration = info.duration, duration.isFinite, duration > 0 else {
+                self.sourceImportFailure = "无法读取素材时长：\(source.name)"
+                return
+            }
+            self.appendPoolSourceToTimeline(id: id, duration: duration)
+        }
+    }
+
+    /// 整段追加（`appendingClip` [0, duration)）→ 选中新片段 + 时间线滚到末尾。
+    /// 同源同区间已存在时 validate 会去重叠丢弃（模型语义；素材页已按「任意引用」
+    /// 置灰按钮，此处为兜底提示）。
+    private func appendPoolSourceToTimeline(id: String, duration: TimeInterval) {
+        let beforeCount = clips.count
+        applyClipEdit { $0 = $0.appendingClip(
+            sourceID: id, sourceStart: 0, sourceEnd: duration) }
+        guard clips.count > beforeCount else {
+            sourceImportFailure = "该素材已整段插入；重复插入需先裁剪"
+            return
+        }
+        sourceImportFailure = nil
+        // 选中新片段（末尾）+ 时间线视窗滚到末端（`clampedOffset` 同口径钳制）。
+        selectedClipIndex = clips.count - 1
+        clampSelections()
+        let span = timelineDuration / max(timelineZoom, 1)
+        timelineOffset = max(0, timelineDuration - span)
+        clampTimelineOffset()
+    }
+
+    /// 从媒体池移除来源：仍被任何片段引用 → 拒绝 + 可见提示（防悬空）。
+    /// 成功移除后清掉元信息缓存条目。
+    func removeMediaSource(id: String) {
+        guard mediaSources.contains(where: { $0.id == id }) else { return }
+        guard !clipsDocument.isSourceInUse(id: id) else {
+            sourceImportFailure = "该素材仍在使用，无法删除"
+            return
+        }
+        applyClipEdit { $0 = $0.removingMediaSource(id: id) }
+        mediaSourceInfos[id] = nil
+        mediaSourceInfoLoads.remove(id)
+        sourceImportFailure = mediaSources.contains(where: { $0.id == id })
+            ? "素材删除失败" : nil
+    }
+
+    /// 来源是否已在时间线任意片段中被引用（素材页「插入末尾」置灰口径；纯查询）。
+    func isSourceInserted(id: String) -> Bool { clipsDocument.isSourceInUse(id: id) }
+
+    /// 池来源片段的名称条文案（时间线来源区分）：来源文件名 + 时长。
+    func poolSourceLabel(for clip: EditClip) -> String? {
+        guard let id = clip.sourceID else { return nil }
+        let name = mediaSources.first(where: { $0.id == id })?.name ?? "素材"
+        let duration = mediaSourceInfos[id]?.duration ?? (clip.sourceEnd - clip.sourceStart)
+        return "\(name)  \(Self.mediaTimeText(duration))"
+    }
+
+    /// 秒 → mm:ss（卡片时长/名称条共用；nil/非有限/非正 → 「—」）。
+    static func mediaTimeText(_ seconds: TimeInterval?) -> String {
+        guard let seconds, seconds.isFinite, seconds > 0 else { return "—" }
+        let total = Int(seconds.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    /// 自然尺寸 → 「宽×高」（未解析 → 「—」）。
+    static func mediaResolutionText(_ size: CGSize?) -> String {
+        guard let size, size.width > 0, size.height > 0 else { return "—" }
+        return "\(Int(size.width.rounded()))×\(Int(size.height.rounded()))"
+    }
+
+    /// 重开草稿：为池中尚无元信息的来源异步解析（书签 → 访问 → 时长/尺寸/缩略图）。
+    private func loadMediaSourceInfos() {
+        for source in mediaSources where mediaSourceInfos[source.id] == nil {
+            loadMediaSourceInfo(for: source)
+        }
+    }
+
+    private func loadMediaSourceInfo(for source: EditMediaSource) {
+        guard mediaSourceInfos[source.id] == nil,
+              !mediaSourceInfoLoads.contains(source.id) else { return }
+        mediaSourceInfoLoads.insert(source.id)
+        let id = source.id
+        Task { [weak self] in
+            guard let self else { return }
+            guard let url = Self.resolveMediaSourceURL(source.bookmark) else {
+                self.mediaSourceInfoLoads.remove(id)
+                return
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            let info = await Self.resolveMediaSourceInfo(url: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            self.mediaSourceInfoLoads.remove(id)
+            if self.mediaSources.contains(where: { $0.id == id }) {
+                self.mediaSourceInfos[id] = info
+            }
+        }
+    }
+
+    /// 书签 → 可访问 URL（媒体池元信息解析；失败 → nil，不打断其他条目）。
+    private static func resolveMediaSourceURL(_ bookmark: Data) -> URL? {
+        var isStale = false
+        return try? URL(resolvingBookmarkData: bookmark, options: [],
+                        relativeTo: nil, bookmarkDataIsStale: &isStale)
+    }
+
+    /// 解析来源元信息：时长 + 视频轨自然尺寸（preferredTransform 归位）+ 首帧缩略图。
+    /// 任一项失败只是该项为 nil（导入照常完成）。
+    private static func resolveMediaSourceInfo(url: URL) async -> MediaSourceInfo {
+        let asset = AVURLAsset(url: url)
+        var duration: TimeInterval?
+        if let seconds = try? await asset.load(.duration).seconds,
+           seconds.isFinite, seconds > 0 {
+            duration = seconds
+        }
+        var size: CGSize?
+        if let track = try? await asset.loadTracks(withMediaType: .video).first,
+           let natural = try? await track.load(.naturalSize),
+           let transform = try? await track.load(.preferredTransform) {
+            let rect = CGRect(origin: .zero, size: natural).applying(transform)
+            let oriented = CGSize(width: abs(rect.width), height: abs(rect.height))
+            if oriented.width > 0, oriented.height > 0 { size = oriented }
+        }
+        let thumbnail = await mediaSourceThumbnail(url: url)
+        return MediaSourceInfo(duration: duration, size: size, thumbnail: thumbnail)
+    }
+
+    /// 首帧缩略图（进程级缓存；`appliesPreferredTrackTransform` 归位竖屏素材）。
+    private static func mediaSourceThumbnail(url: URL) async -> NSImage? {
+        let key = url.standardizedFileURL
+        if let cached = mediaSourceThumbnailCache[key] { return cached }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: key))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 320, height: 180)
+        let tolerance = CMTime(value: 1, timescale: 30)
+        generator.requestedTimeToleranceBefore = tolerance
+        generator.requestedTimeToleranceAfter = tolerance
+        guard let cgImage = try? await generator.image(at: .zero).image else { return nil }
+        let image = NSImage(cgImage: cgImage,
+                            size: NSSize(width: cgImage.width, height: cgImage.height))
+        mediaSourceThumbnailCache[key] = image
+        return image
     }
 
     func removeMusic() {
@@ -2615,8 +2840,12 @@ final class ZoomEditorModel: ObservableObject {
     /// （池被清空等降级场景）后直接返回——既有路径零副作用。
     private func schedulePreviewRebuild(immediate: Bool = false, force: Bool = false) {
         guard isMultiSourceDocument else {
+            // Phase B-2 顺手项：`previewPreparation != .ready` 也纳入清理条件——多源首次
+            // 构建失败（无播放器/无任务/无访问）后降级单源时，仅靠旧条件会跳过清理，
+            // 失败态残留在单源 UI 上（状态永不复位）。
             if previewCompositionPlayer != nil || previewRebuildTask != nil
-                || previewSourceAccessStop != nil || isPreparingPreview {
+                || previewSourceAccessStop != nil || isPreparingPreview
+                || previewPreparation != .ready {
                 teardownMultiSourcePreview()
             }
             return
@@ -2843,8 +3072,11 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 关窗/降级清理：停播、摘除合成观察器、释放来源访问与临时合成。
     private func teardownMultiSourcePreview() {
+        // Phase B-2 顺手项：失败态（无播放器/无任务/无访问）同样要走到清理，否则
+        // `previewPreparation` 卡在 .failed，降级单源后状态不复位。
         guard previewCompositionPlayer != nil || previewRebuildTask != nil
-                || previewSourceAccessStop != nil || isPreparingPreview else { return }
+                || previewSourceAccessStop != nil || isPreparingPreview
+                || previewPreparation != .ready else { return }
         previewBuildGeneration += 1
         previewRebuildTask?.cancel()
         previewRebuildTask = nil
@@ -3141,27 +3373,146 @@ struct ZoomEditorView: View {
         .background(panelBackground)
     }
 
-    /// 素材页（02.png：搜索框 / 全部 / 已添加素材网格）。
+    /// 素材页（Phase B-2：媒体池——导入按钮 + 主源固定首卡 + 池卡片列表）。
     private var materialContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").font(.caption).foregroundStyle(.tertiary)
-                Text("搜索文件名").font(.caption).foregroundStyle(.tertiary)
-                Spacer()
+            Button {
+                model.importVideoSources()
+            } label: {
+                Label("导入视频…", systemImage: "plus.circle")
+                    .font(.caption)
             }
-            .padding(6)
-            .background(RoundedRectangle(cornerRadius: 6)
-                .fill(Color.secondary.opacity(0.12)))
+            .help("导入本地视频到媒体池（可多选）")
             HStack {
-                Text("已添加").font(.caption.weight(.semibold))
+                Text("媒体池").font(.caption.weight(.semibold))
                 Spacer()
-                Text("全部").font(.caption2).foregroundStyle(.tertiary)
+                Text("\(model.mediaSources.count + 1) 条").font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
-            sourceCard
-            Text("导入的音频会进入配乐轨")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+            // 主源固定首卡（打开编辑器的那条录屏；不在 mediaSources 中、永不删除）。
+            mainSourceCard
+            if model.mediaSources.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("媒体池为空").font(.caption2).foregroundStyle(.secondary)
+                    Text("导入视频后插入时间线末尾，与主素材拼接。")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.secondary.opacity(0.08)))
+            } else {
+                ForEach(model.mediaSources, id: \.id) { source in
+                    mediaSourceCard(source)
+                }
+            }
+            if let failure = model.sourceImportFailure {
+                Text(failure)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+    }
+
+    /// 主源卡片（固定首卡：缩略图/名称/时长/分辨率；无删除，「已在时间线」提示）。
+    private var mainSourceCard: some View {
+        HStack(alignment: .top, spacing: 8) {
+            mediaCardThumbnail(image: representativeThumbnail)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(model.item.name).font(.caption).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text("主源")
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(OmiStyle.accent.opacity(0.18)))
+                        .foregroundStyle(OmiStyle.accent)
+                }
+                Text("\(ZoomEditorModel.mediaTimeText(model.sourceDuration)) · "
+                    + ZoomEditorModel.mediaResolutionText(model.videoSize))
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text("主素材始终在时间线中，无法删除")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8)
+            .fill(Color.secondary.opacity(0.08)))
+    }
+
+    /// 池来源卡片：缩略图/名称/时长/分辨率 + 插入末尾 + 删除。
+    /// 已被任意片段引用 → 插入按钮置灰（同源同区间追加会被 validate 丢弃）；
+    /// 仍被引用 → 删除按钮置灰（`removingMediaSource` 拒绝）。
+    private func mediaSourceCard(_ source: EditMediaSource) -> some View {
+        let info = model.mediaSourceInfos[source.id]
+        let referenced = model.isSourceInserted(id: source.id)
+        return HStack(alignment: .top, spacing: 8) {
+            if let info {
+                mediaCardThumbnail(image: info.thumbnail)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color.black.opacity(0.35))
+                    ProgressView().controlSize(.small)
+                }
+                .frame(width: 96, height: 54)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(source.name).font(.caption).lineLimit(1)
+                Text("\(ZoomEditorModel.mediaTimeText(info?.duration)) · "
+                    + ZoomEditorModel.mediaResolutionText(info?.size))
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button {
+                        model.insertSourceToTimeline(id: source.id)
+                    } label: {
+                        Label("插入末尾", systemImage: "plus.rectangle.on.rectangle")
+                            .font(.caption2)
+                    }
+                    .disabled(referenced)
+                    .help(referenced
+                        ? "该素材已整段插入；重复插入需先裁剪（后续批次支持）"
+                        : "插入到时间线末尾")
+                    Spacer(minLength: 0)
+                    Button {
+                        model.removeMediaSource(id: source.id)
+                    } label: {
+                        Image(systemName: "trash").font(.caption2)
+                    }
+                    .disabled(referenced)
+                    .help(referenced ? "该素材仍在使用，无法删除" : "从媒体池删除")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8)
+            .fill(Color.secondary.opacity(0.08)))
+    }
+
+    /// 卡片缩略图（16:9 容器、aspect-fill；无缩略图 → 胶片占位）。
+    private func mediaCardThumbnail(image: NSImage?) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4)
+                .fill(Color.black.opacity(0.35))
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            } else {
+                Image(systemName: "film")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 96, height: 54)
+        .clipped()
     }
 
     /// 音频页（配乐导入/信息）。
@@ -3182,33 +3533,6 @@ struct ZoomEditorView: View {
                         .font(.caption)
                 }
             }
-        }
-    }
-
-    private var sourceCard: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(Color.black.opacity(0.35))
-                if let thumbnail = representativeThumbnail {
-                    Image(nsImage: thumbnail)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                } else {
-                    Image(systemName: "film")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(height: 110)
-            .clipped()
-            Text(model.item.name)
-                .font(.caption)
-                .lineLimit(1)
-            Text(model.durationTimecode)
-                .font(.system(.caption2, design: .monospaced))
-                .foregroundStyle(.secondary)
         }
     }
 

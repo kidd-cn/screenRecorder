@@ -404,4 +404,140 @@ final class MultiSourceDocumentTests: XCTestCase {
         XCTAssertNotNil(sameSource.movingSeam(at: 1, toSourceTime: 3),
                         "同源内缝仍可移动（不误伤既有行为）")
     }
+
+    // MARK: 9. Phase B-2：素材库 UI 模型（导入 / 插入末尾 / 移除）
+
+    @MainActor
+    private func makeMediaPoolModel(
+        directory: URL, mainURL: URL
+    ) -> (model: ZoomEditorModel, vm: RecordingListViewModel, item: RecordingFileMetadata) {
+        let item = RecordingFileMetadata(
+            id: mainURL, url: mainURL, name: mainURL.lastPathComponent,
+            sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        // 关掉预览重建噪声（本组只钉素材池状态机；合成路径另有专测）。
+        model.previewRebuildDebounceForTesting = 10
+        return (model, vm, item)
+    }
+
+    /// 导入：池条目（id/文件名/非空书签）+ 元信息（时长/尺寸/首帧缩略图）+ 草稿回读。
+    @MainActor
+    func testImportVideoSourceAddsPoolEntryWithBookmarkAndMetadata() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MediaPoolImport-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await EditorMovieFixture.makeMovie(at: mainURL, seconds: 2)
+        try await EditorMovieFixture.makeMovie(at: poolURL, seconds: 3)
+        let (model, vm, item) = makeMediaPoolModel(directory: directory, mainURL: mainURL)
+        defer { model.prepareForClose() }
+
+        let importedResult = await model.importVideoSource(from: poolURL)
+        let importedID = try XCTUnwrap(importedResult, "导入应返回新来源 id")
+        XCTAssertEqual(model.mediaSources.map(\.id), [importedID], "池中新增一条")
+        let source = try XCTUnwrap(model.mediaSources.first)
+        XCTAssertEqual(source.name, "池源.mp4")
+        XCTAssertFalse(source.bookmark.isEmpty, "security-scoped 书签非空")
+
+        let info = try XCTUnwrap(model.mediaSourceInfos[importedID], "元信息已解析")
+        XCTAssertEqual(try XCTUnwrap(info.duration), 3, accuracy: 0.15, "时长 3s")
+        XCTAssertEqual(try XCTUnwrap(info.size).width, 320, accuracy: 1, "自然宽 320")
+        XCTAssertEqual(try XCTUnwrap(info.size).height, 180, accuracy: 1, "自然高 180")
+        XCTAssertNotNil(info.thumbnail, "首帧缩略图")
+
+        // 草稿即时回读（applyClipEdit 落盘）：池条目与书签原样往返。
+        let reloaded = vm.loadDraft(for: item, sourceDuration: 2)
+        XCTAssertEqual(reloaded.mediaSources.map(\.id), [importedID], "草稿回读媒体池")
+        XCTAssertFalse(reloaded.mediaSources[0].bookmark.isEmpty, "草稿回读书签非空")
+        XCTAssertNil(model.sourceImportFailure, "成功导入无失败提示")
+    }
+
+    /// 插入末尾：追加片段（sourceID/[0, duration)）、选中新片段、视窗滚到末端、
+    /// 名称条显示来源文件名 + 时长；再次插入同源同区间被 validate 丢弃（模型既有语义）。
+    @MainActor
+    func testInsertSourceToTimelineAppendsSelectsAndScrolledToEnd() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MediaPoolInsert-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await EditorMovieFixture.makeMovie(at: mainURL, seconds: 2)
+        try await EditorMovieFixture.makeMovie(at: poolURL, seconds: 4)
+        let (model, _, _) = makeMediaPoolModel(directory: directory, mainURL: mainURL)
+        defer { model.prepareForClose() }
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.clips.count, 1, "主源初始单片段")
+
+        let importedResult = await model.importVideoSource(from: poolURL)
+        let importedID = try XCTUnwrap(importedResult, "导入应返回 id")
+        let duration = try XCTUnwrap(model.mediaSourceInfos[importedID]?.duration)
+        XCTAssertEqual(model.outputDuration, 2, accuracy: 0.1)
+
+        model.timelineZoom = 2 // 视窗窄于全程：插入后应滚到末端
+        model.insertSourceToTimeline(id: importedID)
+
+        XCTAssertEqual(model.clips.count, 2, "末尾追加一段")
+        let appended = try XCTUnwrap(model.clips.last)
+        XCTAssertEqual(appended.sourceID, importedID, "新片段引用池来源")
+        XCTAssertEqual(appended.sourceStart, 0, accuracy: 1e-9, "源入点 0")
+        XCTAssertEqual(appended.sourceEnd, duration, accuracy: 0.15, "源出点 = 素材时长（整段）")
+        XCTAssertEqual(model.outputDuration, 2 + duration, accuracy: 0.15, "成片时长增加源时长")
+        XCTAssertEqual(model.selectedClipIndex, 1, "选中新片段")
+        XCTAssertEqual(model.timelineOffset, model.timelineDuration / 2, accuracy: 0.1,
+                       "zoom 2 时滚到末端可见（offset = 全程 − 可视半程）")
+        XCTAssertNil(model.sourceImportFailure)
+        XCTAssertTrue(model.isSourceInserted(id: importedID), "已插入判定（UI 置灰依据）")
+        XCTAssertEqual(model.poolSourceLabel(for: appended),
+                       "池源.mp4  0:04", "名称条 = 来源文件名 + 时长")
+
+        // 同源同区间第二次追加：appendingClip 过 validate 去重叠 → 丢弃（模型既有语义）。
+        model.insertSourceToTimeline(id: importedID)
+        XCTAssertEqual(model.clips.count, 2, "同源同区间追加被 validate 丢弃")
+        XCTAssertNotNil(model.sourceImportFailure, "兜底可见提示")
+    }
+
+    /// 移除：未被引用 → 成功且池减少；被引用 → 拒绝 + 可见提示；解除引用后移除成功。
+    @MainActor
+    func testRemoveMediaSourceRejectedWhileReferencedThenAllowed() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MediaPoolRemove-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await EditorMovieFixture.makeMovie(at: mainURL, seconds: 2)
+        try await EditorMovieFixture.makeMovie(at: poolURL, seconds: 2)
+        let (model, _, _) = makeMediaPoolModel(directory: directory, mainURL: mainURL)
+        defer { model.prepareForClose() }
+        await model.loadMediaInfo()
+
+        // 未引用：直接移除成功。
+        let unusedResult = await model.importVideoSource(from: poolURL)
+        let unusedID = try XCTUnwrap(unusedResult)
+        model.removeMediaSource(id: unusedID)
+        XCTAssertTrue(model.mediaSources.isEmpty, "未被引用 → 移除成功")
+        XCTAssertNil(model.sourceImportFailure)
+        XCTAssertNil(model.mediaSourceInfos[unusedID], "元信息随条目光")
+
+        // 已引用：拒绝 + 提示；删除片段解除引用后成功。
+        let usedResult = await model.importVideoSource(from: poolURL)
+        let usedID = try XCTUnwrap(usedResult)
+        model.insertSourceToTimeline(id: usedID)
+        XCTAssertEqual(model.clips.last?.sourceID, usedID)
+        model.removeMediaSource(id: usedID)
+        XCTAssertEqual(model.mediaSources.map(\.id), [usedID], "被引用 → 拒绝移除")
+        XCTAssertEqual(model.sourceImportFailure, "该素材仍在使用，无法删除",
+                       "拒绝时给可见提示")
+
+        model.deleteSelectedClip() // 插入后选中的正是该池来源片段
+        XCTAssertFalse(model.clips.contains { $0.sourceID == usedID }, "片段已删，解除引用")
+        model.removeMediaSource(id: usedID)
+        XCTAssertTrue(model.mediaSources.isEmpty, "解除引用后移除成功")
+        XCTAssertNil(model.sourceImportFailure, "成功后清空提示")
+    }
 }
