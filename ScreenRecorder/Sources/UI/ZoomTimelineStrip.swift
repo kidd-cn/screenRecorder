@@ -284,13 +284,15 @@ enum ZoomTimelineGeometry {
 
     // MARK: 缩略图垂直居中（用户反馈修正：filmstrip 帧在视频带内垂直居中，不贴上缘）
 
-    /// 等比缩放模式（缩略图帧两种视觉语义，用户裁定 letterbox）。
+    /// 等比缩放模式（缩略图帧两种视觉语义；filmstrip 槽位帧现行裁定 = fill 满铺——
+    /// 2026-12-05 用户新裁定「缩略图要铺满整个格子」推翻此前 letterbox 裁定，fit
+    /// 保留为缝的 letterbox 语义参考，现无生产调用点）。
     enum AspectScaleMode {
-        /// 满铺裁切：等比放大铺满 target，超出部分由调用方 clip 裁剪（定格块叠帧沿用——
-        /// caption/暗罩铺块面，双轴居中）。
+        /// 满铺裁切：等比放大铺满 target，超出部分由调用方 clip 裁剪（filmstrip 槽位帧
+        /// 与定格块叠帧共用——「铺满整个格子」；双轴居中）。
         case fill
-        /// letterbox：整帧等比缩放**完整放入** target 并双轴居中，上下留空（filmstrip
-        /// 槽位帧——帧中心恒 = 带垂直中点；tall 帧由 fit 自然钳到带高，不溢出兜底）。
+        /// letterbox：整帧等比缩放**完整放入** target 并双轴居中，上下留空（缝保留的
+        /// letterbox 语义；tall 帧由 fit 自然钳到带高，不溢出兜底）。
         case fit
     }
 
@@ -319,12 +321,13 @@ enum ZoomTimelineGeometry {
         }
     }
 
-    /// 满铺（fill）语义便捷入口——定格块叠帧用。
+    /// 满铺（fill）语义便捷入口——filmstrip 槽位帧与定格块叠帧共用。
     static func aspectFillRect(imageSize: CGSize, in target: CGRect) -> CGRect {
         aspectScaledRect(imageSize: imageSize, in: target, mode: .fill)
     }
 
-    /// letterbox（fit）语义便捷入口——filmstrip 槽位帧用。
+    /// letterbox（fit）语义便捷入口——缝保留的 letterbox 语义（filmstrip 槽位帧已按
+    /// 2026-12-05 用户裁定切回 fill；现仅钉测消费）。
     static func aspectFitRect(imageSize: CGSize, in target: CGRect) -> CGRect {
         aspectScaledRect(imageSize: imageSize, in: target, mode: .fit)
     }
@@ -623,12 +626,13 @@ final class ZoomTimelineCanvas: NSView {
                         x = ZoomTimelineGeometry.timeToX(outputTime, pxPerSec: scale, offset: offset)
                         slotWidth = max(CGFloat(strip.interval / speed) * scale, 2)
                     }
-                    // 帧绘制 = **letterbox**（用户裁定）：帧按槽宽缩放、视频带 [16, h−20]
-                    // 内垂直居中、上下留空（不再满铺裁切）——`aspectFitRect` 双轴居中，
-                    // tall 帧由 fit 钳到带高不溢出。留空区露出条带背景与秒级格线。
+                    // 帧绘制 = **aspect-fill 满铺**（2026-12-05 用户新裁定「缩略图铺满
+                    // 整个格子」，取代此前 letterbox 留空裁定）：`drawAspectFill` 经
+                    // `aspectScaledRect(.fill)` 等比放大恰好覆盖槽位矩形、双轴居中，
+                    // 溢出部分由绘制薄壳 clip 裁掉——不再有上下留空。
                     let bandTop = bounds.height - ZoomTimelineGeometry.rulerHeight
                     let bandBottom = ZoomTimelineGeometry.audioLaneHeight
-                    drawAspectFit(image, in: CGRect(
+                    drawAspectFill(image, in: CGRect(
                         x: x, y: bandBottom, width: slotWidth, height: bandTop - bandBottom))
                 }
             }
@@ -946,16 +950,11 @@ final class ZoomTimelineCanvas: NSView {
         strip.images.min { abs($0.key - sourceTime) < abs($1.key - sourceTime) }?.value
     }
 
-    /// aspect-fill 绘制（裁切铺满目标矩形——定格块叠帧沿用满铺语义）。绘制矩形经
-    /// `ZoomTimelineGeometry.aspectFillRect` 纯函数（双轴居中钉测面）。
+    /// aspect-fill 绘制（裁切铺满目标矩形——filmstrip 槽位帧与定格块叠帧共用满铺
+    /// 语义）。绘制矩形经 `ZoomTimelineGeometry.aspectFillRect` 纯函数（双轴居中
+    /// 钉测面）；letterbox（fit）已无生产调用点，绘制薄壳随之移除，纯函数缝保留。
     private func drawAspectFill(_ image: CGImage, in rect: CGRect) {
         drawScaledImage(image, in: rect, mode: .fill)
-    }
-
-    /// aspect-fit 绘制（**letterbox**——filmstrip 槽位帧用户裁定语义）：整帧完整放入
-    /// 目标矩形并双轴居中，上下留空；超出目标部分仍按目标矩形裁剪兜底。
-    private func drawAspectFit(_ image: CGImage, in rect: CGRect) {
-        drawScaledImage(image, in: rect, mode: .fit)
     }
 
     /// 等比缩放绘制共用薄壳：矩形经 `ZoomTimelineGeometry.aspectScaledRect` 纯函数

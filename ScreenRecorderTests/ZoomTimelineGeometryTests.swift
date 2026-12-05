@@ -422,8 +422,10 @@ final class TimelineGridlineTests: XCTestCase {
     }
 }
 
-/// 缩略图垂直居中钉测（用户反馈修正：filmstrip 帧在视频带内垂直居中，不贴上缘）：
-/// aspect-fill 绘制矩形（`aspectFillRect`，绘制唯一真源）恒以 target 垂直中点为中心。
+/// 缩略图满铺（fill）钉测（2026-12-05 用户新裁定「缩略图要铺满整个格子」取代此前
+/// letterbox 裁定）：`aspectFillRect`（filmstrip 槽位帧绘制唯一真源）等比放大恰好
+/// 覆盖 target、双轴居中、溢出部分由绘制侧 clip 裁掉——绘制矩形恒含 target 且以
+/// target 垂直中点为中心。
 final class AspectFillCenteringTests: XCTestCase {
     /// 视频带（生产比例 h=120）：strip 坐标 [16, 100]（底 16 音频子行、顶 20 标尺）。
     private let band = CGRect(x: 0, y: 16, width: 97, height: 84)
@@ -461,10 +463,38 @@ final class AspectFillCenteringTests: XCTestCase {
             imageSize: CGSize(width: 0, height: 180), in: band)
         XCTAssertEqual(rect2.midY, band.midY, "零宽退化仍垂直居中")
     }
+
+    /// 超高帧（高 > 宽 × 2，如竖屏长截图）填横槽 → 绘制矩形宽 = 槽宽（水平铺满
+    /// 「整个格子」）、高溢出带高（源裁切）、裁切对称居中——上下左右均无留空。
+    func testVeryTallImageFillsSlotWidth() {
+        let rect = ZoomTimelineGeometry.aspectFillRect(
+            imageSize: CGSize(width: 1080, height: 2400), in: band)
+        XCTAssertEqual(rect.width, 97, "超高帧铺满槽宽（绘制矩形宽 = 目标宽）")
+        XCTAssertEqual(rect.minX, band.minX, "水平左缘贴槽（零留空）")
+        XCTAssertEqual(rect.maxX, band.maxX, "水平右缘贴槽（零留空）")
+        XCTAssertGreaterThan(rect.height, band.height, "高溢出带高 → 源裁切语义")
+        XCTAssertEqual(rect.midY, band.midY, "裁切对称（帧中心 = 带垂直中点）")
+        XCTAssertGreaterThan(rect.height, band.height * 2, "2.22:1 超高比溢出量翻倍仍居中")
+    }
+
+    /// 极窄帧（宽 ≪ 高，比 9:16 更极端的 7:50）同理铺满槽宽、居中裁切——窄到极端
+    /// 不改 fill 语义（scale 取 max，宽轴恒铺满）。
+    func testExtremelyNarrowImageFillsSlotWidth() {
+        let rect = ZoomTimelineGeometry.aspectFillRect(
+            imageSize: CGSize(width: 45, height: 320), in: band)
+        XCTAssertEqual(rect.width, 97, "极窄帧仍铺满槽宽")
+        XCTAssertEqual(rect.minX, band.minX, "水平左缘贴槽")
+        XCTAssertEqual(rect.maxX, band.maxX, "水平右缘贴槽")
+        XCTAssertGreaterThan(rect.height, band.height, "高溢出裁切")
+        XCTAssertEqual(rect.midY, band.midY, "垂直居中")
+        XCTAssertEqual(rect.midX, band.midX, "水平居中")
+    }
 }
 
-/// letterbox 语义钉测（用户裁定：filmstrip 帧按槽宽缩放、视频带内垂直居中、上下留空，
-/// 不再满铺裁切）：`aspectFitRect`（槽位绘制唯一真源）整帧完整放入 target 双轴居中。
+/// letterbox（fit）语义钉测（缝保留语义——2026-12-05 用户新裁定 filmstrip 槽位帧
+/// 切回 fill 满铺后，fit 已无生产调用点；纯函数钉测保留作 `AspectScaleMode` 双语义
+/// 单一真源之半，便于语义回切时即有钉测护栏）：`aspectFitRect` 整帧完整放入 target
+/// 双轴居中、上下留空。
 final class AspectFitLetterboxTests: XCTestCase {
     /// 视频带（生产比例 h=120）：strip 坐标 [16, 100]。
     private let band = CGRect(x: 0, y: 16, width: 97, height: 84)
