@@ -540,4 +540,112 @@ final class MultiSourceDocumentTests: XCTestCase {
         XCTAssertTrue(model.mediaSources.isEmpty, "解除引用后移除成功")
         XCTAssertNil(model.sourceImportFailure, "成功后清空提示")
     }
+
+    /// Important 1：主素材被删光后，素材页「插入末尾」能把主源重新找回（sourceID nil）。
+    @MainActor
+    func testInsertMainSourceToTimelineRestoresDeletedMainClip() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MediaPoolMain-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        try await EditorMovieFixture.makeMovie(at: mainURL, seconds: 2)
+        let (model, _, _) = makeMediaPoolModel(directory: directory, mainURL: mainURL)
+        defer { model.prepareForClose() }
+        await model.loadMediaInfo()
+        XCTAssertTrue(model.isMainSourceInTimeline, "初始主源片段在轨")
+
+        model.deleteSelectedClip() // 播放头 0 → 删光主源片段
+        XCTAssertTrue(model.clips.isEmpty, "主源片段已删光")
+        XCTAssertFalse(model.isMainSourceInTimeline)
+
+        model.insertMainSourceToTimeline()
+        XCTAssertEqual(model.clips.count, 1, "主素材重新插入成功")
+        XCTAssertNil(model.clips.first?.sourceID, "以隐式主源（nil）插回")
+        XCTAssertEqual(model.outputDuration, 2, accuracy: 0.1, "成片时长恢复")
+        XCTAssertNil(model.sourceImportFailure)
+
+        // 已在轨时再次调用 → 拒绝并给可见提示（按钮同时置灰）。
+        model.insertMainSourceToTimeline()
+        XCTAssertEqual(model.clips.count, 1, "不重复追加")
+        XCTAssertEqual(model.sourceImportFailure, "主素材已在时间线中")
+    }
+
+    /// Important 2：元信息未就绪时连点两次「插入末尾」→ 第二个任务被直接忽略，
+    /// 只产生一个片段、无误导性错误；完成后 `insertingSourceIDs` 清空。
+    @MainActor
+    func testConcurrentInsertWhileResolvingOnlyAppendsOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MediaPoolAsyncInsert-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await EditorMovieFixture.makeMovie(at: mainURL, seconds: 2)
+        try await EditorMovieFixture.makeMovie(at: poolURL, seconds: 2)
+        let item = RecordingFileMetadata(
+            id: mainURL, url: mainURL, name: mainURL.lastPathComponent,
+            sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let source = EditMediaSource(
+            id: "pool-async", bookmark: try poolURL.bookmarkData(), name: "池源.mp4")
+        // 草稿带池条目但 `mediaSourceInfos` 为空 → 插入走异步解析分支。
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2)],
+            zoomSegments: [], mediaSources: [source]), for: item)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 10
+        await model.loadMediaInfo()
+        XCTAssertNil(model.mediaSourceInfos[source.id], "元信息尚未解析")
+
+        // 两次同步调用（Task 尚未开始执行）→ 第二次被 inserting 集合直接忽略。
+        model.insertSourceToTimeline(id: source.id)
+        model.insertSourceToTimeline(id: source.id)
+        XCTAssertTrue(model.insertingSourceIDs.contains(source.id), "插入中状态可见")
+
+        let deadline = Date().addingTimeInterval(5)
+        while !model.insertingSourceIDs.isEmpty, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(model.insertingSourceIDs.isEmpty, "插入完成后状态清空")
+        XCTAssertEqual(model.clips.filter { $0.sourceID == source.id }.count, 1,
+                       "连点只产生一个片段")
+        XCTAssertNil(model.sourceImportFailure, "不产生「已整段插入」误导性错误")
+        model.prepareForClose()
+    }
+
+    /// Minor：池条目书签解析失败 → 显式「素材不可用」状态（不再永久转圈），
+    /// 删除入口仍可用（本条只钉状态；删除入口由 UI 保留）。
+    @MainActor
+    func testUnresolvableBookmarkMarksSourceUnavailable() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MediaPoolBadBookmark-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        try await EditorMovieFixture.makeMovie(at: mainURL, seconds: 2)
+        let item = RecordingFileMetadata(
+            id: mainURL, url: mainURL, name: mainURL.lastPathComponent,
+            sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let bad = EditMediaSource(
+            id: "pool-bad", bookmark: Data([0x00, 0x01, 0x02]), name: "损坏.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2)],
+            zoomSegments: [], mediaSources: [bad]), for: item)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 10
+        await model.loadMediaInfo()
+
+        let deadline = Date().addingTimeInterval(5)
+        while !model.unavailableSourceIDs.contains(bad.id), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(model.unavailableSourceIDs.contains(bad.id),
+                      "书签解析失败 → 显式不可用状态（卡片显示「素材不可用」）")
+        XCTAssertNil(model.mediaSourceInfos[bad.id], "不保留半成品元信息")
+        model.prepareForClose()
+    }
 }

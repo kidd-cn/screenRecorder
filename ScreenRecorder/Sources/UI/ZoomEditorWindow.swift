@@ -435,6 +435,12 @@ final class ZoomEditorModel: ObservableObject {
     /// 媒体素材操作失败提示（导入书签失败 / 插入时来源解析失败 / 被引用不可删除；
     /// 素材页红字显示，下一次成功操作清空。不弹窗——手建窗弹 alert 风险大）。
     @Published private(set) var sourceImportFailure: String?
+    /// 正在异步解析时长并等待插入的来源 id（评审 Important 2：插入中置灰 + 进度圈，
+    /// 重复点击直接忽略，避免第二个任务被 validate 丢弃后误报「已整段插入」）。
+    @Published private(set) var insertingSourceIDs: Set<String> = []
+    /// 书签解析失败的来源 id（Minor：卡片显示「素材不可用」，不再永久转圈；
+    /// 删除入口保留，可由用户移除后重导入）。
+    @Published private(set) var unavailableSourceIDs: Set<String> = []
     /// 首帧缩略图进程级缓存（同 filmstrip 先例：同一文件重开编辑器零抽帧）。
     nonisolated(unsafe) private static var mediaSourceThumbnailCache: [URL: NSImage] = [:]
     /// 元信息解析去重（重开草稿的多个 `.task` 防御；按来源 id）。
@@ -976,15 +982,20 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 插入媒体池来源到时间线末尾（设计决定 3：只追加末尾）。时长取已解析元信息；
     /// 未就绪（重开草稿后立刻点击）→ 按书签异步补齐后再插入。
+    /// 异步插入期间该来源进入 `insertingSourceIDs`：重复点击直接忽略（Important 2）。
     func insertSourceToTimeline(id: String) {
         guard let source = mediaSources.first(where: { $0.id == id }) else { return }
         if let duration = mediaSourceInfos[id]?.duration, duration.isFinite, duration > 0 {
-            appendPoolSourceToTimeline(id: id, duration: duration)
+            appendSourceToTimeline(sourceID: id, duration: duration)
             return
         }
+        guard !insertingSourceIDs.contains(id) else { return } // 连点：忽略第二个任务
+        insertingSourceIDs.insert(id)
         Task { [weak self] in
             guard let self else { return }
+            defer { self.insertingSourceIDs.remove(id) }
             guard let url = Self.resolveMediaSourceURL(source.bookmark) else {
+                self.unavailableSourceIDs.insert(id)
                 self.sourceImportFailure = "素材解析失败：\(source.name)"
                 return
             }
@@ -993,21 +1004,36 @@ final class ZoomEditorModel: ObservableObject {
             if scoped { url.stopAccessingSecurityScopedResource() }
             guard self.mediaSources.contains(where: { $0.id == id }) else { return }
             self.mediaSourceInfos[id] = info
+            self.unavailableSourceIDs.remove(id)
             guard let duration = info.duration, duration.isFinite, duration > 0 else {
                 self.sourceImportFailure = "无法读取素材时长：\(source.name)"
                 return
             }
-            self.appendPoolSourceToTimeline(id: id, duration: duration)
+            self.appendSourceToTimeline(sourceID: id, duration: duration)
         }
+    }
+
+    /// 把主素材（`sourceID == nil`）重新插入时间线末尾（Important 1：用户删光主源片段后
+    /// 可从素材页找回；主素材不在媒体池中，不可移除）。主素材已在时间线 → 不再重复插入。
+    func insertMainSourceToTimeline() {
+        guard !isMainSourceInTimeline else {
+            sourceImportFailure = "主素材已在时间线中"
+            return
+        }
+        guard sourceDuration.isFinite, sourceDuration > 0 else {
+            sourceImportFailure = "主素材时长未就绪"
+            return
+        }
+        appendSourceToTimeline(sourceID: nil, duration: sourceDuration)
     }
 
     /// 整段追加（`appendingClip` [0, duration)）→ 选中新片段 + 时间线滚到末尾。
     /// 同源同区间已存在时 validate 会去重叠丢弃（模型语义；素材页已按「任意引用」
     /// 置灰按钮，此处为兜底提示）。
-    private func appendPoolSourceToTimeline(id: String, duration: TimeInterval) {
+    private func appendSourceToTimeline(sourceID: String?, duration: TimeInterval) {
         let beforeCount = clips.count
         applyClipEdit { $0 = $0.appendingClip(
-            sourceID: id, sourceStart: 0, sourceEnd: duration) }
+            sourceID: sourceID, sourceStart: 0, sourceEnd: duration) }
         guard clips.count > beforeCount else {
             sourceImportFailure = "该素材已整段插入；重复插入需先裁剪"
             return
@@ -1032,12 +1058,16 @@ final class ZoomEditorModel: ObservableObject {
         applyClipEdit { $0 = $0.removingMediaSource(id: id) }
         mediaSourceInfos[id] = nil
         mediaSourceInfoLoads.remove(id)
+        unavailableSourceIDs.remove(id)
         sourceImportFailure = mediaSources.contains(where: { $0.id == id })
             ? "素材删除失败" : nil
     }
 
     /// 来源是否已在时间线任意片段中被引用（素材页「插入末尾」置灰口径；纯查询）。
     func isSourceInserted(id: String) -> Bool { clipsDocument.isSourceInUse(id: id) }
+
+    /// 主素材（`sourceID == nil`）是否仍在时间线中（删光后素材页可重新插入）。
+    var isMainSourceInTimeline: Bool { clips.contains { $0.sourceID == nil } }
 
     /// 池来源片段的名称条文案（时间线来源区分）：来源文件名 + 时长。
     func poolSourceLabel(for clip: EditClip) -> String? {
@@ -1075,6 +1105,8 @@ final class ZoomEditorModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             guard let url = Self.resolveMediaSourceURL(source.bookmark) else {
+                // Minor：书签解析失败写入显式失败态——卡片显示「素材不可用」，不再永久转圈。
+                self.unavailableSourceIDs.insert(id)
                 self.mediaSourceInfoLoads.remove(id)
                 return
             }
@@ -1084,6 +1116,7 @@ final class ZoomEditorModel: ObservableObject {
             self.mediaSourceInfoLoads.remove(id)
             if self.mediaSources.contains(where: { $0.id == id }) {
                 self.mediaSourceInfos[id] = info
+                self.unavailableSourceIDs.remove(id)
             }
         }
     }
@@ -3416,8 +3449,10 @@ struct ZoomEditorView: View {
     }
 
     /// 主源卡片（固定首卡：缩略图/名称/时长/分辨率；无删除，「已在时间线」提示）。
+    /// Important 1：主素材被删光后可从卡片「插入末尾」找回（review 裁定选方案②）。
     private var mainSourceCard: some View {
-        HStack(alignment: .top, spacing: 8) {
+        let inserted = model.isMainSourceInTimeline
+        return HStack(alignment: .top, spacing: 8) {
             mediaCardThumbnail(image: representativeThumbnail)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
@@ -3434,9 +3469,21 @@ struct ZoomEditorView: View {
                     + ZoomEditorModel.mediaResolutionText(model.videoSize))
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(.secondary)
-                Text("主素材始终在时间线中，无法删除")
+                Text("打开编辑器时的录屏 · 不可从媒体池移除")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                HStack(spacing: 8) {
+                    Button {
+                        model.insertMainSourceToTimeline()
+                    } label: {
+                        Label("插入末尾", systemImage: "plus.rectangle.on.rectangle")
+                            .font(.caption2)
+                    }
+                    .disabled(inserted)
+                    .help(inserted ? "主素材已在时间线中" : "把主素材重新插入时间线末尾")
+                    Spacer(minLength: 0)
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(8)
@@ -3447,12 +3494,25 @@ struct ZoomEditorView: View {
     /// 池来源卡片：缩略图/名称/时长/分辨率 + 插入末尾 + 删除。
     /// 已被任意片段引用 → 插入按钮置灰（同源同区间追加会被 validate 丢弃）；
     /// 仍被引用 → 删除按钮置灰（`removingMediaSource` 拒绝）。
+    /// 异步插入中 → 该卡按钮置灰 + 小进度圈（Important 2）；书签解析失败 →
+    /// 「素材不可用」+ 保留删除入口（Minor）。
     private func mediaSourceCard(_ source: EditMediaSource) -> some View {
         let info = model.mediaSourceInfos[source.id]
         let referenced = model.isSourceInserted(id: source.id)
+        let inserting = model.insertingSourceIDs.contains(source.id)
+        let unavailable = model.unavailableSourceIDs.contains(source.id)
         return HStack(alignment: .top, spacing: 8) {
             if let info {
                 mediaCardThumbnail(image: info.thumbnail)
+            } else if unavailable {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color.black.opacity(0.35))
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.title3)
+                        .foregroundStyle(.orange)
+                }
+                .frame(width: 96, height: 54)
             } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: 4)
@@ -3463,21 +3523,32 @@ struct ZoomEditorView: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(source.name).font(.caption).lineLimit(1)
-                Text("\(ZoomEditorModel.mediaTimeText(info?.duration)) · "
-                    + ZoomEditorModel.mediaResolutionText(info?.size))
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                if unavailable {
+                    Text("素材不可用（书签解析失败）")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("\(ZoomEditorModel.mediaTimeText(info?.duration)) · "
+                        + ZoomEditorModel.mediaResolutionText(info?.size))
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
                 HStack(spacing: 8) {
                     Button {
                         model.insertSourceToTimeline(id: source.id)
                     } label: {
-                        Label("插入末尾", systemImage: "plus.rectangle.on.rectangle")
-                            .font(.caption2)
+                        HStack(spacing: 4) {
+                            if inserting { ProgressView().controlSize(.mini) }
+                            Label("插入末尾", systemImage: "plus.rectangle.on.rectangle")
+                        }
+                        .font(.caption2)
                     }
-                    .disabled(referenced)
-                    .help(referenced
-                        ? "该素材已整段插入；重复插入需先裁剪（后续批次支持）"
-                        : "插入到时间线末尾")
+                    .disabled(referenced || inserting || unavailable)
+                    .help(unavailable ? "素材不可用，请删除后重新导入"
+                        : inserting ? "正在读取素材信息…"
+                        : referenced
+                            ? "该素材已整段插入；重复插入需先裁剪（后续批次支持）"
+                            : "插入到时间线末尾")
                     Spacer(minLength: 0)
                     Button {
                         model.removeMediaSource(id: source.id)
