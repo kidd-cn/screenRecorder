@@ -304,3 +304,30 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild test \
 3. 报告者曾误将新测试写进 `PlaybackClockTests` 后又在重写中整类误删——已从 HEAD
    逐字节恢复该类（diff 仅剩 +新增，无既有测试改动），最终 `git diff --stat`：
    两文件 +198/−2，其中 −2 为 `.paused` 豁免分支的条件替换行。
+
+### Round 3 补记：观察器豁免只看墙上界（提交 `4d7c8a3`）
+
+控制者裁定采纳 Round 3 顾虑 1 的「一行改动」：观察器豁免**去掉 pending 子句**、
+只看墙上界（<0.5s，自闸设置起算）。理由：0.5s 已把豁免总时长封顶——挂起的 seek
+超过 0.5s 落地属病态场景，届时接受暂停的可感知代价远小于 0.25s 的恢复抖动；而带
+pending 子句的现实现会在「恢复 seek 在飞」瞬态窗内回写 `isPlaying = false`，随后
+ticker 的 `guard isPlaying` 停表——用户可见的恢复抖动。
+
+改动：
+- `exemptsSynthExitResumePause` 去掉 `pendingSeek` 参数（ticker 侧语义不变——
+  pending 前置分支本就先于 `.paused` 判定）；ticker 与观察器两处豁免点共用两参判定；
+- 纯函数表钉同步：去掉 pending 用例，改钉「闸刚设置（含在飞 seek 期间）→ 豁免」；
+- 核心钉测（>0.5s 接受）保持绿——墙上界语义不变；无既有测试变红。
+
+变异验证：判定回到**无界豁免**（round 2 原态，`return true`）→
+```
+InspectorPanelModelTests.swift:1274: error: ... testSynthExitResumeGatePause
+ExemptionIsBoundedToHalfSecond : XCTAssertFalse failed - 闸持有 > 0.5s：豁免失效，
+用户真暂停被接受（g2）
+Executed 1 test, with 1 failure
+```
+还原复绿。注：本钉测的接受由 ticker 两拍去抖驱动（33ms 必然先于 0.25s 观察器），
+「仅观察器去界」的变异对 tick 驱动的钉测不可观测——观察器站点与本判定共用同一
+上界，无界豁免即覆盖该站点；观察器与 ticker 的区分输入（pending）恰是本次删除项。
+
+验收：定向 46/0 + 24/0；全量连续两次 **812/0** TEST SUCCEEDED。
