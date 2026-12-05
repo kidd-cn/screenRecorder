@@ -420,6 +420,40 @@ final class TimelineGridlineTests: XCTestCase {
         model.fpsChoice = .source
         XCTAssertEqual(model.effectiveFPS, 30, "回 .source 再落 30")
     }
+
+    // MARK: 轨道格线密度地板（Minor 1：超长素材全览防灰洗）
+
+    /// 地板阈值钉死：4pt。低于此的全高竖线在小数点间距下叠成近似实底的灰洗。
+    func testGridlineMinSpacingConstant() {
+        XCTAssertEqual(ZoomTimelineGeometry.gridlineMinSpacingPx, 4, "密度地板钉死 4pt")
+    }
+
+    /// 正常缩放（major=1s 档，1000pt/12s → 83.3pt/s，细分 0.2s = 16.7pt）→ 画。
+    func testGridlineDensityFloorDrawsAtNormalZoom() {
+        XCTAssertTrue(ZoomTimelineGeometry.shouldDrawGridlines(minorSpacingPx: 16.7),
+                      "细分 16.7pt ≥ 4 → 画")
+        XCTAssertTrue(ZoomTimelineGeometry.shouldDrawGridlines(minorSpacingPx: 4),
+                      "恰 4pt → 画（含边界，就近档不跳）")
+    }
+
+    /// 超长素材全览（rulerInterval 回退 120s 档、minor = 24s）：
+    /// - 3 小时 / 1000pt 窗口：24 × 1000/10800 ≈ 2.22pt → 跳过（约 450 条全高线灰洗）；
+    /// - 70 分钟 / 1000pt：24 × 1000/4200 ≈ 5.71pt → 画（≥ 地板，仍 175 条但可辨）。
+    func testGridlineDensityFloorSkipsThreeHourOverview() {
+        XCTAssertFalse(ZoomTimelineGeometry.shouldDrawGridlines(minorSpacingPx: 2.22),
+                       "3h/1000pt 细分 ≈2.22pt < 4 → 跳过格线（防灰洗）")
+        XCTAssertFalse(ZoomTimelineGeometry.shouldDrawGridlines(minorSpacingPx: 3.99),
+                       "恰低于地板 → 跳过")
+        XCTAssertTrue(ZoomTimelineGeometry.shouldDrawGridlines(minorSpacingPx: 5.71),
+                      "70min/1000pt 细分 ≈5.71pt ≥ 4 → 画")
+    }
+
+    /// 帧级细分（逐帧 1/fps；帧格线阈值已保证 pxPerFrame ≥ 6）→ 恒 ≥ 地板 → 画。
+    func testGridlineDensityFloorNeverTriggersInFrameMode() {
+        // pxPerFrame ≥ 6 是帧级启用前置；细分间距 == pxPerFrame。
+        XCTAssertTrue(ZoomTimelineGeometry.shouldDrawGridlines(minorSpacingPx: 6),
+                      "帧级下界 6pt ≥ 4 → 始终画")
+    }
 }
 
 /// 缩略图满铺（fill）钉测（2026-12-05 用户新裁定「缩略图要铺满整个格子」取代此前

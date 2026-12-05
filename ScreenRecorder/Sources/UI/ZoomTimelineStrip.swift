@@ -282,6 +282,17 @@ enum ZoomTimelineGeometry {
         tickXs.map { CGRect(x: $0 - 0.5, y: 0, width: 1, height: max(rulerTop, 0)) }
     }
 
+    /// 轨道格线密度地板（Minor 1，超长素材全览防灰洗）：rulerInterval 回退 120s 档时
+    /// minor = 24s 的像素间距无下界——3 小时素材全览 ≈2.2pt（≈450 条全高线）在整条
+    /// 轨道带叠成近似实底的灰洗。细分间距 < 4pt → 跳过**穿透轨道区**的格线；标尺本身
+    /// 的短刻度（7pt 高）保留不变（仅占标尺带、呈梳齿而非满带灰洗）。
+    static let gridlineMinSpacingPx: CGFloat = 4
+
+    /// 是否绘制轨道区格线（纯函数）：细分像素间距 ≥ 地板才画。
+    static func shouldDrawGridlines(minorSpacingPx: CGFloat) -> Bool {
+        minorSpacingPx.isFinite && minorSpacingPx >= gridlineMinSpacingPx
+    }
+
     // MARK: 缩略图垂直居中（用户反馈修正：filmstrip 帧在视频带内垂直居中，不贴上缘）
 
     /// 等比缩放模式（缩略图帧两种视觉语义；filmstrip 槽位帧现行裁定 = fill 满铺——
@@ -562,10 +573,15 @@ final class ZoomTimelineCanvas: NSView {
         // 轨道区格线（jy.png 秒级穿透）：每个细分刻度位置一条，ruler 底 → 视图底、
         // 1px，画在**最底层**（背景后、红块/缩略图/波形/块之前）——被片段内容覆盖，
         // 只在空白轨道区可见。帧级 alpha 0.06 比秒级 0.10 更淡。
-        NSColor.secondaryLabelColor.withAlphaComponent(frameGrid ? 0.06 : 0.10).setFill()
-        for rect in ZoomTimelineGeometry.gridlineRects(
-            tickXs: ticks.map(\.x), rulerTop: rulerTop) {
-            NSBezierPath(rect: rect).fill()
+        // 密度地板（Minor 1）：细分像素间距 < 4pt 时跳过格线（超长素材全览 ≈2.2pt，
+        // 450 条全高线叠成灰洗）；标尺短刻度保留不变（仅占 7pt 带、呈梳齿）。
+        let minorSpacingPx = CGFloat(minor) * pxPerSecRuler
+        if ZoomTimelineGeometry.shouldDrawGridlines(minorSpacingPx: minorSpacingPx) {
+            NSColor.secondaryLabelColor.withAlphaComponent(frameGrid ? 0.06 : 0.10).setFill()
+            for rect in ZoomTimelineGeometry.gridlineRects(
+                tickXs: ticks.map(\.x), rulerTop: rulerTop) {
+                NSBezierPath(rect: rect).fill()
+            }
         }
 
         // 标尺刻度与标签（主刻度 14pt / 细分 7pt——jy.png 实测细分 ≈ 主刻度一半以上；
