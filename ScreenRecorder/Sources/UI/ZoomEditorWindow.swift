@@ -281,6 +281,17 @@ private final class OverlayFrame: NSObject {
     init(_ image: CGImage) { self.image = image }
 }
 
+/// 多源预览准备状态（Phase B-1 评审 round 1）：显式三态，避免「合成未就绪/失败」
+/// 静默死锁——未就绪期间播放按钮不启动、UI 明示原因，失败可重试。
+enum PreviewPreparationState: Equatable {
+    /// 合成播放器可用（首次构建成功 / 重建期间旧播放器仍可播）。
+    case ready
+    /// 首次合成构建中（暂无播放器可播）。
+    case preparing
+    /// 首次合成构建失败且自动重试一次仍失败（暂无播放器可播）。
+    case failed(String)
+}
+
 // MARK: - 编辑器模型（时间线窗状态真源）
 
 /// 时间线窗状态（P9/T18）：源片 AVPlayer 预览 + 播放头 + 分段表（全部修改经
@@ -313,8 +324,10 @@ final class ZoomEditorModel: ObservableObject {
     /// 合成播放器（多源文档；nil = 尚未构建完成 / 单源文档）。
     /// @Published：重建换人时驱动 `PlayerPreview` 重挂 AVPlayerView。
     @Published private(set) var previewCompositionPlayer: AVPlayer?
-    /// 正在准备/重建合成预览（UI「正在准备预览…」状态）。
+    /// 正在准备/重建合成预览（重建期旧播放器可播；UI 轻量状态）。
     @Published private(set) var isPreparingPreview = false
+    /// 多源预览准备状态（评审 round 1：未就绪/失败显式化，杜绝静默死锁）。
+    @Published private(set) var previewPreparation: PreviewPreparationState = .ready
     /// 辅助片段生成器（可注入测试假件；默认内容寻址临时缓存）。
     private let helperStore: HelperSegmentStore
     /// 合成播放器的 periodic 观察器（原生传输控件起播检测；ticker 仍是播放中的唯一写者）。
@@ -336,8 +349,14 @@ final class ZoomEditorModel: ObservableObject {
     /// 测试缝：媒体池来源解析注入（默认走 `resolveSourceURLs` 的 security-scoped 书签）。
     var previewSourceResolutionProviderForTesting:
         (() -> (resolution: OfflineZoomRenderer.EditSourceResolution, stop: () -> Void)?)?
+    /// 测试缝：合成构造注入（恒失败/自定义构造；默认走 `MultiSourcePreviewComposition`）。
+    var previewCompositionBuilderForTesting:
+        ((EditDocument, OfflineZoomRenderer.EditSourceResolution, HelperSegmentStore)
+            async throws -> AVMutableComposition)?
     /// 测试缝：成功构建次数（防抖/缓存钉测）。
     private(set) var previewBuildCountForTesting = 0
+    /// 测试缝：构建尝试次数（含失败与自动重试——失败状态钉测）。
+    private(set) var previewBuildAttemptCountForTesting = 0
 
     /// 合成重建的输入签名（只含影响合成结构的字段——关键帧/画面变换不改轨道）。
     private struct PreviewCompositionInput: Equatable {
@@ -2083,6 +2102,12 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 起播：合成窗内直接进入虚拟时钟（播放器保持暂停），否则正常起播；统一挂 ticker。
     private func beginPlayback() {
+        // 评审 round 1（Important 1）：多源合成未就绪（首次构建中/失败）时不启动播放——
+        // 否则 ticker 空转、按钮/拖动无反应，形成静默死锁。状态由 UI 明示（preparing/failed）。
+        if isMultiSourceDocument, previewCompositionPlayer == nil {
+            isPlaying = false
+            return
+        }
         isPlaying = true
         playerPausedTickCount = 0 // 起播：清原生暂停去抖
         ensurePreviewMusicPlayer() // 常态配乐就位（Task 18b；录制态播放器已由起录路径建好）
@@ -2588,7 +2613,7 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 文档变化 → 多源文档防抖（~300ms）重建合成。单源文档：清理可能残留的合成
     /// （池被清空等降级场景）后直接返回——既有路径零副作用。
-    private func schedulePreviewRebuild() {
+    private func schedulePreviewRebuild(immediate: Bool = false, force: Bool = false) {
         guard isMultiSourceDocument else {
             if previewCompositionPlayer != nil || previewRebuildTask != nil
                 || previewSourceAccessStop != nil || isPreparingPreview {
@@ -2598,13 +2623,17 @@ final class ZoomEditorModel: ObservableObject {
         }
         let input = PreviewCompositionInput(clips: clips, mediaSources: mediaSources)
         // 结构未变（如仅关键帧/画面变换编辑）→ 不重建。
-        if input == installedPreviewInput, previewCompositionPlayer != nil { return }
+        if !force, input == installedPreviewInput, previewCompositionPlayer != nil { return }
+        // 首次构建（无播放器）→ 显式 .preparing；重建期旧播放器仍可播 → 保持 .ready。
+        if previewCompositionPlayer == nil {
+            previewPreparation = .preparing
+        }
         previewBuildGeneration += 1
         let generation = previewBuildGeneration
         previewRebuildTask?.cancel()
         previewRebuildTask = Task { [weak self] in
             guard let self else { return }
-            let debounce = self.previewRebuildDebounceForTesting
+            let debounce = immediate ? 0 : self.previewRebuildDebounceForTesting
             if debounce > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(debounce * 1_000_000_000))
             }
@@ -2613,9 +2642,17 @@ final class ZoomEditorModel: ObservableObject {
         }
     }
 
+    /// 失败态「重试」按钮入口：强制立即重建（不受结构签名去重影响）。
+    func retryPreviewBuild() {
+        guard isMultiSourceDocument else { return }
+        previewPreparation = .preparing
+        schedulePreviewRebuild(immediate: true, force: true)
+    }
+
     /// 异步构建合成（来源 security-scoped 访问在构建期间持有；成功后转交播放生命周期）。
     private func rebuildPreviewComposition(generation: Int,
-                                           input: PreviewCompositionInput) async {
+                                           input: PreviewCompositionInput,
+                                           attempt: Int = 0) async {
         defer {
             if generation == previewBuildGeneration {
                 previewRebuildTask = nil
@@ -2624,16 +2661,25 @@ final class ZoomEditorModel: ObservableObject {
         }
         guard generation == previewBuildGeneration else { return }
         isPreparingPreview = true
+        previewBuildAttemptCountForTesting += 1
+        if previewCompositionPlayer == nil {
+            previewPreparation = .preparing
+        }
         let document = EditDocument(clips: input.clips, zoomSegments: [],
                                     mediaSources: input.mediaSources)
         let access = previewSourceResolutionProviderForTesting?() ?? resolveSourceURLs()
         guard let access else {
-            NSLog("多源预览：媒体池来源解析不可用，保留旧播放器")
+            if previewCompositionPlayer == nil, generation == previewBuildGeneration {
+                previewPreparation = .failed("媒体池来源解析不可用")
+            }
             return
         }
         do {
-            let composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
-                document: document, resolution: access.resolution, helpers: helperStore)
+            let builder = previewCompositionBuilderForTesting ?? { document, resolution, helpers in
+                try await MultiSourcePreviewComposition.buildPreviewComposition(
+                    document: document, resolution: resolution, helpers: helpers)
+            }
+            let composition = try await builder(document, access.resolution, helperStore)
             // 代次已过期（构建期间又编辑）/ 任务取消 / 文档已降级单源 → 丢弃本次结果。
             guard generation == previewBuildGeneration, !Task.isCancelled,
                   isMultiSourceDocument else {
@@ -2650,10 +2696,32 @@ final class ZoomEditorModel: ObservableObject {
         } catch is CancellationError {
             access.stop()
         } catch {
-            // 失败回退：保留旧播放器（重建期间旧播放器可播；首次构建失败则源片预览）。
             access.stop()
-            NSLog("多源预览：合成构建失败，保留旧播放器（%@）", String(describing: error))
+            // 自动重试一次（评审 round 1）：首次失败立即重试，仍失败才进入 .failed。
+            if attempt < 1, generation == previewBuildGeneration, !Task.isCancelled {
+                NSLog("多源预览：合成构建失败，自动重试一次（%@）", String(describing: error))
+                await rebuildPreviewComposition(
+                    generation: generation, input: input, attempt: attempt + 1)
+                return
+            }
+            guard generation == previewBuildGeneration, !Task.isCancelled else { return }
+            if previewCompositionPlayer != nil {
+                // 重建失败但旧播放器仍在：保留可播的旧预览（状态保持 .ready）。
+                previewPreparation = .ready
+                NSLog("多源预览：重建失败，保留旧播放器（%@）", String(describing: error))
+            } else {
+                previewPreparation = .failed(Self.previewFailureReason(error))
+                isPlaying = false
+                NSLog("多源预览：合成构建失败（已重试），预览不可用（%@）",
+                      String(describing: error))
+            }
         }
+    }
+
+    /// 失败原因（UI 覆盖层短文案；自定义错误优先用其 description）。
+    private static func previewFailureReason(_ error: Error) -> String {
+        // Error 本身满足 CustomStringConvertible：自定义错误取 description，其余取类型描述。
+        String(describing: error)
     }
 
     /// 换人：旧播放器停播；新播放器按当前播放头 seek，并保持原有播放状态。
@@ -2664,6 +2732,7 @@ final class ZoomEditorModel: ObservableObject {
         previewCompositionPlayer?.pause()
         newPlayer.volume = Float(sourceVolume)
         previewCompositionPlayer = newPlayer
+        previewPreparation = .ready
         installCompositionTimeObserver(on: newPlayer)
         seekCompositionPlayer(newPlayer, to: target)
         if wasPlaying {
@@ -2788,6 +2857,7 @@ final class ZoomEditorModel: ObservableObject {
         pendingCompositionSeek = nil
         compositionSeekToken += 1
         isPreparingPreview = false
+        previewPreparation = .ready // 单源/降级清理后状态复位（单源 UI 不消费）
         installedPreviewInput = nil
     }
 
@@ -3142,6 +3212,34 @@ struct ZoomEditorView: View {
         }
     }
 
+    /// 多源预览准备状态覆盖层（单源恒空）：准备中「正在准备预览…」；失败显示原因 +
+    /// 「重试」（评审 round 1 Important 1——未就绪不得静默无反应）。
+    @ViewBuilder
+    private var previewPreparationOverlay: some View {
+        if model.isMultiSourceDocument {
+            switch model.previewPreparation {
+            case .ready:
+                EmptyView()
+            case .preparing:
+                Text("正在准备预览…")
+                    .font(.caption)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+            case let .failed(reason):
+                VStack(spacing: 6) {
+                    Text("预览不可用：\(reason)")
+                        .font(.caption)
+                        .multilineTextAlignment(.center)
+                    Button("重试") { model.retryPreviewBuild() }
+                        .controlSize(.small)
+                }
+                .padding(10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
     private var representativeThumbnail: NSImage? {
         guard let strip = model.filmstrip,
               let first = strip.images.min(by: { $0.key < $1.key })?.value else { return nil }
@@ -3184,12 +3282,8 @@ struct ZoomEditorView: View {
                     .saturation(model.adjust.saturation)
             }
             .frame(maxHeight: .infinity)
-            // 多源（Phase B-1）：合成准备/重建期间的轻量状态提示（单源恒不显示）。
-            if model.isMultiSourceDocument, model.isPreparingPreview {
-                Text("正在准备预览…")
-                    .font(.caption)
-                    .foregroundStyle(OmiStyle.subtleText)
-            }
+            // 多源（Phase B-1）：准备/失败覆盖层（评审 round 1：未就绪状态显式可见）。
+            .overlay { previewPreparationOverlay }
             transportRow
         }
         .padding(10)

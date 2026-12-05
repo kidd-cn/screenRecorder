@@ -133,9 +133,17 @@ final class HelperSegmentStore {
     // MARK: 缓存键 / 落盘
 
     private static func cacheKey(for request: HelperSegmentRequest) -> String {
+        // 来源文件 size + mtime 入键（评审 round 1 Minor 3）：同路径换文件不复用陈旧片段。
+        let attributes = try? FileManager.default.attributesOfItem(
+            atPath: request.sourceURL.path)
+        let sourceSize = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        let sourceMTime = (attributes?[.modificationDate] as? Date)?
+            .timeIntervalSince1970 ?? 0
         let parts: [String] = [
             request.kind.rawValue,
             request.sourceURL.standardizedFileURL.path,
+            "\(sourceSize)",
+            String(format: "%.6f", sourceMTime),
             String(format: "%.9f", request.sourceStart),
             String(format: "%.9f", request.sourceEnd),
             String(format: "%.9f", request.speed),
@@ -184,11 +192,15 @@ final class HelperSegmentStore {
             let time = min(effectiveStart, endClamp)
             let image = try await generator.image(
                 at: CMTime(seconds: time, preferredTimescale: 600)).image
+            // 编码尺寸强制偶数（评审 round 1 Minor 2）：H.264 对奇数宽高编码失败，
+            // 取帧按偶数画布等比填充。
+            let width = max(2, image.width & ~1)
+            let height = max(2, image.height & ~1)
             try await writeVideo(
-                to: url, width: image.width, height: image.height,
+                to: url, width: width, height: height,
                 frameCount: frameCount, framesPerSecond: fps
             ) { _ in
-                try cgImagePixelBuffer(image)
+                try cgImagePixelBuffer(image, width: width, height: height)
             }
         case .reversed:
             // 首帧单独取一次（确定输出尺寸，避免逐帧重建 writer 设置）。
@@ -198,17 +210,22 @@ final class HelperSegmentStore {
                 outputTime: 0, framesPerSecond: fps)
             let firstImage = try await generator.image(
                 at: CMTime(seconds: firstSource, preferredTimescale: 600)).image
+            // 编码尺寸强制偶数（同定格路径）。
+            let width = max(2, firstImage.width & ~1)
+            let height = max(2, firstImage.height & ~1)
             try await writeVideo(
-                to: url, width: firstImage.width, height: firstImage.height,
+                to: url, width: width, height: height,
                 frameCount: frameCount, framesPerSecond: fps
             ) { index in
-                if index == 0 { return try cgImagePixelBuffer(firstImage) }
+                if index == 0 {
+                    return try cgImagePixelBuffer(firstImage, width: width, height: height)
+                }
                 let source = clampedSourceTime(
                     start: effectiveStart, end: effectiveEnd, speed: request.speed,
                     outputTime: Double(index) / fps, framesPerSecond: fps)
                 let image = try await generator.image(
                     at: CMTime(seconds: source, preferredTimescale: 600)).image
-                return try cgImagePixelBuffer(image)
+                return try cgImagePixelBuffer(image, width: width, height: height)
             }
         }
     }
@@ -292,8 +309,12 @@ final class HelperSegmentStore {
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private static func cgImagePixelBuffer(_ image: CGImage) throws -> CVPixelBuffer {
-        let width = image.width
-        let height = image.height
+        try cgImagePixelBuffer(image, width: image.width, height: image.height)
+    }
+
+    /// 取帧 → 目标尺寸像素缓冲（等比缩放居中；目标尺寸可强制偶数）。
+    private static func cgImagePixelBuffer(_ image: CGImage, width: Int,
+                                           height: Int) throws -> CVPixelBuffer {
         var buffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(
             kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &buffer)
@@ -302,8 +323,25 @@ final class HelperSegmentStore {
         }
         let ciImage = CIImage(cgImage: image)
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        ciContext.render(ciImage, to: buffer, bounds: bounds,
-                         colorSpace: CGColorSpaceCreateDeviceRGB())
+        let sourceRect = ciImage.extent
+        if sourceRect.width > 0, sourceRect.height > 0,
+           sourceRect.width != CGFloat(width) || sourceRect.height != CGFloat(height) {
+            let scale = min(CGFloat(width) / sourceRect.width,
+                            CGFloat(height) / sourceRect.height)
+            let scaledWidth = sourceRect.width * scale
+            let scaledHeight = sourceRect.height * scale
+            let transformed = ciImage.transformed(by: CGAffineTransform(
+                scaleX: scale, y: scale)).transformed(by: CGAffineTransform(
+                    translationX: (CGFloat(width) - scaledWidth) / 2,
+                    y: (CGFloat(height) - scaledHeight) / 2))
+            // 黑底合成（偶尺寸裁掉 1px 时边缘不得是未初始化内存）。
+            let canvas = CIImage(color: .black).cropped(to: bounds)
+            ciContext.render(transformed.composited(over: canvas), to: buffer,
+                             bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+        } else {
+            ciContext.render(ciImage, to: buffer, bounds: bounds,
+                             colorSpace: CGColorSpaceCreateDeviceRGB())
+        }
         return buffer
     }
 
@@ -353,30 +391,40 @@ enum MultiSourcePreviewComposition {
             return info
         }
 
-        /// 视频轨对齐到 `cursor`（scaleTimeRange 取整残差 > 1µs 时以空区间补齐，
-        /// 保证后续段按 placement 落位而不是累积漂移）。
-        func alignVideo(to cursor: TimeInterval) {
+        /// 视频轨对齐到 `cursor`：正缺口以空区间补齐；负缺口（scaleTimeRange 取整后轨末
+        /// 超出 placement）**记日志并按实际轨末继续插入**（评审 round 1 Minor 1：不允许
+        /// 静默漂移）。返回后续插入实际起点。
+        @discardableResult
+        func alignVideo(to cursor: TimeInterval) -> TimeInterval {
             let current = videoTrack.timeRange.duration.seconds
             let gap = cursor - current
-            guard gap > 1e-6 else { return }
-            videoTrack.insertEmptyTimeRange(
-                CMTimeRange(start: videoTrack.timeRange.duration,
-                            duration: CMTime(seconds: gap, preferredTimescale: 600)))
+            if gap > 1e-6 {
+                videoTrack.insertEmptyTimeRange(
+                    CMTimeRange(start: videoTrack.timeRange.duration,
+                                duration: CMTime(seconds: gap, preferredTimescale: 600)))
+                return cursor
+            }
+            if gap < -1e-6 {
+                NSLog("多源预览：视频轨实际轨末 %.6fs 超出 placement 落位 %.6fs，按实际轨末继续",
+                      current, cursor)
+            }
+            return max(cursor, current)
         }
 
         /// 视频轨追加一段（源轨 timeRange → 合成轨末尾，缩放至目标时长）。
+        /// 源区间按来源资产时长钳制（评审 round 1 Important 2：越界不得拖垮整条合成）；
         /// 插入点取**轨末尾**（append 语义，避免浮点落位早于末尾时发生 ripple 插入）。
         func insertVideo(of track: AVAssetTrack, sourceStart: TimeInterval,
-                         sourceEnd: TimeInterval, cursor: TimeInterval,
-                         targetDuration: TimeInterval) throws -> Bool {
+                         sourceEnd: TimeInterval, maxSourceEnd: TimeInterval,
+                         cursor: TimeInterval, targetDuration: TimeInterval) throws -> Bool {
             let start = max(0, sourceStart)
-            let end = sourceEnd > start ? sourceEnd : start
+            let requestedEnd = sourceEnd > start ? sourceEnd : start
+            let end = maxSourceEnd > 0 ? min(requestedEnd, maxSourceEnd) : requestedEnd
             let range = CMTimeRange(
                 start: CMTime(seconds: start, preferredTimescale: 600),
                 duration: CMTime(seconds: max(0, end - start), preferredTimescale: 600))
             guard range.duration.seconds > 0 else { return false }
-            alignVideo(to: cursor)
-            let insertionTime = videoTrack.timeRange.duration.seconds
+            let insertionTime = alignVideo(to: cursor)
             try videoTrack.insertTimeRange(
                 range, of: track,
                 at: CMTime(seconds: insertionTime, preferredTimescale: 600))
@@ -393,8 +441,7 @@ enum MultiSourcePreviewComposition {
             guard let track = try await asset.loadTracks(withMediaType: .video).first,
                   let helperDuration = try? await asset.load(.duration).seconds,
                   helperDuration.isFinite, helperDuration > 0 else { return false }
-            alignVideo(to: cursor)
-            let insertionTime = videoTrack.timeRange.duration.seconds
+            let insertionTime = alignVideo(to: cursor)
             try videoTrack.insertTimeRange(
                 CMTimeRange(start: .zero,
                             duration: CMTime(seconds: helperDuration, preferredTimescale: 600)),
@@ -512,10 +559,27 @@ enum MultiSourcePreviewComposition {
                     "来源不可达且黑场回退失败（sourceID=\(placement.sourceID ?? "主源")）")
             }
 
-            let inserted = try insertVideo(
-                of: sourceVideo, sourceStart: placement.sourceStart,
-                sourceEnd: placement.sourceEnd, cursor: cursor,
-                targetDuration: targetDuration)
+            // 视频插入：源区间按资产时长钳制；仍失败的段 per-segment 回滚 → 黑场占位
+            //（评审 round 1 Important 2：单段越界不得拖垮整条预览）。
+            let beforeInsert = videoTrack.timeRange.duration
+            var inserted = false
+            do {
+                inserted = try insertVideo(
+                    of: sourceVideo, sourceStart: placement.sourceStart,
+                    sourceEnd: placement.sourceEnd, maxSourceEnd: info.duration,
+                    cursor: cursor, targetDuration: targetDuration)
+            } catch {
+                // 防御性回滚（insertTimeRange 失败可能留下部分插入）。
+                let afterInsert = videoTrack.timeRange.duration
+                if CMTimeCompare(afterInsert, beforeInsert) > 0 {
+                    videoTrack.removeTimeRange(CMTimeRange(
+                        start: beforeInsert,
+                        duration: CMTimeSubtract(afterInsert, beforeInsert)))
+                }
+                NSLog("多源预览：视频段插入失败，回退黑场（sourceID=%@，%@）",
+                      placement.sourceID ?? "主源", String(describing: error))
+                inserted = false
+            }
             if videoSize == nil, let size = await Self.orientedSize(of: sourceVideo) {
                 videoSize = size // 合成轨尺寸由插入段自然尺寸决定（播放器 aspect-fit）
             }
@@ -575,6 +639,12 @@ enum MultiSourcePreviewComposition {
             expectedStart = cursor + targetDuration
         }
 
+        // 最终对齐自检（Minor 1：取整/轨末修正不得静默漂移超过 1ms）。
+        let actualDuration = videoTrack.timeRange.duration.seconds
+        if abs(actualDuration - document.outputDuration) > 1e-3 {
+            NSLog("多源预览：合成时长 %.6fs 与成品时长 %.6fs 偏差超过 1e-3s",
+                  actualDuration, document.outputDuration)
+        }
         return composition
     }
 
