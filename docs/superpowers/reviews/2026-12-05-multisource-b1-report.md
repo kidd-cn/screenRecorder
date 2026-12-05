@@ -2,7 +2,8 @@
 
 日期：2026-12-05
 分支：`feat/multisource-phase-b`
-基线：865 测试全绿（控制者独立复跑）；本期结束：**872 测试全绿**（+7 钉测）。
+基线：865 测试全绿（控制者独立复跑）；本期结束：**875 测试全绿**（+10 钉测；
+  含评审 round 1 的 3 条追加钉测）。
 
 ## 一、交付
 
@@ -65,9 +66,9 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild test \
   -derivedDataPath .build -destination 'platform=macOS'
 ```
 
-结果：**Executed 872 tests, with 0 failures**（865 基线 + 7 新增）。全量共跑 **2 次**
-（实现完成一次、评审自修 + hardening 后一次），均 872/872 绿；单源既有播放/模型
-钉测期望值零改动。
+结果：**Executed 875 tests, with 0 failures**（865 基线 + 10 新增）。全量共跑 **4 次**
+（实现完成 872×1、自修 hardening 后 872×1、评审 round 1 修复后 875×2），均全绿；
+单源既有播放/模型钉测期望值零改动。
 
 | brief 测试组 | 钉测 | 结果 |
 | --- | --- | --- |
@@ -119,3 +120,54 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild test \
 - 合成音频在变速段不做变调保持（见上）；预览为近似，导出为权威。
 - 未触碰导出（A 批）与素材库 UI（B-2）；测试只新增 `MultiSourceCompositionTests`。
 - composition 为进程内对象；辅助片段为临时缓存（不随草稿持久化，可随时重生成）。
+
+## 六、评审 round 1 修复（2026-12-05）
+
+### Important 1：首次合成未就绪/失败的静默死锁 → 显式状态 + 重试
+
+- 新增 `PreviewPreparationState { ready / preparing / failed(String) }`（模型
+  `@Published previewPreparation`）。首次构建（无播放器）即 `.preparing`；成功换人
+  `.ready`；首次失败**自动重试一次**，仍失败 → `.failed(原因)`；重建失败但旧播放器仍在
+  → 保持 `.ready`（旧预览可播）。
+- **未就绪不得假播放**：`beginPlayback` 在多源且 `previewCompositionPlayer == nil` 时
+  直接返回（`isPlaying` 保持 false）；`seek(to:)` 仍更新模型播放头与
+  `pendingCompositionSeek`（时间线/面板可用）。
+- UI：`PlayerPreview` 区覆盖层——`preparing` 显示「正在准备预览…」，`failed` 显示
+  「预览不可用：<原因>」+「重试」按钮（`retryPreviewBuild()` 强制立即重建）。
+- 钉测：`testFailedPreparationStateRetriesBlocksPlaybackButAllowsSeek`——注入恒失败
+  构造器 → 尝试 2 次（自动重试 1 次）→ `.failed`、无播放器、`isPlaying == false`、
+  `seek` 后 playhead 正确、不崩；恢复真实构造器并「重试」→ `.ready`、按保留播放头落位。
+
+### Important 2：普通片段视频越界 → 钳制 + per-segment 回退
+
+- `insertVideo` 新增 `maxSourceEnd`（来源资产时长），视频源区间对齐音轨侧既有钳制。
+- 插入仍失败（含部分插入）→ `removeTimeRange` 回滚到插入前轨末 → 该段黑场占位
+  （时长达标），其余段继续。
+- 钉测：`testBuildClampsOutOfRangeSourceAndKeepsFollowingPlacementsAligned`——主源
+  1s 资产配 `[0,2)` 段 → 钳制内容拉伸占满 2s；完全越界 `[5,6)` 段黑场占位；后续段
+  起点仍为 2/3/4s，总时长 4.5s（±1e-3）。
+
+### Minor 1：合成轨负缺口
+
+- `alignVideo(to:)` 返回后续实际插入起点：正缺口补空区间；负缺口（`scaleTimeRange`
+  取整后轨末超出 placement）**记日志并按实际轨末继续**；构建末尾自检合成时长与
+  `outputDuration` 偏差 >1e-3 时记日志（不静默漂移）。
+- 原 4 段时序钉测扩展：断言含变速段（0.5×）的段起点 `[0, 1, 3, 3.4]` 与轨末 4.0s
+  均在 1e-3 内。
+
+### Minor 2：辅助片段偶数尺寸
+
+- 定格/逆序写码尺寸 `& ~1`（与黑场路径一致），取帧经黑底等比合成到偶数画布。
+
+### Minor 3：缓存键含来源 size + mtime
+
+- `HelperSegmentStore` 缓存键加入来源文件 `size` 与 `mtime`（同路径换文件不复用陈旧
+  片段）；钉测 `testHelperCacheKeyInvalidatesWhenSourceMTimeChanges`：touch 源文件后
+  请求 → 新缓存文件、生成计数 +1。
+
+### 修复后测试 / 构建
+
+- **875/875 绿**（round 1 修复后全量 2 次）；单源零漂移硬约束保持。
+- 增量/clean build 均 **BUILD SUCCEEDED**；新增文件零编译警告，仅剩既有警告。
+- 记账不改：预览画布/旋转近似、变速合成音频音高变化（导出变调保持）、长倒放生成
+  耗时、池非空但无片段的文档判多源（B-2 产品行为）。
