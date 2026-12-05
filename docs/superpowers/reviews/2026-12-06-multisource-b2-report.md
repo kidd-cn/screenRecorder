@@ -2,7 +2,8 @@
 
 日期：2026-12-05
 分支：`feat/multisource-phase-b`
-基线：875 测试全绿（控制者独立复跑）；本期结束：**882 测试全绿**（+7 钉测）。
+基线：875 测试全绿（控制者独立复跑）；本期结束：**885 测试全绿**（+10 钉测；
+  含评审 round 1 的 3 条追加钉测）。
 
 ## 一、交付四条
 
@@ -66,7 +67,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild test \
   -derivedDataPath .build -destination 'platform=macOS'
 ```
 
-结果：**Executed 882 tests, with 0 failures (0 unexpected)**。全量共跑 **1 次**（最终态）；
+结果（施工完成时）：**Executed 882 tests, with 0 failures (0 unexpected)**。全量共跑 **1 次**；
 另 3 次定向跑（MultiSourceDocument/MultiSourceComposition/媒体池快照）用于施工期回归。
 既有钉测期望值零改动；改动文件零新增编译警告（基线既有警告不变）。
 
@@ -117,3 +118,23 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild test \
   由 UI 置灰/兜底提示。
 - 快照测试尝试直写仓库 docs 并同时挂 `XCTAttachment`（keepAlways）；沙盒下直写可能被拒，
   本次通过 `xcrun xcresulttool export attachments` 取出后落到 docs。
+
+## 七、评审 round 1 修复（2026-12-05，提交 `de8b836`）
+
+- **Important 1（主源可找回）**：采纳方案②——主源卡片文案改为「打开编辑器时的录屏 ·
+  不可从媒体池移除」（不再断言在轨），新增 `insertMainSourceToTimeline()` /
+  `isMainSourceInTimeline`：主素材片段被删光后点「插入末尾」以 `sourceID: nil` 重新插入
+  （已在轨时按钮置灰 + 兜底提示「主素材已在时间线中」）。钉测
+  `testInsertMainSourceToTimelineRestoresDeletedMainClip`。
+- **Important 2（异步插入去重）**：新增 `@Published insertingSourceIDs: Set<String>`；
+  异步解析期该卡「插入末尾」置灰 + 小进度圈，重复点击直接忽略（不再起第二个 Task、
+  不产生「已整段插入」误导提示）；完成后集合清空。钉测
+  `testConcurrentInsertWhileResolvingOnlyAppendsOnce`（连点两次 → 只 1 个片段、无错误）。
+- **Minor（坏书签不再永久转圈）**：新增 `unavailableSourceIDs: Set<String>`；书签解析
+  失败写入该集合，卡片显示「素材不可用（书签解析失败）」+ 警告图标，插入置灰、删除入口
+  保留。钉测 `testUnresolvableBookmarkMarksSourceUnavailable`。
+- 快照 `2026-12-06-media-pool.png` 已重出：主源卡片含置灰「插入末尾」按钮、新文案；
+  其余卡片按钮态不变。
+- 验证：定向 37 测试全绿；全量 **Executed 885 tests, with 0 failures**（1 次全量；
+  882 基线 + 3 追加），改动文件零新增编译警告，既有钉测期望值未改。
+
