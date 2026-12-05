@@ -123,7 +123,10 @@ enum PixelStats {
 /// Task 16 时间线快照夹具：逐帧灰度递增的影片。共享 `EditorMovieFixture` 的帧是纯黑，
 /// 看不出倒放段是否镜像帧序——本夹具让时间越靠后的帧越亮，倒放块应呈现「左亮右暗」。
 enum ColorRampMovieFixture {
-    static func makeMovie(at url: URL, seconds: TimeInterval = 4) async throws {
+    /// 亮度从 `startLevel` 线性递增到 `endLevel`（默认 30…230——原倒放对照口径不变；
+    /// Phase B-2 素材卡快照可调高起点让首帧缩略图可见）。
+    static func makeMovie(at url: URL, seconds: TimeInterval = 4,
+                          startLevel: Int32 = 30, endLevel: Int32 = 230) async throws {
         let writer = try AVAssetWriter(url: url, fileType: .mp4)
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -155,8 +158,9 @@ enum ColorRampMovieFixture {
             if let base = CVPixelBufferGetBaseAddress(buffer) {
                 let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
                 let height = CVPixelBufferGetHeight(buffer)
-                // 亮度 30…230 线性递增（BW 全通道同值 → 灰度）。
-                let level = Int32(30 + 200 * Double(frame) / Double(max(frameCount - 1, 1)))
+                // 亮度 start…end 线性递增（BW 全通道同值 → 灰度）。
+                let level = Int32(Double(startLevel)
+                    + Double(endLevel - startLevel) * Double(frame) / Double(max(frameCount - 1, 1)))
                 for row in 0..<height {
                     memset(base.advanced(by: row * bytesPerRow), level, bytesPerRow)
                 }
@@ -1116,6 +1120,84 @@ final class EditorSnapshotTests: XCTestCase {
             if let match = firstSubview(of: type, in: sub) { return match }
         }
         return nil
+    }
+
+    /// Phase B-2 素材库快照：主源固定首卡 + 导入两张池来源（一张已插入 → 插入/删除
+    /// 置灰，一张未插入 → 两按钮可用），快照导出到 `docs/.../2026-12-06-media-pool.png`。
+    @MainActor
+    func testMediaPoolSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MediaPoolSnapshot-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源录屏.mp4")
+        let poolAURL = directory.appendingPathComponent("片头素材.mp4")
+        let poolBURL = directory.appendingPathComponent("片尾素材.mp4")
+        try await ColorRampMovieFixture.makeMovie(
+            at: mainURL, seconds: 4, startLevel: 120, endLevel: 220)
+        try await ColorRampMovieFixture.makeMovie(
+            at: poolAURL, seconds: 2, startLevel: 170, endLevel: 230)
+        try await ColorRampMovieFixture.makeMovie(
+            at: poolBURL, seconds: 3, startLevel: 70, endLevel: 220)
+
+        let item = RecordingFileMetadata(
+            id: mainURL, url: mainURL, name: mainURL.lastPathComponent,
+            sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        // 主源卡片缩略图取 filmstrip 首帧：渲染前等到位（同 editor-smoke 口径）。
+        model.loadFilmstrip()
+        let filmstripDeadline = Date().addingTimeInterval(5)
+        while model.filmstrip == nil, Date() < filmstripDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertNotNil(model.filmstrip, "主源 filmstrip 应就绪（主源卡片缩略图）")
+
+        // 预览解析直连夹具 URL（不依赖沙盒书签解析，快照只关心素材页）。
+        model.previewRebuildDebounceForTesting = 0.01
+        let poolAResult = await model.importVideoSource(from: poolAURL)
+        let poolBResult = await model.importVideoSource(from: poolBURL)
+        let poolAID = try XCTUnwrap(poolAResult)
+        let poolBID = try XCTUnwrap(poolBResult)
+        XCTAssertNotNil(model.mediaSourceInfos[poolAID]?.thumbnail, "池 A 缩略图已生成")
+        XCTAssertNotNil(model.mediaSourceInfos[poolBID]?.thumbnail, "池 B 缩略图已生成")
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: [poolAID: poolAURL, poolBID: poolBURL]), {})
+        }
+        // 插入池 A → 其卡片「插入末尾/删除」置灰；池 B 保持可用（快照对比按钮态）。
+        model.insertSourceToTimeline(id: poolAID)
+        XCTAssertTrue(model.isSourceInserted(id: poolAID))
+        XCTAssertFalse(model.isSourceInserted(id: poolBID))
+        await model.awaitPreviewBuildForTesting()
+
+        let png = try EditorSnapshot.render(model: model, viewModel: vm)
+        // 尽力直写仓库 docs（测试宿主沙盒通常拒绝；可靠取图走 xcresult 附件，见下）。
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let docsURL = repoRoot
+            .appendingPathComponent("docs/superpowers/reviews/2026-12-06-media-pool.png")
+        try? FileManager.default.createDirectory(
+            at: docsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? png.write(to: docsURL)
+        print("MEDIA_POOL_SNAPSHOT_PNG=\(docsURL.path) bytes=\(png.count)")
+
+        let attachment = XCTAttachment(
+            uniformTypeIdentifier: "public.png", name: "media-pool.png", payload: png)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        // 不是一片空白：整图与左侧素材栏各自要有内容（卡片/文字/缩略图）。
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
+        XCTAssertGreaterThan(PixelStats.summarize(rep).distinctColors, 40,
+                             "整窗快照应有内容")
+        let leftWidth = max(Int(Double(rep.pixelsWide) * 0.2), 1)
+        let leftRegion = CGRect(x: 0, y: 0, width: leftWidth, height: rep.pixelsHigh)
+        XCTAssertGreaterThan(PixelStats.summarize(rep, region: leftRegion).distinctColors, 15,
+                             "左侧素材栏应有卡片内容")
+        model.prepareForClose()
     }
 
     /// 从 `view` 沿 superview 链向上走到 `root`（含）。`root` 不在链上时走到尽头。

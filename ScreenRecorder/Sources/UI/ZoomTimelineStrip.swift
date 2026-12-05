@@ -661,6 +661,11 @@ final class ZoomTimelineCanvas: NSView {
         // 无需另建序列。两者都叠「定格」/「倒放」caption；窄块按块矩形裁切，不溢出。
         drawSynthesizedClipOverlays(model: model, scale: scale, offset: offset)
 
+        // 池来源片段名称条（Phase B-2 时间线来源区分）：主源片段不另标（片头标签已示
+        // 主源文件名），非 nil `sourceID` 的片段在块内左上叠「来源文件名 + 时长」，
+        // 窄块放不下则省略（裁进块矩形，不溢出）。
+        drawPoolSourceClipLabels(model: model, scale: scale, offset: offset)
+
         // 片段流：接缝竖线（白 1pt）+ 选中 clip 高亮（蓝 1pt 描边）；缩略图/波形经
         // 成品→源映射逐列查采样。接缝位置数组供命中热区。
         var seamPositions: [CGFloat] = []
@@ -913,6 +918,38 @@ final class ZoomTimelineCanvas: NSView {
             let caption = clip.frozenDuration != nil ? "定格" : "倒放"
             let badge = clip.frozenDuration.map { String(format: "%.1fs", $0) }
             drawSynthesisLabels(caption: caption, badge: badge, font: captionFont, in: rect)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    /// 池来源片段名称条（Phase B-2）：普通池来源块左上叠「来源文件名 + 时长」；
+    /// 定格/倒放块已有「定格/倒放」caption，不叠加（避免文案重叠），其来源仍可由
+    /// 素材页辨认。块窄到放不下时省略；绘制裁进块矩形。
+    private func drawPoolSourceClipLabels(model: ZoomEditorModel, scale: CGFloat,
+                                          offset: TimeInterval) {
+        let bandTop = bounds.height - ZoomTimelineGeometry.rulerHeight
+        let bandBottom = ZoomTimelineGeometry.audioLaneHeight
+        guard bandTop > bandBottom, scale > 0 else { return }
+        let font = NSFont.systemFont(ofSize: 9, weight: .medium)
+        var cursor: TimeInterval = 0
+        for clip in model.clips {
+            let start = cursor
+            cursor += clip.displayDuration
+            guard clip.sourceID != nil, clip.frozenDuration == nil, !clip.reversed,
+                  let label = model.poolSourceLabel(for: clip) else { continue }
+            let x0 = ZoomTimelineGeometry.timeToX(start, pxPerSec: scale, offset: offset)
+            let x1 = ZoomTimelineGeometry.timeToX(cursor, pxPerSec: scale, offset: offset)
+            let rect = CGRect(x: x0, y: bandBottom,
+                              width: max(x1 - x0, ZoomTimelineGeometry.minimumBlockWidth),
+                              height: bandTop - bandBottom)
+            guard rect.maxX > 0, rect.minX < bounds.width else { continue } // 可视外不画
+            let size = synthesisTagSize(label, font: font)
+            guard rect.width >= size.width + 6 else { continue } // 放不下 → 省略
+
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: rect).addClip()
+            drawSynthesisTag(label, font: font,
+                             at: CGPoint(x: rect.minX + 3, y: rect.maxY - size.height - 3))
             NSGraphicsContext.restoreGraphicsState()
         }
     }
