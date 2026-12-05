@@ -358,6 +358,9 @@ final class ZoomEditorModel: ObservableObject {
     /// 片段流（剪辑 v2 剪映同构：时间线即成品轨，波纹删除/接缝/变速作用于此）——
     /// 唯一写入口是 `applyClipEdit` 统一闸。
     @Published private(set) var clips: [EditClip] = []
+    /// 媒体池（多源拼接 Phase A-1：片段经 `EditClip.sourceID` 认领；空 = 单源旧文档）。
+    /// 七处携带面之一（见 `clipsDocument` 警示）：漏带 = 无关编辑抹空池。
+    @Published private(set) var mediaSources: [EditMediaSource] = []
     /// 原声音量（0…1；批次 4b 音轨）。
     /// 预览同步（Task 18b）：一切写路径（滑杆/装载/撤销重做/编辑闸回填）经 didSet 统一
     /// 接到播放器——0% = 消除原声，预览与导出一致；合成窗内播放器本就暂停，改音量不影响。
@@ -568,6 +571,7 @@ final class ZoomEditorModel: ObservableObject {
         adjust = document.adjust
         blendMode = document.blendMode
         voiceover = document.voiceover
+        mediaSources = document.mediaSources
         // init 直赋不触发 didSet：草稿装载的播放器音量在此显式同步（Task 18b）。
         player.volume = Float(sourceVolume)
         mountTimeObserver()
@@ -601,6 +605,7 @@ final class ZoomEditorModel: ObservableObject {
             adjust = document.adjust
             blendMode = document.blendMode
             voiceover = document.voiceover
+            mediaSources = document.mediaSources
             clampTimelineOffset()
             saveDocument()
         }
@@ -725,7 +730,8 @@ final class ZoomEditorModel: ObservableObject {
                      sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
                      keyframes: keyframes, transitions: transitions,
                      transform: transform, adjust: adjust,
-                     blendMode: blendMode, voiceover: Self.clampedVoiceover(voiceover))
+                     blendMode: blendMode, voiceover: Self.clampedVoiceover(voiceover),
+                     mediaSources: mediaSources)
     }
 
     // MARK: 分段编辑（唯一写入口：全部经 ZoomEditorLogic.applyEdit 统一闸）
@@ -1761,6 +1767,7 @@ final class ZoomEditorModel: ObservableObject {
         adjust = validated.adjust
         blendMode = validated.blendMode
         voiceover = validated.voiceover
+        mediaSources = validated.mediaSources
         commitDraftSave()
     }
 
@@ -1787,7 +1794,8 @@ final class ZoomEditorModel: ObservableObject {
         EditDocument(clips: clips, zoomSegments: segments,
                      sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
                      keyframes: keyframes, transitions: transitions, transform: transform,
-                     adjust: adjust, blendMode: blendMode, voiceover: voiceover)
+                     adjust: adjust, blendMode: blendMode, voiceover: voiceover,
+                     mediaSources: mediaSources)
     }
 
     private func applyDocument(_ document: EditDocument) {
@@ -1801,6 +1809,7 @@ final class ZoomEditorModel: ObservableObject {
         adjust = document.adjust
         blendMode = document.blendMode
         voiceover = document.voiceover
+        mediaSources = document.mediaSources
         clampTimelineOffset()
         selectedClipIndex = nil
         selectedIndex = nil
@@ -1911,6 +1920,7 @@ final class ZoomEditorModel: ObservableObject {
         adjust = validated.adjust
         blendMode = validated.blendMode
         voiceover = validated.voiceover
+        mediaSources = validated.mediaSources
         clampTimelineOffset() // 时长可能变短（波纹删除）——平移不得越界
         clampSelections() // 过期选中下标置 nil（防 SwiftUI Binding 越界）
         commitDraftSave()

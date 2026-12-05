@@ -14,14 +14,19 @@ struct EditClip: Codable, Equatable {
     var frozenDuration: TimeInterval?
     /// 倒放（源区间镜像播放：输出起点 ↔ sourceEnd；音频静音）。
     var reversed: Bool
+    /// 来源引用（多源拼接 Phase A-1）：nil = **隐式主源**（打开编辑器的那条录屏），
+    /// 非 nil = `EditDocument.mediaSources` 池中条目 id。旧草稿无此键 → nil（零迁移）。
+    var sourceID: String?
 
     init(sourceStart: TimeInterval, sourceEnd: TimeInterval, speed: Double = 1,
-         frozenDuration: TimeInterval? = nil, reversed: Bool = false) {
+         frozenDuration: TimeInterval? = nil, reversed: Bool = false,
+         sourceID: String? = nil) {
         self.sourceStart = sourceStart
         self.sourceEnd = sourceEnd
         self.speed = speed
         self.frozenDuration = frozenDuration
         self.reversed = reversed
+        self.sourceID = sourceID
     }
 
     /// 显示时长（成品轨上的秒数；定格段 = frozenDuration）。
@@ -32,7 +37,7 @@ struct EditClip: Codable, Equatable {
 /// synthesized 对非可选 reversed 遇缺键直接抛 keyNotFound）。
 extension EditClip {
     enum CodingKeys: String, CodingKey {
-        case sourceStart, sourceEnd, speed, frozenDuration, reversed
+        case sourceStart, sourceEnd, speed, frozenDuration, reversed, sourceID
     }
 
     init(from decoder: Decoder) throws {
@@ -42,6 +47,7 @@ extension EditClip {
         speed = try container.decodeIfPresent(Double.self, forKey: .speed) ?? 1
         frozenDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .frozenDuration)
         reversed = try container.decodeIfPresent(Bool.self, forKey: .reversed) ?? false
+        sourceID = try container.decodeIfPresent(String.self, forKey: .sourceID)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -51,7 +57,20 @@ extension EditClip {
         try container.encode(speed, forKey: .speed)
         try container.encodeIfPresent(frozenDuration, forKey: .frozenDuration)
         try container.encode(reversed, forKey: .reversed)
+        try container.encodeIfPresent(sourceID, forKey: .sourceID)
     }
+}
+
+/// 素材池条目（多源拼接 Phase A-1）：导入的本地视频（security-scoped bookmark 锚定，
+/// 与配乐 `EditMusicTrack` 同模式）。池条目被片段引用（`EditClip.sourceID`）期间不可移除；
+/// 主源（`sourceID == nil`）永不进池、永远可用。
+struct EditMediaSource: Codable, Equatable {
+    /// 稳定标识（UUID 字符串；片段通过它认领来源）。
+    var id: String
+    /// 用户选定文件的 security-scoped bookmark（沙盒访问凭证）。
+    var bookmark: Data
+    /// 展示名（文件名）。
+    var name: String
 }
 
 /// 配乐轨（剪辑 v2 批次 4b）：导入的本地音频文件（security-scoped bookmark 锚定）+
@@ -379,15 +398,41 @@ struct EditKeyframe: Codable, Equatable {
     }
 }
 
+/// 一个片段在合成时间线上的落位（多源拼接 Phase A-1：供 A-2 构造 AVMutableComposition
+/// 的**时序计划**；纯数据、无 AVFoundation 依赖）。成品时间 = 合成时间（单一真源）。
+struct CompositionPlacement: Equatable {
+    /// 片段在 `EditDocument.clips` 中的下标（作者顺序）。
+    let clipIndex: Int
+    /// 来源引用（nil = 隐式主源）。
+    let sourceID: String?
+    /// 合成时间轴起点（秒；Σ 前面片段的显示时长）。
+    let outputStart: TimeInterval
+    /// 合成时间轴占长（秒；== 片段 `displayDuration`；定格段 = frozenDuration）。
+    let outputDuration: TimeInterval
+    /// 源入点（源时间轴秒）。
+    let sourceStart: TimeInterval
+    /// 源出点（源时间轴秒；定格段 == sourceStart）。
+    let sourceEnd: TimeInterval
+    /// 播放速度（合成插入时按 `scaleTimeRange` 重定时间戳）。
+    let speed: Double
+    /// 定格段（A-2 以离线静帧辅助片段插入）。
+    let isFrozen: Bool
+    /// 倒放段（A-2 以离线逆序辅助片段插入）。
+    let isReversed: Bool
+}
+
 /// 剪辑文档（剪辑 v2 片段流 EDL，2026-11-21 剪映对齐批次 4a；4b 增原声/配乐音轨字段；4c-2 增音量关键帧）：
 /// 源成片 + 有序片段 + 缩放段（zoom 段恒定义在**源时间轴**——渲染逐源帧查找不变）。
 /// **坐标系钉定**：
 /// 时间线 UI 与播放头都在**成品时间轴**；源↔成品双向映射（含速度折算）是唯一真源
 ///（`sourceTime(forOutputTime:)` / `outputTime(forSourceTime:)`）。草稿落
 /// `<成片>.zoomdraft.json`（v1 剪除段草稿加载时自动迁移为 clips）。
+/// 多源拼接 Phase A-1：媒体池 `mediaSources` + 片段 `sourceID`（nil = 隐式主源）。
 struct EditDocument: Codable, Equatable {
     /// 有序片段（validate 后：保留作者顺序、无重叠、源长 ≥ 最短约束、速度合法）。
     var clips: [EditClip]
+    /// 媒体池（多源拼接 Phase A-1）：片段经 `sourceID` 认领池中来源；空 = 单源旧文档。
+    var mediaSources: [EditMediaSource]
     /// 缩放段（源时间轴；validate 同 ZoomSegment）。
     var zoomSegments: [ZoomSegment]
     /// 原声（源成片自带音轨）音量 0…1（1 = 原样；批次 4b）。
@@ -412,14 +457,15 @@ struct EditDocument: Codable, Equatable {
     /// 手写 Codable（旧版草稿缺字段 → 默认值 decodeIfPresent）。
     enum CodingKeys: String, CodingKey {
         case clips, zoomSegments, sourceVolume, backgroundMusic, keyframes, transitions,
-             transform, adjust, blendMode, voiceover
+             transform, adjust, blendMode, voiceover, mediaSources
     }
 
     init(clips: [EditClip], zoomSegments: [ZoomSegment],
          sourceVolume: Double = 1, backgroundMusic: EditMusicTrack? = nil,
          keyframes: [EditKeyframe] = [], transitions: [Int: EditTransition] = [:],
          transform: EditTransform = .identity, adjust: EditAdjust = .identity,
-         blendMode: EditBlendMode = .normal, voiceover: EditVoiceover? = nil) {
+         blendMode: EditBlendMode = .normal, voiceover: EditVoiceover? = nil,
+         mediaSources: [EditMediaSource] = []) {
         self.clips = clips
         self.zoomSegments = zoomSegments
         self.sourceVolume = sourceVolume
@@ -430,11 +476,14 @@ struct EditDocument: Codable, Equatable {
         self.adjust = adjust.validated
         self.blendMode = blendMode
         self.voiceover = voiceover
+        self.mediaSources = mediaSources
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         clips = try container.decodeIfPresent([EditClip].self, forKey: .clips) ?? []
+        mediaSources = try container.decodeIfPresent(
+            [EditMediaSource].self, forKey: .mediaSources) ?? []
         zoomSegments = try container.decodeIfPresent([ZoomSegment].self, forKey: .zoomSegments) ?? []
         sourceVolume = try container.decodeIfPresent(Double.self, forKey: .sourceVolume) ?? 1
         backgroundMusic = try container.decodeIfPresent(EditMusicTrack.self, forKey: .backgroundMusic)
@@ -459,6 +508,7 @@ struct EditDocument: Codable, Equatable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(clips, forKey: .clips)
+        try container.encode(mediaSources, forKey: .mediaSources)
         try container.encode(zoomSegments, forKey: .zoomSegments)
         try container.encode(sourceVolume, forKey: .sourceVolume)
         try container.encodeIfPresent(backgroundMusic, forKey: .backgroundMusic)
@@ -489,9 +539,15 @@ struct EditDocument: Codable, Equatable {
     /// 是 [sourceStart, 切点)，排序即对调，画面在接缝处跳变；Task 10a）；zoom 段过既有闸。
     /// 定格段豁免源长下限闸（源区间退化），改验 frozenDuration 有限 ≥ 最短约束
     ///（否则整段丢弃）、强制 speed = 1；倒放段源长闸照旧。
+    /// 多源（Phase A-1）：**引用悬空 sourceID 的片段先丢弃**（mediaSources 中无该 id；
+    /// 主源 nil 永不悬空），再做源长/重叠/转场过滤；重叠仅在**同一来源**内判定
+    ///（不同来源各自从源 0 起，源区间重叠是正常的——跨源拼接的核心前提）。
     static func validate(_ document: EditDocument) -> EditDocument {
+        let poolIDs = Set(document.mediaSources.map(\.id))
         var clips: [EditClip] = []
         for var clip in document.clips {
+            // 悬空引用先丢（先于源长/重叠/转场闸）：池中不存在该 id = 素材已不可达。
+            if let sourceID = clip.sourceID, !poolIDs.contains(sourceID) { continue }
             guard clip.sourceStart.isFinite, clip.sourceEnd.isFinite, clip.speed.isFinite else { continue }
             clip.sourceStart = max(0, clip.sourceStart)
             if let frozen = clip.frozenDuration {
@@ -502,12 +558,15 @@ struct EditDocument: Codable, Equatable {
                 clip.speed = min(max(clip.speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
                 guard clip.sourceEnd - clip.sourceStart >= Self.minimumClipSourceDuration else { continue }
             }
-            // 重叠保留先者：与**任一**已保留片段的源区间相交即丢弃（保序后已保留片段不再
-            // 按源时间单调，不能只看上一个）。零长区间（frozen 的 [s, s]）只与「仅相接」的
-            // 区间不重叠（对 [a, s) / [s, b) 恒假）；落在已保留片段**内部**的零长区间仍判
-            // 重叠丢弃（对 [a, b)、a < s < b 为真）——定格段须排在相邻片段之外，无需特判。
+            // 重叠保留先者：与**任一**同来源已保留片段的源区间相交即丢弃（保序后已保留
+            // 片段不再按源时间单调，不能只看上一个）。不同来源不互相判重叠（多源 Phase A-1：
+            // 各源从 0 起，跨源源区间重叠是常态）。零长区间（frozen 的 [s, s]）只与「仅相接」
+            // 的区间不重叠（对 [a, s) / [s, b) 恒假）；落在同来源已保留片段**内部**的零长
+            // 区间仍判重叠丢弃（对 [a, b)、a < s < b 为真）——定格段须排在相邻片段之外，
+            // 无需特判。
             let overlapsKept = clips.contains { kept in
-                clip.sourceStart < kept.sourceEnd && kept.sourceStart < clip.sourceEnd
+                kept.sourceID == clip.sourceID
+                    && clip.sourceStart < kept.sourceEnd && kept.sourceStart < clip.sourceEnd
             }
             if overlapsKept { continue }
             clips.append(clip)
@@ -526,7 +585,8 @@ struct EditDocument: Codable, Equatable {
                             sourceVolume: document.sourceVolume, backgroundMusic: document.backgroundMusic,
                             keyframes: document.keyframes, transitions: transitions,
                             transform: document.transform.validated, adjust: document.adjust.validated,
-                            blendMode: document.blendMode, voiceover: document.voiceover)
+                            blendMode: document.blendMode, voiceover: document.voiceover,
+                            mediaSources: document.mediaSources)
     }
 
     /// 接缝 seam 是否与定格/倒放段相邻（seam 左侧 clips[seam−1] 或右侧 clips[seam] 任一为
@@ -538,6 +598,80 @@ struct EditDocument: Codable, Equatable {
             return clips[index].frozenDuration != nil || clips[index].reversed
         }
         return isSynthesized(seam - 1) || isSynthesized(seam)
+    }
+
+    // MARK: 多源拼接（Phase A-1：媒体池 + 文档级纯函数；A-2 渲染消费）
+
+    /// 合成时间线时序计划（纯函数，无 AVFoundation）：按 clips **作者顺序**逐段累加
+    /// `displayDuration` 求合成落位；与 `outputDuration` 同一真源，故末段终点恒等于
+    /// `outputDuration`。定格段 `isFrozen = true`、占长 = frozenDuration；倒放段
+    /// `isReversed = true`；变速段携带 `speed`（A-2 以 `scaleTimeRange` 重定时间戳）。
+    static func compositionPlacements(_ document: EditDocument) -> [CompositionPlacement] {
+        var placements: [CompositionPlacement] = []
+        var outputCursor: TimeInterval = 0
+        for (index, clip) in document.clips.enumerated() {
+            let duration = clip.displayDuration
+            placements.append(CompositionPlacement(
+                clipIndex: index,
+                sourceID: clip.sourceID,
+                outputStart: outputCursor,
+                outputDuration: duration,
+                sourceStart: clip.sourceStart,
+                sourceEnd: clip.sourceEnd,
+                speed: clip.speed,
+                isFrozen: clip.frozenDuration != nil,
+                isReversed: clip.reversed))
+            outputCursor += duration
+        }
+        return placements
+    }
+
+    /// 时间线末尾追加一个普通片段（设计决定 3：**只追加末尾**，不移动既有帧与接缝）。
+    /// 源入出点钳 ≥ 0；源长 < `minimumClipSourceDuration` → 原文档；非 nil `sourceID`
+    /// 须已在媒体池中（防悬空）→ 否则原文档。新片段过 `validate` 收口；末尾追加不触碰
+    /// 既有关键帧与转场，原样透传。纯函数（返回新文档，不改入参）。
+    func appendingClip(sourceID: String?, sourceStart: TimeInterval, sourceEnd: TimeInterval,
+                       speed: Double = 1) -> EditDocument {
+        guard sourceStart.isFinite, sourceEnd.isFinite, speed.isFinite else { return self }
+        if let sourceID, !mediaSources.contains(where: { $0.id == sourceID }) { return self }
+        let start = max(0, sourceStart)
+        let end = max(0, sourceEnd)
+        guard end - start >= Self.minimumClipSourceDuration else { return self }
+        var newClips = clips
+        newClips.append(EditClip(sourceStart: start, sourceEnd: end, speed: speed,
+                                 sourceID: sourceID))
+        return EditDocument.validate(EditDocument(
+            clips: newClips, zoomSegments: zoomSegments,
+            sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
+            keyframes: keyframes, transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+    }
+
+    /// 媒体池追加条目（同 id 已存在 → 原文档；不覆盖既有条目的 bookmark/name）。
+    /// 纯函数（返回新文档，不改入参）。
+    func addingMediaSource(_ source: EditMediaSource) -> EditDocument {
+        guard !mediaSources.contains(where: { $0.id == source.id }) else { return self }
+        var document = self
+        document.mediaSources.append(source)
+        return document
+    }
+
+    /// 媒体池移除条目：**仍被任何片段引用 → 拒绝**（原文档；避免悬空引用）。纯函数。
+    func removingMediaSource(id: String) -> EditDocument {
+        guard !isSourceInUse(id: id) else { return self }
+        var document = self
+        document.mediaSources.removeAll { $0.id == id }
+        return document
+    }
+
+    /// 媒体池条目是否被任何片段引用（池 UI 用；纯函数）。
+    func isSourceInUse(id: String) -> Bool {
+        clips.contains { $0.sourceID == id }
+    }
+
+    /// 引用某池条目的片段数（池 UI 用；纯函数）。主源（nil）不在此列。
+    func clipsReferencing(sourceID: String) -> Int {
+        clips.reduce(0) { $0 + ($1.sourceID == sourceID ? 1 : 0) }
     }
 
     // MARK: 源↔成品双向映射（折叠真源——渲染 PTS、预览 seek、UI 铺排共用）
@@ -753,7 +887,7 @@ struct EditDocument: Codable, Equatable {
             clips: result, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover))
+            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
         // 定格段帧的成品时间波纹：窗内删除、右侧按**实际**缩短量左移（C）；被丢弃的定格
         // 残段窗内帧一并丢弃（round 4）。删除窗半开 [lo, hi)：恰在 hi 的帧保留并平移
         //（曾 `t > hi` 误丢——hi 是删除后仍可见的第一帧）。
@@ -918,7 +1052,7 @@ struct EditDocument: Codable, Equatable {
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transitions: reindexed, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover))
+            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
         // 定格段帧：插入点右侧按实际新增时长右移（插入被 validate 丢弃时实际增量为 0）。
         let actualGrowth = document.outputDuration - outputDuration
         document.keyframes = Self.reanchoredKeyframes(
@@ -959,7 +1093,7 @@ struct EditDocument: Codable, Equatable {
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transitions: transitions, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover))
+            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
         let sortedWindows = windows.sorted { $0.lower > $1.lower }
         // clip 右侧（含右侧定格帧）按**实际**时长变化平移（round 4）：加长片段（负裁剪被
         // 钳 0 → 无窗）与整段被 validate 丢弃（残段 < 最短约束）两种边界下窗总长 ≠ 实际
@@ -1018,7 +1152,7 @@ struct EditDocument: Codable, Equatable {
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: keyframes, transitions: reindexed, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover))
+            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
     }
 
     /// 播放头处定格（剪映「定格」）：在成品时间 t 冻结该处源画面 `duration` 秒，波纹插入成品轴
@@ -1103,7 +1237,7 @@ struct EditDocument: Codable, Equatable {
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: Self.shiftedKeyframes(clamped, after: oldEnd, by: new - old),
             transitions: transitions, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover))
+            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
     }
 
     /// 倒放开关（剪映「倒放」）：翻转第 index 个片段的 reversed；下标越界 / 定格段 → 原文档。
@@ -1116,7 +1250,7 @@ struct EditDocument: Codable, Equatable {
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: keyframes, transitions: transitions, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover))
+            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
     }
 
     /// 导出片段子文档（Task 10c 消费）：clips = [该片段]（**源区间不变**）；关键帧取该片段输出
@@ -1139,7 +1273,7 @@ struct EditDocument: Codable, Equatable {
             clips: [clips[index]], zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: reanchored, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover))
+            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
     }
 
     /// 成品时间的转场状态（纯函数）：命中窗口 → (kind, progress 0…1)；否则 nil。
@@ -1226,7 +1360,7 @@ struct EditDocument: Codable, Equatable {
                                                           sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
                                                           keyframes: [], transitions: transitions,
                                                           transform: transform, adjust: adjust,
-                                                          blendMode: blendMode, voiceover: voiceover))
+                                                          blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
         let delta = document.outputDuration - outputDuration
         document.keyframes = Self.reanchoredKeyframes(
             keyframes, from: self, to: document,

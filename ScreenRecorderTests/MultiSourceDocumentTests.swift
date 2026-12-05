@@ -1,0 +1,297 @@
+import AVFoundation
+import XCTest
+
+@testable import Hummingbird
+
+/// 多源拼接 · Phase A-1 模型层钉测（2026-12-05）：
+/// 媒体池（`EditMediaSource`）+ 片段来源引用（`EditClip.sourceID`）+ 草稿 v6 兼容、
+/// 悬空引用 drop、文档级拼接纯函数、合成时序计划 `compositionPlacements`、七处携带面。
+final class MultiSourceDocumentTests: XCTestCase {
+    // MARK: 1. 旧草稿 decode + 新草稿 roundtrip
+
+    /// 旧草稿（v1–v5，无 mediaSources / sourceID 键）decode 不失败：媒体池为空、
+    /// 片段来源引用 nil（隐式主源），既有字段原样；编码后再解码往返一致。
+    func testLegacyDraftWithoutMultiSourceKeysDecodesWithDefaults() throws {
+        let legacyJSON = """
+        {"clips":[{"sourceStart":0,"sourceEnd":5,"speed":1,"frozenDuration":0.5,"reversed":true}],
+        "zoomSegments":[],"sourceVolume":0.5,
+        "keyframes":[{"outputTime":1.0,"volume":0.5,"scale":2.0}]}
+        """
+        let decoded = try JSONDecoder().decode(EditDocument.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decoded.mediaSources.isEmpty, "缺 mediaSources 键 → 空池")
+        XCTAssertNil(decoded.clips.first?.sourceID, "缺 sourceID 键 → nil（隐式主源）")
+        XCTAssertEqual(decoded.sourceVolume, 0.5, accuracy: 1e-9, "既有字段不受影响")
+        XCTAssertEqual(decoded.clips.first?.frozenDuration ?? 0, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(decoded.clips.first?.reversed, true)
+        XCTAssertEqual(decoded.keyframes.first?.scale ?? 0, 2, accuracy: 1e-9)
+
+        let roundtripped = try JSONDecoder().decode(
+            EditDocument.self, from: JSONEncoder().encode(decoded))
+        XCTAssertEqual(roundtripped, decoded, "旧草稿 decode → encode → decode 往返一致")
+    }
+
+    /// 新草稿 roundtrip：媒体池（含 bookmark Data）与片段 sourceID 原样保留。
+    func testMediaSourcesAndSourceIDRoundtrip() throws {
+        let source = EditMediaSource(
+            id: "pool-b", bookmark: Data([0x00, 0x01, 0xFE, 0xFF]), name: "b.mp4")
+        let document = EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [source])
+        let decoded = try JSONDecoder().decode(
+            EditDocument.self, from: JSONEncoder().encode(document))
+        XCTAssertEqual(decoded.mediaSources, [source], "媒体池 roundtrip")
+        XCTAssertEqual(decoded.clips.map(\.sourceID), [nil, "pool-b"] as [String?], "来源引用 roundtrip")
+    }
+
+    // MARK: 2. 悬空 sourceID 的 validate 丢弃
+
+    /// 引用不存在的池 id → 该片段丢弃，其余保留；引用存在的 id / nil 保留。
+    /// 且悬空片段**先丢**：即使它排在前面、与后面合法片段源区间相同，也不参与重叠判定。
+    func testValidateDropsDanglingSourceIDClipsBeforeOverlap() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "b.mp4")
+        let document = EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 3, sourceID: "missing"), // 悬空 → 先丢
+                EditClip(sourceStart: 0, sourceEnd: 3),                     // 主源，与悬空段同区间 → 保留
+                EditClip(sourceStart: 0, sourceEnd: 2, sourceID: "pool-b"), // 池源存在 → 保留
+            ],
+            zoomSegments: [], mediaSources: [pool])
+        let validated = EditDocument.validate(document)
+        XCTAssertEqual(validated.clips, [
+            EditClip(sourceStart: 0, sourceEnd: 3),
+            EditClip(sourceStart: 0, sourceEnd: 2, sourceID: "pool-b"),
+        ], "悬空引用丢弃、合法主源与池源保留（跨源源区间可重叠）")
+        XCTAssertEqual(validated.mediaSources, [pool], "validate 透传媒体池")
+    }
+
+    // MARK: 3. appendingClip（只追加末尾）
+
+    /// 主源（nil）追加：新片段落到 clips 末尾、outputDuration = 原 + 源长；既有顺序不变。
+    func testAppendingMainSourceClipAppendsToTimelineEnd() {
+        let base = EditDocument.initial(duration: 4) // 主源 [0, 4)
+        let appended = base.appendingClip(sourceID: nil, sourceStart: 4, sourceEnd: 6)
+        XCTAssertEqual(appended.clips.count, 2)
+        XCTAssertEqual(appended.clips.first, base.clips.first, "既有片段原位不动")
+        XCTAssertEqual(appended.clips.last,
+                       EditClip(sourceStart: 4, sourceEnd: 6), "新片段追加在末尾")
+        XCTAssertEqual(appended.outputDuration, base.outputDuration + 2, accuracy: 1e-9,
+                       "outputDuration += 源长")
+    }
+
+    /// 池源追加：sourceID 合法即允许（与主源源区间重叠也合法——不同来源）。
+    func testAppendingPoolSourceClipAcrossSources() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "b.mp4")
+        let base = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2)],
+            zoomSegments: [], mediaSources: [pool])
+        let appended = base.appendingClip(sourceID: "pool-b", sourceStart: 0, sourceEnd: 1.5)
+        XCTAssertEqual(appended.clips.count, 2, "跨源追加不被源区间重叠误丢")
+        XCTAssertEqual(appended.clips.last?.sourceID, "pool-b")
+        XCTAssertEqual(appended.outputDuration, 3.5, accuracy: 1e-9)
+        XCTAssertEqual(appended.mediaSources, [pool], "媒体池透传")
+    }
+
+    /// 退化输入：源长不足最短约束 / sourceID 悬空 → 原文档（值相等、无副作用）。
+    func testAppendingClipRejectsInvalidInputs() {
+        let base = EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 2)],
+                                zoomSegments: [])
+        XCTAssertEqual(base.appendingClip(sourceID: nil, sourceStart: 2, sourceEnd: 2.01), base,
+                       "源长 < 最短约束 → 原文档")
+        XCTAssertEqual(base.appendingClip(sourceID: "missing", sourceStart: 2, sourceEnd: 3), base,
+                       "sourceID 悬空 → 原文档（防悬空）")
+        XCTAssertEqual(base.appendingClip(sourceID: nil, sourceStart: 3, sourceEnd: 2), base,
+                       "倒序源区间 → 原文档")
+    }
+
+    /// 末尾追加不移动既有帧与接缝：keyframes / transitions 原样保留。
+    func testAppendingClipKeepsExistingKeyframesAndTransitions() {
+        let transition = EditTransition(kind: .crossfade, duration: 0.5)
+        let keyframe = EditKeyframe(outputTime: 0.5, volume: 0.3)
+        let base = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 2, sourceEnd: 4)],
+            zoomSegments: [],
+            keyframes: [keyframe], transitions: [1: transition])
+        let appended = base.appendingClip(sourceID: nil, sourceStart: 4, sourceEnd: 6)
+        XCTAssertEqual(appended.keyframes, [keyframe], "末尾追加不动既有关键帧")
+        XCTAssertEqual(appended.transitions, [1: transition], "末尾追加不动既有转场")
+    }
+
+    // MARK: 4. addingMediaSource / removingMediaSource / isSourceInUse / clipsReferencing
+
+    func testAddingMediaSourceRejectsDuplicateID() {
+        let a = EditMediaSource(id: "pool-a", bookmark: Data([0x01]), name: "a.mp4")
+        let b = EditMediaSource(id: "pool-b", bookmark: Data([0x02]), name: "b.mp4")
+        let document = EditDocument.empty.addingMediaSource(a).addingMediaSource(b)
+        XCTAssertEqual(document.mediaSources, [a, b])
+        XCTAssertEqual(document.addingMediaSource(a), document, "同 id 已存在 → 原文档")
+        XCTAssertEqual(document.addingMediaSource(EditMediaSource(
+            id: "pool-a", bookmark: Data([0x09]), name: "别的.mp4")), document,
+            "同 id 不同载荷也不覆盖")
+    }
+
+    func testRemovingMediaSourceRejectedWhileReferencedThenAllowed() {
+        let a = EditMediaSource(id: "pool-a", bookmark: Data([0x01]), name: "a.mp4")
+        let b = EditMediaSource(id: "pool-b", bookmark: Data([0x02]), name: "b.mp4")
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-a")],
+            zoomSegments: [], mediaSources: [a, b])
+
+        XCTAssertTrue(document.isSourceInUse(id: "pool-a"), "被片段引用")
+        XCTAssertFalse(document.isSourceInUse(id: "pool-b"), "未被引用")
+        XCTAssertEqual(document.clipsReferencing(sourceID: "pool-a"), 1)
+        XCTAssertEqual(document.clipsReferencing(sourceID: "pool-b"), 0)
+
+        XCTAssertEqual(document.removingMediaSource(id: "pool-a"), document,
+                       "仍被引用 → 拒绝移除（原文档）")
+        XCTAssertEqual(document.removingMediaSource(id: "pool-b").mediaSources, [a],
+                       "无引用 → 可移除")
+
+        // 解除引用（片段改回主源）→ 原条目可移除
+        var unreferenced = document
+        unreferenced.clips[0].sourceID = nil
+        let released = EditDocument.validate(unreferenced)
+        XCTAssertFalse(released.isSourceInUse(id: "pool-a"))
+        XCTAssertEqual(released.removingMediaSource(id: "pool-a").mediaSources, [b],
+                       "解除引用后移除成功")
+    }
+
+    // MARK: 5. compositionPlacements（合成时序计划）
+
+    /// 单源两段 + 跨源池源一段 + 倒放 + 定格 + 变速：落位与时长逐项断言，
+    /// 末段终点 == outputDuration。
+    func testCompositionPlacementsAcrossSourcesAndSynthesisModes() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "b.mp4")
+        let multiSource = EditDocument.validate(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 2),                          // 主源 2s
+                EditClip(sourceStart: 2, sourceEnd: 4, speed: 2),               // 主源 2× → 1s
+                EditClip(sourceStart: 0, sourceEnd: 1.5, sourceID: "pool-b"),    // 池源 1.5s
+                EditClip(sourceStart: 1.5, sourceEnd: 3, reversed: true,
+                         sourceID: "pool-b"),                                    // 池源倒放 1.5s
+                EditClip(sourceStart: 4, sourceEnd: 4, frozenDuration: 0.5),     // 主源定格 0.5s
+            ],
+            zoomSegments: [], mediaSources: [pool]))
+        XCTAssertEqual(multiSource.clips.count, 5, "跨源 + 定格 + 倒放全保留")
+
+        let placements = EditDocument.compositionPlacements(multiSource)
+        XCTAssertEqual(placements, [
+            CompositionPlacement(clipIndex: 0, sourceID: nil, outputStart: 0,
+                                 outputDuration: 2, sourceStart: 0, sourceEnd: 2,
+                                 speed: 1, isFrozen: false, isReversed: false),
+            CompositionPlacement(clipIndex: 1, sourceID: nil, outputStart: 2,
+                                 outputDuration: 1, sourceStart: 2, sourceEnd: 4,
+                                 speed: 2, isFrozen: false, isReversed: false),
+            CompositionPlacement(clipIndex: 2, sourceID: "pool-b", outputStart: 3,
+                                 outputDuration: 1.5, sourceStart: 0, sourceEnd: 1.5,
+                                 speed: 1, isFrozen: false, isReversed: false),
+            CompositionPlacement(clipIndex: 3, sourceID: "pool-b", outputStart: 4.5,
+                                 outputDuration: 1.5, sourceStart: 1.5, sourceEnd: 3,
+                                 speed: 1, isFrozen: false, isReversed: true),
+            CompositionPlacement(clipIndex: 4, sourceID: nil, outputStart: 6,
+                                 outputDuration: 0.5, sourceStart: 4, sourceEnd: 4,
+                                 speed: 1, isFrozen: true, isReversed: false),
+        ], "合成时间落位逐项正确")
+
+        let last = placements.last
+        XCTAssertEqual((last?.outputStart ?? 0) + (last?.outputDuration ?? 0),
+                       multiSource.outputDuration, accuracy: 1e-9,
+                       "末段落位终点 == outputDuration")
+        XCTAssertEqual(multiSource.outputDuration, 6.5, accuracy: 1e-9)
+    }
+
+    func testCompositionPlacementsOnEmptyDocument() {
+        XCTAssertEqual(EditDocument.compositionPlacements(EditDocument.empty), [])
+    }
+
+    // MARK: 6. 模型七处携带面（媒体池 + 来源引用全链路存活）
+
+    /// 草稿（含媒体池 + 带 sourceID 的片段）→ init 装载 → applyEdit 无关编辑 →
+    /// applyClipEdit 编辑 → undo（applyDocument）→ 草稿回读：媒体池与来源引用全程存活。
+    @MainActor
+    func testModelCarriesMediaPoolAndSourceIDsThroughEdits() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MultiSourceCarry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("多源携带夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let pool = EditMediaSource(
+            id: "pool-b", bookmark: Data([0x42, 0x43]), name: "b.mp4")
+        let draft = EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 0.5),
+                EditClip(sourceStart: 0, sourceEnd: 0.5, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [pool])
+        try vm.saveDraft(draft, for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        XCTAssertEqual(model.mediaSources, [pool], "init 装载媒体池")
+        XCTAssertEqual(model.clips.map(\.sourceID), [nil, "pool-b"] as [String?], "init 装载来源引用")
+
+        model.addSegment(at: 0.2) // applyEdit 闸（只动 zoomSegments）
+        XCTAssertEqual(model.segments.count, 1, "无关编辑确已发生")
+        XCTAssertEqual(model.mediaSources, [pool], "applyEdit 后媒体池存活")
+        XCTAssertEqual(model.clips.map(\.sourceID), [nil, "pool-b"] as [String?],
+                       "applyEdit 后来源引用存活")
+
+        model.setClipSpeed(at: 1, speed: 2) // applyClipEdit 闸
+        XCTAssertEqual(model.clips[1].speed, 2, accuracy: 1e-9, "变速确已发生")
+        XCTAssertEqual(model.mediaSources, [pool], "applyClipEdit 后媒体池存活")
+        XCTAssertEqual(model.clips.map(\.sourceID), [nil, "pool-b"] as [String?],
+                       "applyClipEdit 后来源引用存活")
+
+        model.undo() // applyDocument 闸（快照往返）
+        XCTAssertEqual(model.mediaSources, [pool], "undo（applyDocument）后媒体池存活")
+        XCTAssertEqual(model.clips.map(\.sourceID), [nil, "pool-b"] as [String?],
+                       "undo 后来源引用存活")
+
+        let reloaded = vm.loadDraft(for: item, sourceDuration: 1.0)
+        XCTAssertEqual(reloaded.mediaSources, [pool], "草稿回读媒体池")
+        XCTAssertEqual(reloaded.clips.map(\.sourceID), [nil, "pool-b"] as [String?],
+                       "草稿回读来源引用")
+    }
+
+    /// loadMediaInfo 的空 clips unpack 分支同样携带媒体池与来源引用；
+    /// currentDocument → 草稿落盘一致。
+    @MainActor
+    func testLoadMediaInfoUnpackCarriesMediaPool() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MultiSourceLoadUnpack-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("多源装载夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let pool = EditMediaSource(
+            id: "pool-b", bookmark: Data([0x42, 0x43]), name: "b.mp4")
+        // 模型先建（此时无草稿 → clips 空），再写草稿 → loadMediaInfo 走完整 unpack 分支。
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let draft = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 0.5, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool])
+        try vm.saveDraft(draft, for: item)
+        await model.loadMediaInfo()
+
+        XCTAssertEqual(model.clips.count, 1, "loadMediaInfo 装入草稿片段")
+        XCTAssertEqual(model.mediaSources, [pool], "loadMediaInfo unpack 携带媒体池")
+        XCTAssertEqual(model.clips.first?.sourceID, "pool-b", "loadMediaInfo unpack 携带来源引用")
+
+        let reloaded = vm.loadDraft(for: item, sourceDuration: 1.0)
+        XCTAssertEqual(reloaded.mediaSources, [pool], "currentDocument → 草稿携带媒体池")
+        XCTAssertEqual(reloaded.clips.first?.sourceID, "pool-b", "currentDocument → 草稿携带来源引用")
+    }
+}
