@@ -132,7 +132,12 @@ final class HelperSegmentStore {
 
     // MARK: 缓存键 / 落盘
 
-    private static func cacheKey(for request: HelperSegmentRequest) -> String {
+    /// 辅助片段缓存键版本（Phase B-2 评审顺手项：键结构变更需整体失效旧缓存）。
+    static let cacheKeyVersion = "v2"
+
+    /// 缓存键（Phase B-2：首段加版本号 `v2`——生成算法/编码参数变更时整体失效旧缓存；
+    /// v1 遗留段落不再命中）。internal 供钉测直接断言版本段（`cacheKeyStartsWithVersion`）。
+    static func cacheKey(for request: HelperSegmentRequest) -> String {
         // 来源文件 size + mtime 入键（评审 round 1 Minor 3）：同路径换文件不复用陈旧片段。
         let attributes = try? FileManager.default.attributesOfItem(
             atPath: request.sourceURL.path)
@@ -140,6 +145,7 @@ final class HelperSegmentStore {
         let sourceMTime = (attributes?[.modificationDate] as? Date)?
             .timeIntervalSince1970 ?? 0
         let parts: [String] = [
+            Self.cacheKeyVersion,
             request.kind.rawValue,
             request.sourceURL.standardizedFileURL.path,
             "\(sourceSize)",
@@ -361,10 +367,13 @@ final class HelperSegmentStore {
 enum MultiSourcePreviewComposition {
     /// 合成构造（异步：需加载来源轨道与离线辅助片段）。
     /// - 时间轴单一真源：`EditDocument.compositionPlacements`；播放头 = 合成时间 = 成品时间。
+    /// - `videoInsertFailureHook`：测试缝（Phase B-2 顺手项）——非 nil 时代替普通片段的
+    ///   `insertVideo`，供注入「部分插入后抛错」以覆盖 catch 里的回滚分支；生产恒 nil。
     static func buildPreviewComposition(
         document: EditDocument,
         resolution: OfflineZoomRenderer.EditSourceResolution,
-        helpers: HelperSegmentStore
+        helpers: HelperSegmentStore,
+        videoInsertFailureHook: ((AVMutableCompositionTrack, EditClip) async throws -> Void)? = nil
     ) async throws -> AVMutableComposition {
         let document = EditDocument.validate(document)
         let placements = EditDocument.compositionPlacements(document)
@@ -561,16 +570,27 @@ enum MultiSourcePreviewComposition {
 
             // 视频插入：源区间按资产时长钳制；仍失败的段 per-segment 回滚 → 黑场占位
             //（评审 round 1 Important 2：单段越界不得拖垮整条预览）。
-            let beforeInsert = videoTrack.timeRange.duration
+            // 空视频轨的 `timeRange` 是 **invalid**（timescale 0）而非零——直接参与
+            // CMTimeCompare 会让回滚条件恒假（Phase B-2 注入钉测暴露），故先归零。
+            let beforeInsert = videoTrack.timeRange.isValid
+                ? videoTrack.timeRange.duration : .zero
             var inserted = false
             do {
-                inserted = try insertVideo(
-                    of: sourceVideo, sourceStart: placement.sourceStart,
-                    sourceEnd: placement.sourceEnd, maxSourceEnd: info.duration,
-                    cursor: cursor, targetDuration: targetDuration)
+                if let videoInsertFailureHook {
+                    // 测试缝：允许注入方先往轨上写入部分内容再抛错——验证下方回滚确实
+                    // 清掉了残留（回滚分支是 insertTimeRange 抛错时的唯一防线）。
+                    try await videoInsertFailureHook(
+                        videoTrack, document.clips[placement.clipIndex])
+                } else {
+                    inserted = try insertVideo(
+                        of: sourceVideo, sourceStart: placement.sourceStart,
+                        sourceEnd: placement.sourceEnd, maxSourceEnd: info.duration,
+                        cursor: cursor, targetDuration: targetDuration)
+                }
             } catch {
                 // 防御性回滚（insertTimeRange 失败可能留下部分插入）。
-                let afterInsert = videoTrack.timeRange.duration
+                let afterInsert = videoTrack.timeRange.isValid
+                    ? videoTrack.timeRange.duration : .zero
                 if CMTimeCompare(afterInsert, beforeInsert) > 0 {
                     videoTrack.removeTimeRange(CMTimeRange(
                         start: beforeInsert,
