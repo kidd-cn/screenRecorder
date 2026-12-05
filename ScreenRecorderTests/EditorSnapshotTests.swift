@@ -919,6 +919,65 @@ final class EditorSnapshotTests: XCTestCase {
             "帧级格线 ~125 条（每帧 @8.3pt）应检出 ≥80 列")
     }
 
+    /// 用户反馈修正快照：filmstrip 帧在视频带内**垂直居中**（不贴上缘）。画布 1000×156
+    ///（生产比例：标尺 20 / 视频带 120 / 音频子行 16）、12s 色带夹具抽帧 await 到位后
+    /// 离屏渲染 → `2026-12-05-filmstrip-center.png`。像素断言：探针列（第 10 槽位中心）
+    /// 含带中点的连续内容行范围 == 带行范围（满铺居中——帧顶 = 带顶 = 标尺底、帧底 =
+    /// 带底 = 音频子行上缘，几何上不存在「贴上缘悬空」形态）。
+    @MainActor
+    func testFilmstripVerticalCenterSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditorSnapshot-FilmstripCenter-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("缩略图居中快照.mp4")
+        try await ColorRampMovieFixture.makeMovie(at: url, seconds: 12)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        // 抽帧后台任务——渲染前 await 到位（其他快照同款纪律）。
+        model.loadFilmstrip()
+        let pending = Date()
+        while model.filmstrip == nil, Date().timeIntervalSince(pending) < 5 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertNotNil(model.filmstrip, "缩略图应在 5s 内到位")
+
+        let canvasSize = CGSize(width: 1000, height: 156) // 标尺 20 + 带 120 + 音频 16
+        let png = try renderTimelineCanvas(model: model, zoom: 1, size: canvasSize)
+        try attachGridlineSnapshot(png, name: "2026-12-05-filmstrip-center.png")
+
+        // 带行范围（2x）：view-pt [136, 16] → 位图行 [312 − 272, 312 − 32] = [40, 280]
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
+        XCTAssertEqual(rep.pixelsHigh, 312, "2x 位图高度")
+        let probeX = Int((10.5 * 0.5 * (1000.0 / 12.0)) * 2) // 第 10 槽位中心 ≈ 875px
+        var run: (lo: Int, hi: Int)?
+        var current: (lo: Int, hi: Int)?
+        for y in 0..<rep.pixelsHigh {
+            guard let base = rep.bitmapData else { break }
+            let pixel = base + y * rep.bytesPerRow + probeX * (rep.bitsPerPixel / 8)
+            let lum = (Double(pixel[0]) + Double(pixel[1]) + Double(pixel[2])) / 3
+            if lum > 70 {
+                if let c = current { current = (c.lo, y) } else { current = (y, y) }
+            } else if let c = current {
+                if c.lo <= 160 && 160 <= c.hi { run = c } // 只取含带中点（行 160）的连续段
+                current = nil
+            }
+        }
+        if let c = current, c.lo <= 160, 160 <= c.hi { run = c }
+        let detected = try XCTUnwrap(run, "探针列应存在含带中点的连续内容段（缩略图）")
+        print("FILMSTRIP_CENTER probe x=\(probeX): content rows \(detected.lo)…\(detected.hi) "
+            + "(band rows 40…280)")
+        XCTAssertGreaterThanOrEqual(detected.lo, 36, "帧顶不高于带顶（行 40）− 容差")
+        XCTAssertLessThanOrEqual(detected.lo, 44, "帧顶贴带顶（行 40 ± 2pt）——居中/满铺，非贴上缘悬空")
+        XCTAssertGreaterThanOrEqual(detected.hi, 276, "帧底贴带底（行 280 ± 2pt）")
+        XCTAssertLessThanOrEqual(detected.hi, 284, "帧底不越音频子行（行 280）− 容差")
+    }
+
     // MARK: 时间线画布离屏渲染（Task 19b 快照夹具）
 
     /// 时间线画布单独成窗离屏渲染（暗色 appearance；画布铺满内容区，尺寸即请求值）。

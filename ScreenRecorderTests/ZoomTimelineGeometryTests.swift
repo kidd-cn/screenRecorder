@@ -421,3 +421,44 @@ final class TimelineGridlineTests: XCTestCase {
         XCTAssertEqual(model.effectiveFPS, 30, "回 .source 再落 30")
     }
 }
+
+/// 缩略图垂直居中钉测（用户反馈修正：filmstrip 帧在视频带内垂直居中，不贴上缘）：
+/// aspect-fill 绘制矩形（`aspectFillRect`，绘制唯一真源）恒以 target 垂直中点为中心。
+final class AspectFillCenteringTests: XCTestCase {
+    /// 视频带（生产比例 h=120）：strip 坐标 [16, 100]（底 16 音频子行、顶 20 标尺）。
+    private let band = CGRect(x: 0, y: 16, width: 97, height: 84)
+
+    /// 横屏帧（16:9，帧比 > 带比，素材常态）→ 铺满带高、上下缘贴带、水平溢出裁剪：
+    /// 几何上不存在「贴上缘悬空」形态（帧顶 = 带顶 = 帧底 = 带底 = 满铺）。
+    func testWideImageFillsBandHeightCentered() {
+        let rect = ZoomTimelineGeometry.aspectFillRect(
+            imageSize: CGSize(width: 320, height: 180), in: band)
+        XCTAssertEqual(rect.height, 84, "宽图铺满带高")
+        XCTAssertEqual(rect.minY, 16, "下缘贴带底")
+        XCTAssertEqual(rect.maxY, 100, "上缘贴带顶（无上空隙）")
+        XCTAssertEqual(rect.midY, band.midY, "帧中心 = 带垂直中点")
+        XCTAssertGreaterThan(rect.width, band.width, "水平溢出由 clip 裁剪")
+        XCTAssertEqual(rect.midX, band.midX, "水平居中")
+    }
+
+    /// 竖拍帧（9:16，帧比 < 带比）→ 钳制铺满槽宽、垂直居中、高度超带（超出部分由
+    /// 绘制侧 clip 按「带高裁剪」——现状行为保持）。
+    func testTallImageCenteredWithOverflowClip() {
+        let rect = ZoomTimelineGeometry.aspectFillRect(
+            imageSize: CGSize(width: 180, height: 320), in: band)
+        XCTAssertEqual(rect.width, 97, "钳制铺满槽宽")
+        XCTAssertEqual(rect.midY, band.midY, "垂直居中（贴上缘锚定的回归在此变红）")
+        XCTAssertGreaterThan(rect.height, band.height, "高度超带 → 裁剪语义")
+        XCTAssertEqual(rect.midX, band.midX)
+    }
+
+    /// 退化帧（零维）不崩、仍居中（防除零挂悬）。
+    func testDegenerateImageStaysCentered() {
+        let rect = ZoomTimelineGeometry.aspectFillRect(
+            imageSize: CGSize(width: 320, height: 0), in: band)
+        XCTAssertEqual(rect.midY, band.midY, "零高退化仍垂直居中")
+        let rect2 = ZoomTimelineGeometry.aspectFillRect(
+            imageSize: CGSize(width: 0, height: 180), in: band)
+        XCTAssertEqual(rect2.midY, band.midY, "零宽退化仍垂直居中")
+    }
+}

@@ -282,6 +282,25 @@ enum ZoomTimelineGeometry {
         tickXs.map { CGRect(x: $0 - 0.5, y: 0, width: 1, height: max(rulerTop, 0)) }
     }
 
+    // MARK: 缩略图垂直居中（用户反馈修正：filmstrip 帧在视频带内垂直居中，不贴上缘）
+
+    /// aspect-fill 绘制矩形（纯函数，钉测与绘制共用）：等比放大铺满 target（超出部分由
+    /// 调用方 clip 裁剪），**双轴居中**——filmstrip 槽位帧因此恒以视频带垂直中点为中心：
+    /// 宽图（帧宽高比 > 带宽高比，横屏素材常态）铺满带高、上下缘均贴带（不存在「贴上缘
+    /// 悬空」形态）；高图（竖拍素材）钳制铺满槽宽、垂直居中、超带部分裁剪。
+    static func aspectFillRect(imageSize: CGSize, in target: CGRect) -> CGRect {
+        let imageAspect = imageSize.width / max(imageSize.height, 1)
+        let targetAspect = target.width / max(target.height, 1)
+        if imageAspect > targetAspect {
+            let width = target.height * imageAspect
+            return CGRect(x: target.midX - width / 2, y: target.minY,
+                          width: width, height: target.height)
+        }
+        let height = target.width / max(imageAspect, 0.0001)
+        return CGRect(x: target.minX, y: target.midY - height / 2,
+                      width: target.width, height: height)
+    }
+
     /// 波形桶区间（纯函数，含越界钳制）：源时间区间 → bucket 下标闭区间；两端钳进
     /// [0, count-1]（音轨可短于视频——钳一端后交换会越界，2026-11-21 draw 崩溃根因）。
     /// count ≤ 0 → nil。
@@ -576,6 +595,9 @@ final class ZoomTimelineCanvas: NSView {
                         x = ZoomTimelineGeometry.timeToX(outputTime, pxPerSec: scale, offset: offset)
                         slotWidth = max(CGFloat(strip.interval / speed) * scale, 2)
                     }
+                    // 帧绘制矩形 = 视频带全高 [16, h−20]（用户反馈修正钉测面）：aspect-fill
+                    // 经 `aspectFillRect` 双轴居中——帧中心恒 = 带垂直中点，横屏素材铺满
+                    // 带高（上下缘贴带、无「贴上缘悬空」），竖拍素材钳槽宽居中、超带裁剪。
                     let bandTop = bounds.height - ZoomTimelineGeometry.rulerHeight
                     let bandBottom = ZoomTimelineGeometry.audioLaneHeight
                     drawAspectFill(image, in: CGRect(
@@ -896,18 +918,11 @@ final class ZoomTimelineCanvas: NSView {
         strip.images.min { abs($0.key - sourceTime) < abs($1.key - sourceTime) }?.value
     }
 
-    /// aspect-fill 绘制（裁切铺满目标矩形——缩略图槽位同款裁切语义）。
+    /// aspect-fill 绘制（裁切铺满目标矩形——缩略图槽位同款裁切语义）。绘制矩形经
+    /// `ZoomTimelineGeometry.aspectFillRect` 纯函数（双轴居中钉测面）。
     private func drawAspectFill(_ image: CGImage, in rect: CGRect) {
-        let imageAspect = CGFloat(image.width) / CGFloat(image.height)
-        let rectAspect = rect.width / max(rect.height, 1)
-        var drawRect = rect
-        if imageAspect > rectAspect {
-            let width = rect.height * imageAspect
-            drawRect = CGRect(x: rect.midX - width / 2, y: rect.minY, width: width, height: rect.height)
-        } else {
-            let height = rect.width / imageAspect
-            drawRect = CGRect(x: rect.minX, y: rect.midY - height / 2, width: rect.width, height: height)
-        }
+        let drawRect = ZoomTimelineGeometry.aspectFillRect(
+            imageSize: CGSize(width: image.width, height: image.height), in: rect)
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.saveGState()
         context.clip(to: rect)
