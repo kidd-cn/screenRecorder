@@ -34,7 +34,9 @@ final class MultiSourceCompositionTests: XCTestCase {
     }
 
     /// 视频 + 静音音轨夹具（合成时序钉测需要「普通片段有音轨 / 合成段静音」）。
-    private func makeMovieWithAudio(at url: URL, seconds: TimeInterval) async throws {
+    /// `grayLevel` 控制画面灰度（诊断钉测用它区分主源/池源画面内容）。
+    private func makeMovieWithAudio(at url: URL, seconds: TimeInterval,
+                                    grayLevel: UInt8 = 40) async throws {
         let width = 320
         let height = 180
         let fps = 30
@@ -94,7 +96,7 @@ final class MultiSourceCompositionTests: XCTestCase {
                 let buffer = try XCTUnwrap(pixelBuffer)
                 CVPixelBufferLockBaseAddress(buffer, [])
                 if let base = CVPixelBufferGetBaseAddress(buffer) {
-                    memset(base, 40, CVPixelBufferGetBytesPerRow(buffer) * height)
+                    memset(base, Int32(grayLevel), CVPixelBufferGetBytesPerRow(buffer) * height)
                 }
                 CVPixelBufferUnlockBaseAddress(buffer, [])
                 XCTAssertTrue(adaptor.append(
@@ -647,5 +649,515 @@ final class MultiSourceCompositionTests: XCTestCase {
         XCTAssertEqual(model.previewPreparation, .ready,
                        "降级单源后失败状态复位（两处 guard 含 != .ready）")
         model.prepareForClose()
+    }
+
+    // MARK: - 诊断（2026-12-05 真机反馈：新插入视频预览无画面只有声音）
+
+    /// 逐层探针诊断（先复现不先修）：完整走 B-2 用户路径——真实 `importVideoSource`
+    /// 书签导入 + `insertSourceToTimeline` 插入 + **真实 `resolveSourceURLs()`** 解析 +
+    /// `buildPreviewComposition` 构造；打印 placements / 视频轨段 / 音轨 / 合成轨
+    /// naturalSize / 模型准备状态；并从合成**插入段中点**与主源中点各采样一帧。
+    /// 判定口径：结构全对且插入段帧非黑 → 合成层无辜，问题在播放器/视图层；
+    /// 帧近黑/轨空 → 插入或来源解析层。
+    @MainActor
+    func testDiagnosticInsertedPoolSourceCompositionLayers() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makeMovieWithAudio(at: mainURL, seconds: 2, grayLevel: 40)   // 暗灰 + 音轨
+        try await makeMovieWithAudio(at: poolURL, seconds: 2, grayLevel: 200)  // 亮灰 + 音轨
+
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        await model.loadMediaInfo()
+
+        // 1. 真实导入（书签创建 + 落池 + 元信息解析）。
+        let importedID = await model.importVideoSource(from: poolURL)
+        let poolID = try XCTUnwrap(importedID, "真实书签导入成功")
+        // 2. 插入时间线末尾（时长元信息已就绪 → 同步 append 路径）。
+        model.insertSourceToTimeline(id: poolID)
+        XCTAssertEqual(model.clips.count, 2, "主源 + 池源两段")
+        XCTAssertEqual(model.clips.last?.sourceID, poolID, "插入段引用池来源")
+        let insertedDuration = model.clips.last?.displayDuration ?? -1
+        print("DIAG insertedClip duration=\(insertedDuration) "
+              + "sourceID=\(model.clips.last?.sourceID ?? "nil")")
+
+        // 3. 真实来源解析（不走注入）+ 合成构造。
+        let access = try XCTUnwrap(model.resolveSourceURLs(), "真实书签解析成功")
+        print("DIAG resolution poolKeys=\(access.resolution.poolURLs.keys.sorted()) "
+              + "main=\(access.resolution.mainURL.lastPathComponent)")
+        let store = HelperSegmentStore(
+            cacheDirectory: directory.appendingPathComponent("helpers", isDirectory: true))
+        let composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+            document: model.clipsDocument, resolution: access.resolution, helpers: store)
+
+        // 4. 结构探针：placements ↔ 视频段/音轨逐一对应。
+        let placements = EditDocument.compositionPlacements(model.clipsDocument)
+        for placement in placements {
+            print("DIAG placement idx=\(placement.clipIndex) start=\(placement.outputStart) "
+                  + "dur=\(placement.outputDuration) "
+                  + "src=[\(placement.sourceStart),\(placement.sourceEnd)] "
+                  + "id=\(placement.sourceID ?? "main")")
+        }
+        XCTAssertEqual(composition.duration.seconds, model.outputDuration, accuracy: 1e-3)
+        print("DIAG composition.duration=\(composition.duration.seconds) "
+              + "naturalSize=\(composition.naturalSize)")
+        let videoTracks = composition.tracks(withMediaType: .video)
+        let audioTracks = composition.tracks(withMediaType: .audio)
+        print("DIAG videoTracks=\(videoTracks.count) "
+              + "trackNaturalSize=\(videoTracks.first?.naturalSize ?? .zero) "
+              + "trackDuration=\(videoTracks.first?.timeRange.duration.seconds ?? -1)")
+        print("DIAG audioTracks=\(audioTracks.count) "
+              + "trackDuration=\(audioTracks.first?.timeRange.duration.seconds ?? -1) "
+              + "nonEmptySegments=\(audioTracks.first?.segments.filter { !$0.isEmpty }.count ?? -1)")
+        let videoSegments = videoTracks.first?.segments.filter { !$0.isEmpty } ?? []
+        for segment in videoSegments {
+            print("DIAG videoSegment src=[\(segment.timeMapping.source.start.seconds),"
+                  + "\(segment.timeMapping.source.end.seconds)] "
+                  + "-> tgt=[\(segment.timeMapping.target.start.seconds),"
+                  + "\(segment.timeMapping.target.end.seconds)]")
+        }
+        XCTAssertEqual(videoTracks.count, 1, "单视频轨")
+        XCTAssertEqual(videoSegments.count, placements.count, "视频段数 == placements 数")
+        for (segment, placement) in zip(videoSegments, placements) {
+            XCTAssertEqual(segment.timeMapping.target.start.seconds,
+                           placement.outputStart, accuracy: 1e-3)
+            XCTAssertEqual(segment.timeMapping.target.duration.seconds,
+                           placement.outputDuration, accuracy: 1e-3)
+        }
+        XCTAssertEqual(audioTracks.count, 1, "两来源均有音轨 → 单音轨")
+        XCTAssertEqual(audioTracks.first?.segments.filter { !$0.isEmpty }.count, 2,
+                       "两普通段音频均已插入（用户听到的声音真源）")
+
+        // 模型层状态（视图驱动链上游：activePlayer 是否已换合成播放器）。
+        await model.awaitPreviewBuildForTesting()
+        print("DIAG model previewPreparation=\(model.previewPreparation) "
+              + "hasCompositionPlayer=\(model.previewCompositionPlayer != nil) "
+              + "activeIsComposition=\(model.activePlayer === model.previewCompositionPlayer)")
+        XCTAssertEqual(model.previewPreparation, .ready)
+        XCTAssertNotNil(model.previewCompositionPlayer)
+        XCTAssertTrue(model.activePlayer === model.previewCompositionPlayer,
+                      "视图消费的 activePlayer 已指向合成播放器")
+
+        // 5. 合成帧采样：插入段中点 3.0s（池源 1s 处，亮灰 200）；主源中点 1.0s（暗灰 40）对照。
+        let generator = AVAssetImageGenerator(asset: composition)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let mainFrame = try? await generator.image(
+            at: CMTime(seconds: 1.0, preferredTimescale: 600)).image
+        let poolFrame = try? await generator.image(
+            at: CMTime(seconds: 3.0, preferredTimescale: 600)).image
+        let mainLuma: Double
+        if let mainFrame { mainLuma = (try? averageLuma(mainFrame)) ?? -1 } else { mainLuma = -1 }
+        let poolLuma: Double
+        if let poolFrame { poolLuma = (try? averageLuma(poolFrame)) ?? -1 } else { poolLuma = -1 }
+        print("DIAG frames main@1.0=\(mainFrame.map { "\($0.width)x\($0.height)" } ?? "nil") "
+              + "luma=\(mainLuma) "
+              + "pool@3.0=\(poolFrame.map { "\($0.width)x\($0.height)" } ?? "nil") "
+              + "luma=\(poolLuma)")
+
+        // 判定（诊断口径）：以下全绿 = 合成层无辜（结构对、画面对），问题在播放器/视图层。
+        XCTAssertNotNil(poolFrame, "插入段中点可从合成取帧（该处视频样本存在）")
+        XCTAssertNotNil(mainFrame, "主源段中点可从合成取帧")
+        XCTAssertGreaterThan(poolLuma, 0.5,
+                             "插入段帧为亮灰（≈0.78）——非黑、非黑场回退")
+        XCTAssertGreaterThan(mainLuma, 0.1, "主源段帧为暗灰（≈0.16）——非纯黑")
+        XCTAssertNotEqual(videoTracks.first?.naturalSize ?? .zero, .zero,
+                          "合成视频轨 naturalSize 非零（零尺寸会让 AVPlayerView 无画面）")
+
+        // 6. 视图层可探上游（AVPlayerLayer = AVPlayerView 的渲染核心）：模型全流程产出
+        // 的合成播放器能否把视频层驱动到「可显示」——isReadyForDisplay + videoRect。
+        let compositionPlayer = try XCTUnwrap(model.previewCompositionPlayer)
+        await compositionPlayer.seek(
+            to: CMTime(seconds: 3.0, preferredTimescale: 600),
+            toleranceBefore: .zero, toleranceAfter: .zero)
+        compositionPlayer.volume = 0
+        compositionPlayer.play()
+        let layer = AVPlayerLayer(player: compositionPlayer)
+        layer.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
+        let layerDeadline = Date().addingTimeInterval(8)
+        while Date() < layerDeadline, !layer.isReadyForDisplay {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let playItem = try XCTUnwrap(compositionPlayer.currentItem)
+        let readyDeadline = Date().addingTimeInterval(8)
+        while Date() < readyDeadline, playItem.status == .unknown {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        print("DIAG layer isReadyForDisplay=\(layer.isReadyForDisplay) "
+              + "videoRect=\(layer.videoRect) "
+              + "item.status=\(playItem.status.rawValue) "
+              + "presentationSize=\(playItem.presentationSize)")
+        compositionPlayer.pause()
+        XCTAssertEqual(playItem.status, AVPlayerItem.Status.readyToPlay,
+                       "合成播放器 item readyToPlay（真实播放管线可加载）")
+        XCTAssertNotEqual(playItem.presentationSize, CGSize.zero,
+                          "真实播放管线 presentationSize 非零（视频可渲染）")
+        XCTAssertTrue(layer.isReadyForDisplay,
+                      "合成播放器能驱动 AVPlayerLayer 就绪（视图层上游全通）")
+        XCTAssertFalse(layer.videoRect.isEmpty, "视频层有可显示矩形")
+        model.prepareForClose()
+    }
+
+    /// 真机场景强假设探针：**旋转来源**（preferredTransform 90°，iPhone 竖拍导入常见）。
+    /// 观察 `insertTimeRange` 是否抛错 / 黑场回退 / 成功但画面朝向如何——区分
+    /// 「合成层对 identity 夹具成立、真实源失败」的可能。
+    @MainActor
+    func testDiagnosticRotatedPoolSourceInsertBehavior() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let rotatedURL = directory.appendingPathComponent("旋转.mp4")
+        try await makeMovieWithAudio(at: mainURL, seconds: 1, grayLevel: 40)
+        try await Self.makeRotatedMovie(at: rotatedURL, seconds: 1, grayLevel: 200)
+
+        let asset = AVURLAsset(url: rotatedURL)
+        let loadedTrack = try? await asset.loadTracks(withMediaType: .video).first
+        let track = try XCTUnwrap(loadedTrack)
+        let transform = try await track.load(.preferredTransform)
+        let natural = try await track.load(.naturalSize)
+        print("DIAG rotated fixture preferredTransform=\(transform) naturalSize=\(natural)")
+
+        let pool = EditMediaSource(id: "pool-r", bookmark: Data(), name: "旋转.mp4")
+        let document = EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-r"),
+            ],
+            zoomSegments: [], mediaSources: [pool])
+        let resolution = OfflineZoomRenderer.EditSourceResolution(
+            mainURL: mainURL, poolURLs: ["pool-r": rotatedURL])
+        let store = HelperSegmentStore(
+            cacheDirectory: directory.appendingPathComponent("helpers", isDirectory: true))
+
+        let composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+            document: document, resolution: resolution, helpers: store)
+        let videoSegments = composition.tracks(withMediaType: .video)
+            .first?.segments.filter { !$0.isEmpty } ?? []
+        let trackNatural = composition.tracks(withMediaType: .video).first?.naturalSize ?? .zero
+        print("DIAG rotated composition duration=\(composition.duration.seconds) "
+              + "videoSegments=\(videoSegments.count) trackNaturalSize=\(trackNatural)")
+
+        let generator = AVAssetImageGenerator(asset: composition)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let rotatedFrame = try? await generator.image(
+            at: CMTime(seconds: 1.5, preferredTimescale: 600)).image
+        let rotatedLuma: Double
+        if let rotatedFrame { rotatedLuma = (try? averageLuma(rotatedFrame)) ?? -1 } else {
+            rotatedLuma = -1
+        }
+        print("DIAG rotated frame@1.5=\(rotatedFrame.map { "\($0.width)x\($0.height)" } ?? "nil") "
+              + "luma=\(rotatedLuma)")
+
+        // 只钉「不崩 + 时间线不塌缩 + 段数对」；画面内容/朝向仅打印观察（诊断）。
+        XCTAssertEqual(composition.duration.seconds, 2, accuracy: 1e-3)
+        XCTAssertEqual(videoSegments.count, 2)
+    }
+
+    /// 播放器层探针（layer A 分层）：**同一合成**分别走离线 generator（离线解码）与
+    /// 真实 AVPlayer 管线（`AVPlayerItem.presentationSize` / status / error）。
+    /// generator 有帧但 presentationSize == .zero（或 item .failed）→ 播放器层渲染失败，
+    /// 恰好匹配「有声音无画面」（音频管线独立于视频渲染）。
+    /// 两组对照：同编码（H.264 主源 + H.264 池源）vs 混合编码（H.264 主源 + HEVC 池源
+    /// ——iPhone 导入最常见的真实源分歧）。
+    @MainActor
+    func testDiagnosticAVPlayerPresentationSizeVersusGenerator() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makeMovieWithAudio(at: mainURL, seconds: 1, grayLevel: 40)
+        try await makeMovieWithAudio(at: poolURL, seconds: 1, grayLevel: 200)
+        let pool = EditMediaSource(id: "pool-h", bookmark: Data(), name: "池源.mp4")
+        let resolution = OfflineZoomRenderer.EditSourceResolution(
+            mainURL: mainURL, poolURLs: ["pool-h": poolURL])
+
+        for mixedCodec in [false, true] {
+            let composition: AVMutableComposition
+            if mixedCodec {
+                let hevcURL = directory.appendingPathComponent("池源HEVC.mp4")
+                do {
+                    try await Self.makeHEVCMovie(at: hevcURL, seconds: 1)
+                } catch {
+                    throw XCTSkip("本环境不支持 HEVC 编码，混合编码组跳过（\(error)）")
+                }
+                let hevcPool = EditMediaSource(id: "pool-x", bookmark: Data(), name: "池源HEVC.mp4")
+                let document = EditDocument(
+                    clips: [
+                        EditClip(sourceStart: 0, sourceEnd: 1),
+                        EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-x"),
+                    ],
+                    zoomSegments: [], mediaSources: [hevcPool])
+                composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+                    document: document,
+                    resolution: OfflineZoomRenderer.EditSourceResolution(
+                        mainURL: mainURL, poolURLs: ["pool-x": hevcURL]),
+                    helpers: HelperSegmentStore(
+                        cacheDirectory: directory
+                            .appendingPathComponent("helpers-hevc", isDirectory: true)))
+            } else {
+                let document = EditDocument(
+                    clips: [
+                        EditClip(sourceStart: 0, sourceEnd: 1),
+                        EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-h"),
+                    ],
+                    zoomSegments: [], mediaSources: [pool])
+                composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+                    document: document, resolution: resolution,
+                    helpers: HelperSegmentStore(
+                        cacheDirectory: directory
+                            .appendingPathComponent("helpers-h264", isDirectory: true)))
+            }
+            let label = mixedCodec ? "混合编码(h264+hevc)" : "同编码(h264+h264)"
+
+            // 离线解码口径（generator）。
+            let generator = AVAssetImageGenerator(asset: composition)
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            let offlineFrame = try? await generator.image(
+                at: CMTime(seconds: 1.5, preferredTimescale: 600)).image
+            let offlineLuma: Double
+            if let offlineFrame { offlineLuma = (try? averageLuma(offlineFrame)) ?? -1 } else {
+                offlineLuma = -1
+            }
+
+            // 真实播放管线口径（AVPlayerItem）。
+            let item = AVPlayerItem(asset: composition)
+            let player = AVPlayer(playerItem: item)
+            player.volume = 0
+            player.play()
+            let deadline = Date().addingTimeInterval(8)
+            while Date() < deadline, item.status == .unknown {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            print("DIAG[\(label)] item.status=\(item.status.rawValue) "
+                  + "error=\(item.error.map(String.init(describing:)) ?? "nil") "
+                  + "presentationSize=\(item.presentationSize) "
+                  + "duration=\(item.duration.seconds) "
+                  + "generatorFrame=\(offlineFrame.map { "\($0.width)x\($0.height)" } ?? "nil") "
+                  + "generatorLuma=\(offlineLuma)")
+            // 判定只做观察性记录：同编码组期望 presentationSize 非 0（可渲染）；
+            // 混合编码组结果即真机「无画面只有声音」的定位证据（打印为准）。
+            if !mixedCodec {
+                XCTAssertEqual(item.status, AVPlayerItem.Status.readyToPlay,
+                               "同编码合成 AVPlayerItem 应 readyToPlay")
+                XCTAssertNotEqual(item.presentationSize, .zero,
+                                  "同编码合成 presentationSize 非零（播放器可渲染视频）")
+                XCTAssertGreaterThan(offlineLuma, 0.5, "同编码离线帧为亮灰")
+            } else {
+                print("DIAG[混合编码] 判定：presentationSize=\(item.presentationSize) "
+                      + "（非零=播放器可渲染；零=复现真机症状——离线有帧、播放器黑屏）")
+            }
+            player.pause()
+        }
+    }
+
+    /// HEVC 夹具（真实导入源最常见的编码；与 H.264 主源构成混合编码探针）。
+    private static func makeHEVCMovie(at url: URL, seconds: TimeInterval) async throws {
+        let width = 320
+        let height = 180
+        let writer = try AVAssetWriter(url: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ])
+        guard writer.canAdd(input) else { throw XCTSkip("本环境不支持 HEVC 编码") }
+        input.expectsMediaDataInRealTime = true
+        writer.add(input)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ])
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let frameCount = Int((seconds * 30).rounded())
+        for frame in 0..<frameCount {
+            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
+            var pixelBuffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height,
+                kCVPixelFormatType_32BGRA, nil, &pixelBuffer), kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pixelBuffer)
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                memset(base, 200, CVPixelBufferGetBytesPerRow(buffer) * height)
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            XCTAssertTrue(adaptor.append(
+                buffer,
+                withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            writer.finishWriting { continuation.resume() }
+        }
+        XCTAssertEqual(writer.status, .completed)
+    }
+
+    /// 旋转夹具（preferredTransform = 90° 旋转）：`AVAssetWriterInput.transform` 写入。
+    private static func makeRotatedMovie(at url: URL, seconds: TimeInterval,
+                                         grayLevel: UInt8) async throws {
+        let width = 320
+        let height = 180
+        let writer = try AVAssetWriter(url: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ])
+        input.expectsMediaDataInRealTime = true
+        // 90° 旋转元数据（模拟 iPhone 竖拍导入源）。
+        input.transform = CGAffineTransform(rotationAngle: .pi / 2)
+        XCTAssertTrue(writer.canAdd(input))
+        writer.add(input)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ])
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let frameCount = Int((seconds * 30).rounded())
+        for frame in 0..<frameCount {
+            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
+            var pixelBuffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height,
+                kCVPixelFormatType_32BGRA, nil, &pixelBuffer), kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pixelBuffer)
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                memset(base, Int32(grayLevel), CVPixelBufferGetBytesPerRow(buffer) * height)
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            XCTAssertTrue(adaptor.append(
+                buffer,
+                withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            writer.finishWriting { continuation.resume() }
+        }
+        XCTAssertEqual(writer.status, .completed)
+    }
+
+    /// 播放器层探针补充：**不同分辨率的来源插进同一合成轨**（主源录屏尺寸 ≠ 导入视频
+    /// 尺寸——真实导入最常见形态）。观察 AVPlayerItem presentationSize / generator
+    /// 帧是否仍成立；插段画面亮度探针区分「渲染黑」与「内容黑」。
+    @MainActor
+    func testDiagnosticDifferentSizeSourcesInOneTrack() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("大尺寸.mp4")
+        try await makeMovieWithAudio(at: mainURL, seconds: 1, grayLevel: 40)      // 320×180
+        try await Self.makeMovieWithSize(
+            at: poolURL, width: 640, height: 360, seconds: 1, grayLevel: 200)     // 640×360
+
+        let pool = EditMediaSource(id: "pool-s", bookmark: Data(), name: "大尺寸.mp4")
+        let document = EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-s"),
+            ],
+            zoomSegments: [], mediaSources: [pool])
+        let resolution = OfflineZoomRenderer.EditSourceResolution(
+            mainURL: mainURL, poolURLs: ["pool-s": poolURL])
+        let composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+            document: document, resolution: resolution,
+            helpers: HelperSegmentStore(
+                cacheDirectory: directory.appendingPathComponent("helpers", isDirectory: true)))
+
+        let videoTrack = try XCTUnwrap(composition.tracks(withMediaType: .video).first)
+        print("DIAG[不同尺寸] trackNaturalSize=\(videoTrack.naturalSize) "
+              + "composition.naturalSize=\(composition.naturalSize) "
+              + "segments=\(videoTrack.segments.filter { !$0.isEmpty }.count)")
+
+        // 离线 generator 口径。
+        let generator = AVAssetImageGenerator(asset: composition)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let mainFrame = try? await generator.image(
+            at: CMTime(seconds: 0.5, preferredTimescale: 600)).image
+        let poolFrame = try? await generator.image(
+            at: CMTime(seconds: 1.5, preferredTimescale: 600)).image
+        print("DIAG[不同尺寸] generator main@0.5=\(mainFrame.map { "\($0.width)x\($0.height)" } ?? "nil") "
+              + "pool@1.5=\(poolFrame.map { "\($0.width)x\($0.height)" } ?? "nil") "
+              + "poolLuma=\((try? poolFrame.map { try averageLuma($0) }) ?? nil ?? -1)")
+
+        // 真实播放管线口径。
+        let item = AVPlayerItem(asset: composition)
+        let player = AVPlayer(playerItem: item)
+        player.volume = 0
+        player.play()
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline, item.status == .unknown {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        print("DIAG[不同尺寸] item.status=\(item.status.rawValue) "
+              + "presentationSize=\(item.presentationSize) "
+              + "error=\(item.error.map(String.init(describing:)) ?? "nil")")
+        player.pause()
+
+        // 观察性判定：同轨不同分辨率是真实导入与夹具的最大分歧，结果记入诊断报告。
+        XCTAssertEqual(composition.duration.seconds, 2, accuracy: 1e-3)
+    }
+
+    /// 任意尺寸夹具（灰度纯色 + 无音轨；分辨率分歧探针用）。
+    private static func makeMovieWithSize(at url: URL, width: Int, height: Int,
+                                          seconds: TimeInterval, grayLevel: UInt8) async throws {
+        let writer = try AVAssetWriter(url: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ])
+        input.expectsMediaDataInRealTime = true
+        XCTAssertTrue(writer.canAdd(input))
+        writer.add(input)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ])
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        let frameCount = Int((seconds * 30).rounded())
+        for frame in 0..<frameCount {
+            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
+            var pixelBuffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height,
+                kCVPixelFormatType_32BGRA, nil, &pixelBuffer), kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pixelBuffer)
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let base = CVPixelBufferGetBaseAddress(buffer) {
+                memset(base, Int32(grayLevel), CVPixelBufferGetBytesPerRow(buffer) * height)
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            XCTAssertTrue(adaptor.append(
+                buffer,
+                withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)))
+        }
+        input.markAsFinished()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            writer.finishWriting { continuation.resume() }
+        }
+        XCTAssertEqual(writer.status, .completed)
     }
 }
