@@ -1712,19 +1712,19 @@ final class PlaybackClockTests: XCTestCase {
 
     /// 豁免判定的纯函数表钉：无锚点不豁免（保守）、在飞 seek 不豁免、
     /// 恰在 0.5s 上界与超界不豁免、界内豁免。
+    /// 豁免判定只看墙上界（round 5 控制者裁定：观察器不带 pending 子句——恢复 seek
+    /// 在飞的瞬态窗内不回写 isPlaying；在飞 seek 的豁免归 ticker 的 pending 前置分支）。
     func testSynthExitResumePauseExemptionPredicateBoundToHalfSecond() {
         let now = 1_000.0
         XCTAssertFalse(ZoomEditorModel.exemptsSynthExitResumePause(
-            sinceWall: nil, nowWall: now, pendingSeek: false), "无锚点（闸未设置）→ 不豁免")
-        XCTAssertFalse(ZoomEditorModel.exemptsSynthExitResumePause(
-            sinceWall: now, nowWall: now, pendingSeek: true), "在飞 seek → 不豁免（pending 分支语义）")
+            sinceWall: nil, nowWall: now), "无锚点（闸未设置）→ 不豁免")
         XCTAssertTrue(ZoomEditorModel.exemptsSynthExitResumePause(
-            sinceWall: now, nowWall: now, pendingSeek: false), "闸刚设置 → 豁免")
+            sinceWall: now, nowWall: now), "闸刚设置 → 豁免（含在飞 seek 期间——观察器不回写）")
         XCTAssertTrue(ZoomEditorModel.exemptsSynthExitResumePause(
-            sinceWall: now, nowWall: now + 0.49, pendingSeek: false), "界内 → 豁免")
+            sinceWall: now, nowWall: now + 0.49), "界内 → 豁免")
         XCTAssertFalse(ZoomEditorModel.exemptsSynthExitResumePause(
-            sinceWall: now, nowWall: now + 0.5, pendingSeek: false), "恰在上界 → 不豁免")
+            sinceWall: now, nowWall: now + 0.5), "恰在上界 → 不豁免")
         XCTAssertFalse(ZoomEditorModel.exemptsSynthExitResumePause(
-            sinceWall: now, nowWall: now + 0.6, pendingSeek: false), "超界 → 不豁免（g2 上界）")
+            sinceWall: now, nowWall: now + 0.6), "超界 → 不豁免（g2 上界）")
     }
 }

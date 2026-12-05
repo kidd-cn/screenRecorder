@@ -2012,14 +2012,17 @@ final class ZoomEditorModel: ObservableObject {
     static let synthExitResumeExemptionLimit: TimeInterval = 0.5
 
     /// 合成窗退出恢复闸的**暂停豁免**判定（纯函数；快赢批 round 2 引入豁免、round 5 加
-    /// 有限上界）。豁免成立 = 闸持有中（锚点非 nil）且持有墙钟 < 上限且无在飞 seek。
+    /// 有限上界并裁定只看墙上界）。豁免成立 = 闸持有中（锚点非 nil）且持有墙钟 < 上限。
     /// 无上界时闸持有期释放检查不可达（ticker 的 `.paused` 分支早退、观察器不回写），
     /// 用户在恢复落定窗内按下的**真暂停**会被无限期忽略（模型 isPlaying 恒 true、
     /// ticker 空转、播放头钉在窗尾）——上界过期后照常接受（两拍去抖语义保持）。
-    /// 锚点缺失 → 不豁免（保守：按普通暂停判定）。
-    nonisolated static func exemptsSynthExitResumePause(sinceWall: TimeInterval?, nowWall: TimeInterval,
-                                                        pendingSeek: Bool) -> Bool {
-        guard let sinceWall, !pendingSeek else { return false }
+    /// 在飞 seek 不进本判定：ticker 的 pending 前置分支已先行豁免（语义同快赢批
+    /// round 2）；观察器**不带** pending 子句（round 5 控制者裁定）——恢复 seek 在飞
+    /// 的瞬态窗（<0.5s）内不回写 isPlaying，消除 0.25s 恢复抖动；>0.5s 的病态悬挂
+    /// 照常接受暂停（届时接受的可感知代价远小于抖动）。锚点缺失 → 不豁免（保守）。
+    nonisolated static func exemptsSynthExitResumePause(sinceWall: TimeInterval?,
+                                                        nowWall: TimeInterval) -> Bool {
+        guard let sinceWall else { return false }
         return nowWall - sinceWall < synthExitResumeExemptionLimit
     }
 
@@ -2069,13 +2072,12 @@ final class ZoomEditorModel: ObservableObject {
         // `isPlaying=false` 而 `timeControlStatus` 已 `.playing`）。恢复闸
         // （`synthExitResumePlayhead`）未释放前不计数，语义同上方 pendingSeek 豁免；
         // 用户此刻真按暂停，闸释放（传输重启后的下一拍）即被接受，延迟不可感知。
-        // round 5 上界（评审 g2）：豁免仅限闸持有墙钟 < 0.5s 且无在飞 seek（pending
-        // 分支已前置，此条件为显式防御）——超界后照常计数接受。无上界时闸持有期释放
-        // 检查不可达（本分支早退），用户的真暂停会被无限期忽略。
+        // round 5 上界（评审 g2）：豁免仅限闸持有墙钟 < 0.5s——超界后照常计数接受。
+        // 无上界时闸持有期释放检查不可达（本分支早退），用户的真暂停会被无限期忽略。
+        // 在飞 seek 不进判定：pending 分支已前置豁免（语义不变）。
         if player.timeControlStatus == .paused {
             if Self.exemptsSynthExitResumePause(
-                sinceWall: synthExitResumeSinceWall, nowWall: now,
-                pendingSeek: pendingSeekSource != nil) {
+                sinceWall: synthExitResumeSinceWall, nowWall: now) {
                 playerPausedTickCount = 0
                 followPlayheadIfNeeded()
                 checkVoiceoverAutoStop()
@@ -2429,13 +2431,14 @@ final class ZoomEditorModel: ObservableObject {
                 // 恢复写成「已停止」（ticker 随 playbackTick 的 guard 停表、播放头停在
                 // 窗尾，0.25s 后才被下一次观察器扶正）——豁免语义与 playbackTick 原生
                 // 暂停去抖的恢复豁免同一闸；闸释放（传输重启后的下一拍）后照常回写。
-                // round 5 上界（评审 g2）：豁免仅限闸持有墙钟 < 0.5s 且无在飞 seek——
-                // 超界后照常回写，用户在闸持有期的真暂停不被无限期忽略（无上界则闸
-                // 持有期释放检查不可达、暂停被无限期忽略）。
+                // round 5 上界 + 控制者裁定：豁免**只看墙上界**（< 0.5s，自闸设置起算），
+                // 不带 pending 子句——恢复 seek 在飞的瞬态窗内豁免、不回写 isPlaying，
+                // 消除「瞬态被写成已停止 → ticker guard 停表」的 0.25s 恢复抖动；
+                // 超界（病态悬挂）照常回写，用户在闸持有期的真暂停不被无限期忽略
+                //（无上界则闸持有期释放检查不可达、暂停被无限期忽略）。
                 let exemptResumePause = Self.exemptsSynthExitResumePause(
                     sinceWall: self.synthExitResumeSinceWall,
-                    nowWall: ProcessInfo.processInfo.systemUptime,
-                    pendingSeek: self.pendingSeekSource != nil)
+                    nowWall: ProcessInfo.processInfo.systemUptime)
                 if self.synthWindow == nil, !exemptResumePause {
                     self.isPlaying = status == .playing
                     // 原生控件（AVPlayerView 悬浮播放键）起播：补挂 ticker。
