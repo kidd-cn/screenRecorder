@@ -296,3 +296,128 @@ final class RulerTests: XCTestCase {
         XCTAssertEqual(ZoomTimelineGeometry.rulerLabel(66), "01:06")
     }
 }
+
+/// Task 19b 时间线格线钉测（jy.png + 02.png 双参照）：帧级阈值开关、细分步长切换
+///（帧级 = 逐帧，秒级 = major/5 维持现状——brief 裁定）、刻度枚举（含平移补齐）、
+/// 格线几何（ruler 底 → 视图底 1px，与细分刻度同位）、刻度高度微调常量。
+final class TimelineGridlineTests: XCTestCase {
+    // MARK: 帧格线阈值（行为级：pxPerFrame = pxPerSec / fps ≥ 6）
+
+    func testFrameGridThresholdOn() {
+        XCTAssertTrue(ZoomTimelineGeometry.isFrameGridActive(pxPerSec: 180, fps: 30),
+                      "180/30 = 6 → 恰达阈值 on")
+        XCTAssertTrue(ZoomTimelineGeometry.isFrameGridActive(pxPerSec: 300, fps: 30),
+                      "300/30 = 10 → on")
+        XCTAssertTrue(ZoomTimelineGeometry.isFrameGridActive(pxPerSec: 150, fps: 24),
+                      "150/24 = 6.25 → on")
+    }
+
+    func testFrameGridThresholdOff() {
+        XCTAssertFalse(ZoomTimelineGeometry.isFrameGridActive(pxPerSec: 60, fps: 30),
+                       "60/30 = 2 → off")
+        XCTAssertFalse(ZoomTimelineGeometry.isFrameGridActive(pxPerSec: 179.9, fps: 30),
+                       "恰低于阈值 → off")
+        XCTAssertFalse(ZoomTimelineGeometry.isFrameGridActive(pxPerSec: 1000, fps: 0),
+                       "fps ≤ 0 退化保护 → off")
+        XCTAssertFalse(ZoomTimelineGeometry.isFrameGridActive(pxPerSec: 1000, fps: -30),
+                       "负 fps → off")
+    }
+
+    // MARK: 细分步长（秒级 = major/5 维持；帧级 = 1/fps 逐帧）
+
+    func testMinorStepSecondsModeKeepsMajorOverFive() {
+        XCTAssertEqual(
+            ZoomTimelineGeometry.rulerMinorStep(major: 5, frameGridActive: false, fps: 30), 1,
+            "秒级细分 = 主刻度/5（jy.png 口径，brief 裁定维持现状）")
+        XCTAssertEqual(
+            ZoomTimelineGeometry.rulerMinorStep(major: 1, frameGridActive: false, fps: 60),
+            0.2, accuracy: 1e-12)
+    }
+
+    func testMinorStepFrameModeSwitchesToPerFrame() {
+        XCTAssertEqual(
+            ZoomTimelineGeometry.rulerMinorStep(major: 1, frameGridActive: true, fps: 30),
+            1.0 / 30.0, accuracy: 1e-12, "帧级细分切换为逐帧")
+        XCTAssertEqual(
+            ZoomTimelineGeometry.rulerMinorStep(major: 0.5, frameGridActive: true, fps: 60),
+            1.0 / 60.0, accuracy: 1e-12)
+    }
+
+    // MARK: 刻度枚举（标尺刻度与格线共用同一 x 源）
+
+    func testTickTimesEnumeratesSpanPlusMajorBleed() {
+        // offset = 0：0, 0.5, …, 11.0（span 10 + major 1 出血）→ 23 条，与旧标尺循环同口径
+        let times = ZoomTimelineGeometry.tickTimes(
+            offset: 0, visibleSpan: 10, step: 0.5, major: 1, pxPerSec: 100)
+        XCTAssertEqual(times.first, 0, "offset = 0 从 0 起（旧循环同口径）")
+        XCTAssertEqual(times.last ?? -1, 11.0, accuracy: 1e-9, "上界 = span + major（出血）")
+        XCTAssertEqual(times.count, 23)
+    }
+
+    func testTickTimesCoversPannedRightEdge() {
+        // offset = 3：旧循环上界漏乘 offset，平移后右侧大半无刻度；现上界含 offset。
+        let panned = ZoomTimelineGeometry.tickTimes(
+            offset: 3, visibleSpan: 10, step: 0.5, major: 1, pxPerSec: 100)
+        XCTAssertEqual(panned.last ?? -1, 14.0, accuracy: 1e-9,
+                       "上界 = offset + span + major（平移后右缘补齐）")
+        XCTAssertTrue(panned.allSatisfy { $0.truncatingRemainder(dividingBy: 0.5).magnitude < 1e-9 },
+                      "仍落步进格上")
+    }
+
+    func testTickTimesZeroStepDegradesToEmpty() {
+        XCTAssertTrue(ZoomTimelineGeometry.tickTimes(
+            offset: 0, visibleSpan: 10, step: 0, major: 1, pxPerSec: 100).isEmpty,
+                      "零步长退化 → 空（不无限循环）")
+        XCTAssertTrue(ZoomTimelineGeometry.tickTimes(
+            offset: 0, visibleSpan: 10, step: .nan, major: 1, pxPerSec: 100).isEmpty,
+                      "非有限步长退化 → 空")
+    }
+
+    // MARK: 轨道区格线几何（ruler 底 → 视图底、1px、与细分刻度同位）
+
+    func testGridlineRectsAlignWithMinorTicks() {
+        let rects = ZoomTimelineGeometry.gridlineRects(
+            tickXs: [0, 16.666_7, 33.333_3], rulerTop: 140)
+        XCTAssertEqual(rects.count, 3)
+        XCTAssertEqual(rects[0], CGRect(x: -0.5, y: 0, width: 1, height: 140),
+                       "x − 0.5 落像素缝、全高 rulerTop、1px 宽")
+        XCTAssertEqual(rects[1], CGRect(x: 16.166_7, y: 0, width: 1, height: 140))
+        XCTAssertEqual(rects[2], CGRect(x: 32.833_3, y: 0, width: 1, height: 140))
+    }
+
+    // MARK: 刻度高度常量（jy.png 对照微调）
+
+    func testRulerTickHeights() {
+        XCTAssertEqual(ZoomTimelineGeometry.rulerMajorTickHeight, 14, "主刻度 10 → 14pt")
+        XCTAssertEqual(ZoomTimelineGeometry.rulerMinorTickHeight, 7, "细分 5 → 7pt")
+        XCTAssertEqual(ZoomTimelineGeometry.frameTickHeight, 4, "帧级细分 1px × 4pt（行为级）")
+        XCTAssertEqual(ZoomTimelineGeometry.frameGridMinPxPerFrame, 6, "帧级阈值钉死")
+    }
+
+    // MARK: 生效帧率取数（.source → 30，改档按档）
+
+    @MainActor
+    func testEffectiveFPSResolvesChoiceWithSourceFallback30() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("GridlineFPS-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let item = RecordingFileMetadata(
+            id: directory.appendingPathComponent("帧率.mp4"),
+            url: directory.appendingPathComponent("帧率.mp4"),
+            name: "帧率.mp4", sizeBytes: 0, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+
+        XCTAssertEqual(model.effectiveFPS, 30, ".source（fpsChoice.fps == nil）按源 30")
+        model.fpsChoice = .fps60
+        XCTAssertEqual(model.effectiveFPS, 60, "改档按档")
+        model.fpsChoice = .fps24
+        XCTAssertEqual(model.effectiveFPS, 24)
+        model.fpsChoice = .fps30
+        XCTAssertEqual(model.effectiveFPS, 30)
+        model.fpsChoice = .source
+        XCTAssertEqual(model.effectiveFPS, 30, "回 .source 再落 30")
+    }
+}

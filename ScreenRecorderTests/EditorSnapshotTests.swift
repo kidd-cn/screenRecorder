@@ -854,6 +854,188 @@ final class EditorSnapshotTests: XCTestCase {
         XCTAssertGreaterThan(summary.distinctColors, 16, "工具栏有内容（纯背景 = 1 种颜色）")
     }
 
+    /// Task 19b 时间线格线快照（jy.png + 02.png 双参照）：时间线画布独立离屏渲染
+    ///（不经整窗——缩放量级须精确可控；暗色 appearance 与参照一致）。两张：
+    /// - 秒级穿透：12s 夹具、画布 1000pt、zoom 1 → 83.3pt/s（major=1s 档、细分 0.2s
+    ///   格线 alpha 0.10；pxPerFrame = 2.8 < 6 → 帧级关）→ `2026-12-04-gridlines.png`；
+    /// - 帧级放大：zoom 3 → 250pt/s（major=0.5s 档、pxPerFrame = 8.33 ≥ 6 → 标尺细分
+    ///   切逐帧 1px×4pt + 帧格线 alpha 0.06）→ `2026-12-04-framegrid.png`。
+    /// 故意不 loadFilmstrip——空白轨道区最能看格线（生产中被片段内容覆盖，只在空白区可见）。
+    /// 测试宿主沙盒禁写 docs/ → PNG 走 xcresult 附件（keepAlways）导出后拷贝。
+    /// 帧级格线样式为**行为级实现，待帧级参照图校准**。
+    @MainActor
+    func testTimelineGridlinesSnapshot() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("EditorSnapshot-Gridlines-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("格线快照.mp4")
+        try await ColorRampMovieFixture.makeMovie(at: url, seconds: 12)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        XCTAssertEqual(model.timelineDuration, 12, accuracy: 0.2, "12s 夹具装载")
+
+        let canvasSize = CGSize(width: 1000, height: 160)
+
+        // ── 秒级穿透（major=1s 档，jy.png 同缩放量级）──
+        let secondsPxPerSec = canvasSize.width / 12 // zoom 1
+        XCTAssertEqual(ZoomTimelineGeometry.rulerInterval(pxPerSec: secondsPxPerSec), 1,
+                       "83.3pt/s → major=1s 档")
+        XCTAssertFalse(ZoomTimelineGeometry.isFrameGridActive(
+            pxPerSec: secondsPxPerSec, fps: model.effectiveFPS),
+            "pxPerFrame = 2.8 < 6 → 帧级关（秒级 0.2s 格线）")
+        let secondsPng = try renderTimelineCanvas(model: model, zoom: 1, size: canvasSize)
+        try attachGridlineSnapshot(secondsPng, name: "2026-12-04-gridlines.png")
+
+        // 音频子行空白带逐列亮度分析（位图已平铺暗底——白系格线墨在 RGB 强信号）。
+        // 格线列偏离背景基线（中位数）。变异验证：去掉轨道区格线绘制 → 检出列数塌到
+        // ~0 → 红（实测变异检出 0/0、恢复后 158/238）。
+        let secondsLane = try audioLaneColumnLuminances(png: secondsPng, canvasSize: canvasSize)
+        let secondsDetect = detectGridlineColumns(secondsLane, threshold: 4)
+        print("GRIDLINE_SNAPSHOT seconds: columns=\(secondsLane.count) detected=\(secondsDetect.count) "
+            + "maxDelta=\(String(format: "%.2f", secondsDetect.maxDelta))")
+        XCTAssertGreaterThanOrEqual(secondsDetect.count, 40,
+            "秒级格线 60 条（每 0.2s @16.7pt）应在音频子行带检出 ≥40 列")
+
+        // ── 帧级放大（pxPerFrame ≥ 6）──
+        model.timelineZoom = 3
+        let framePxPerSec = canvasSize.width * 3 / 12 // zoom 3 → 250pt/s
+        XCTAssertEqual(ZoomTimelineGeometry.rulerInterval(pxPerSec: framePxPerSec), 0.5,
+                       "250pt/s → major=0.5s 档（选档规则不动）")
+        XCTAssertTrue(ZoomTimelineGeometry.isFrameGridActive(
+            pxPerSec: framePxPerSec, fps: model.effectiveFPS),
+            "pxPerFrame = 8.33 ≥ 6 → 帧级开")
+        let framePng = try renderTimelineCanvas(model: model, zoom: 3, size: canvasSize)
+        try attachGridlineSnapshot(framePng, name: "2026-12-04-framegrid.png")
+        let frameLane = try audioLaneColumnLuminances(png: framePng, canvasSize: canvasSize)
+        let frameDetect = detectGridlineColumns(frameLane, threshold: 4)
+        print("GRIDLINE_SNAPSHOT frame: columns=\(frameLane.count) detected=\(frameDetect.count) "
+            + "maxDelta=\(String(format: "%.2f", frameDetect.maxDelta))")
+        XCTAssertGreaterThanOrEqual(frameDetect.count, 80,
+            "帧级格线 ~125 条（每帧 @8.3pt）应检出 ≥80 列")
+    }
+
+    // MARK: 时间线画布离屏渲染（Task 19b 快照夹具）
+
+    /// 时间线画布单独成窗离屏渲染（暗色 appearance；画布铺满内容区，尺寸即请求值）。
+    @MainActor
+    private func renderTimelineCanvas(model: ZoomEditorModel, zoom: Double,
+                                      size: CGSize) throws -> Data {
+        model.timelineZoom = zoom
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: size.width, height: size.height),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.isReleasedWhenClosed = false
+        let canvas = ZoomTimelineCanvas()
+        canvas.model = model
+        window.contentView = canvas
+        defer { window.contentView = nil }
+        spin(0.2) // appearance 传播 / 布局落位
+        let bounds = canvas.bounds
+        print("GRIDLINE_SNAPSHOT canvas bounds=\(bounds) scale=\(window.backingScaleFactor)")
+        guard abs(bounds.width - size.width) < 1, abs(bounds.height - size.height) < 1 else {
+            throw EditorSnapshot.SnapshotError.contentViewNotSized(bounds)
+        }
+        guard let rep = canvas.bitmapImageRepForCachingDisplay(in: bounds) else {
+            throw EditorSnapshot.SnapshotError.noBitmapRep
+        }
+        canvas.cacheDisplay(in: bounds, to: rep)
+        // 平铺到不透明暗底（生产中画布叠在 controlBackgroundColor 卡面上，画布自身背景
+        // 是半透明白系墨——透明位图直接看会全幅发白；jy.png 对照须与 App 观感同底色）。
+        // 走裸 CGContext（实测 `NSGraphicsContext(bitmapImageRep:)` 在本环境恒 nil）。
+        let pixelsWide = rep.pixelsWide, pixelsHigh = rep.pixelsHigh
+        let bytesPerRow = pixelsWide * 4
+        let byteCount = bytesPerRow * pixelsHigh
+        let memory = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
+        memory.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+        defer { memory.deallocate() }
+        let srgb = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB), "sRGB 色彩空间")
+        let context = try XCTUnwrap(CGContext(
+            data: memory, width: pixelsWide, height: pixelsHigh,
+            bitsPerComponent: 8, bytesPerRow: bytesPerRow, space: srgb,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), "平铺位图上下文")
+        let appearance = try XCTUnwrap(NSAppearance(named: .darkAqua), "暗色 appearance")
+        var backdrop = NSColor.controlBackgroundColor.cgColor
+        appearance.performAsCurrentDrawingAppearance {
+            backdrop = NSColor.controlBackgroundColor.cgColor
+        }
+        context.setFillColor(backdrop)
+        context.fill(CGRect(x: 0, y: 0, width: pixelsWide, height: pixelsHigh))
+        if let cg = rep.cgImage {
+            context.interpolationQuality = .none
+            context.draw(cg, in: CGRect(x: 0, y: 0, width: pixelsWide, height: pixelsHigh))
+        }
+        var plane: UnsafeMutablePointer<UInt8>? = memory.assumingMemoryBound(to: UInt8.self)
+        guard let flat = NSBitmapImageRep(
+            bitmapDataPlanes: &plane, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: bytesPerRow, bitsPerPixel: 32),
+            let data = flat.representation(using: .png, properties: [:]), !data.isEmpty else {
+            throw EditorSnapshot.SnapshotError.emptyPNG
+        }
+        return data
+    }
+
+    /// PNG 落盘（尽力）+ xcresult 附件（keepAlways——沙盒下可靠取图通道）。
+    @MainActor
+    private func attachGridlineSnapshot(_ png: Data, name: String) throws {
+        let outputDirectory = EditorSnapshotTests.outputDirectory
+        try? FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        try? png.write(to: outputDirectory.appendingPathComponent(name))
+        print("GRIDLINE_SNAPSHOT_PNG=\((outputDirectory.appendingPathComponent(name)).path) bytes=\(png.count)")
+        let attachment = XCTAttachment(uniformTypeIdentifier: "public.png", name: name, payload: png)
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    /// 音频子行（画布底部 16pt）逐设备列平均亮度（0-255）：位图已平铺到不透明暗底，
+    /// 白系格线墨在 RGB 通道强信号（alpha 0.10 → Δ≈+22、0.06 → Δ≈+13）。避开左右
+    /// 3pt（播放头/teal 竖边）与子行上缘 1pt（分界细线）、视图底缘 0.5pt。
+    private func audioLaneColumnLuminances(png: Data, canvasSize: CGSize) throws -> [Double] {
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
+        guard let base = rep.bitmapData, rep.bitsPerSample == 8, !rep.isPlanar else { return [] }
+        let bytesPerPixel = rep.bitsPerPixel / 8
+        let bytesPerRow = rep.bytesPerRow
+        let deviceScale = CGFloat(rep.pixelsHigh) / canvasSize.height
+        let marginX = Int(3 * deviceScale)
+        let y0 = rep.pixelsHigh - Int(16 * deviceScale) + Int(1 * deviceScale)
+        let y1 = rep.pixelsHigh - Int(0.5 * deviceScale)
+        guard y0 < y1 else { return [] }
+        var result: [Double] = []
+        result.reserveCapacity(rep.pixelsWide)
+        for x in marginX..<(rep.pixelsWide - marginX) {
+            var sum = 0.0
+            for y in y0..<y1 {
+                let pixel = base + y * bytesPerRow + x * bytesPerPixel
+                sum += (Double(pixel[0]) + Double(pixel[1]) + Double(pixel[2])) / 3
+            }
+            result.append(sum / Double(y1 - y0))
+        }
+        return result
+    }
+
+    /// 格线检出：列亮度偏离全列中位数（= 空白背景基线）超过阈值（0-255）的设备列数。
+    private func detectGridlineColumns(_ luminances: [Double],
+                                       threshold: Double) -> (count: Int, maxDelta: Double) {
+        guard !luminances.isEmpty else { return (0, 0) }
+        let sorted = luminances.sorted()
+        let baseline = sorted[sorted.count / 2]
+        var count = 0
+        var maxDelta = 0.0
+        for value in luminances {
+            let delta = abs(value - baseline)
+            if delta > threshold { count += 1 }
+            maxDelta = max(maxDelta, delta)
+        }
+        return (count, maxDelta)
+    }
+
     /// 小步推进主运行循环（探针是同步函数，不能 await）。
     private func spin(_ seconds: TimeInterval) {
         let deadline = Date().addingTimeInterval(seconds)

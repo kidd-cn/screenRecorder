@@ -530,6 +530,11 @@ final class ZoomEditorModel: ObservableObject {
         }
     }
 
+    /// 当前生效帧率（时间线帧格线取数，Task 19b）：改档按档；`.source`（`fpsChoice.fps`
+    /// == nil）按源 30——`RecordingFileMetadata` 不含源真实帧率字段，30 与 timecode
+    /// 缺省帧率同口径（brief 裁定）。
+    var effectiveFPS: Double { Double(fpsChoice.fps ?? 30) }
+
     /// 分辨率档位：`ExportVideoOptions.maxHeight` 集合 {nil(源), 1080, 720} 的 Pickable
     /// 映射（渲染侧只降不升——CompressionSheet 同档位族）。
     enum HeightChoice: Hashable {

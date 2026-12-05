@@ -233,6 +233,55 @@ enum ZoomTimelineGeometry {
         return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
+    // MARK: 时间线格线（Task 19b：jy.png 秒级穿透轨道区 + 帧级行为级）
+
+    /// 刻度高度（jy.png 对照微调：实测细分 ≈ 主刻度一半以上）。帧级细分 4pt 为
+    /// **行为级推断**（两张参照均未放大到帧级——brief 裁定，待帧级参照图校准）。
+    static let rulerMajorTickHeight: CGFloat = 14
+    static let rulerMinorTickHeight: CGFloat = 7
+    static let frameTickHeight: CGFloat = 4
+
+    /// 帧级格线启用阈值：帧间距 <6pt 时逐帧线粘连成面、无信息量（行为级推断，brief 裁定）。
+    static let frameGridMinPxPerFrame: CGFloat = 6
+
+    /// 帧级格线开关（纯函数）：`pxPerFrame = pxPerSec / fps ≥ 6`；fps ≤ 0 关（退化保护）。
+    static func isFrameGridActive(pxPerSec: CGFloat, fps: Double) -> Bool {
+        guard fps > 0, pxPerSec.isFinite else { return false }
+        return pxPerSec / CGFloat(fps) >= frameGridMinPxPerFrame
+    }
+
+    /// 标尺细分步长（纯函数）：帧级 = 逐帧（1/fps——0.2s 细分在帧级已过密无意义，brief
+    /// 裁定切换）；秒级 = 剪映现状 major/5（两参照细分密度口径不一致，brief 裁定维持）。
+    static func rulerMinorStep(major: TimeInterval, frameGridActive: Bool, fps: Double) -> TimeInterval {
+        frameGridActive ? 1.0 / max(fps, 1) : major / 5
+    }
+
+    /// 可见刻度时间序列（纯函数，标尺刻度与轨道区格线共用同一 x 源）：起点取可见窗
+    /// （含 ±40pt 出血）内第一个步进格（0 起时与旧标尺循环同口径），上界 =
+    /// `offset + visibleSpan + major`——旧循环上界漏乘 offset，平移后右侧大半 ruler/轨道区
+    /// 无刻度（zoom > 1 平移即现；本函数修正供绘制侧共用，offset = 0 时序列与旧循环逐条相同）。
+    static func tickTimes(offset: TimeInterval, visibleSpan: TimeInterval,
+                          step: TimeInterval, major: TimeInterval,
+                          pxPerSec: CGFloat) -> [TimeInterval] {
+        guard step > 0, step.isFinite, pxPerSec.isFinite, pxPerSec > 0 else { return [] }
+        let bleed = 40 / pxPerSec // 与绘制侧 x 出血窗（±40pt）同口径
+        let first = max(0, ((offset - bleed) / step).rounded(.down) * step)
+        let last = offset + visibleSpan + major
+        var times: [TimeInterval] = []
+        var tick = first
+        while tick <= last {
+            times.append(tick)
+            tick += step
+        }
+        return times
+    }
+
+    /// 轨道区格线矩形（纯函数，钉测与绘制共用）：每条 ruler 底 → 视图底（非翻转坐标
+    /// [0, rulerTop]）、1px 宽（x − 0.5 落像素缝，与细分刻度同位）。
+    static func gridlineRects(tickXs: [CGFloat], rulerTop: CGFloat) -> [CGRect] {
+        tickXs.map { CGRect(x: $0 - 0.5, y: 0, width: 1, height: max(rulerTop, 0)) }
+    }
+
     /// 波形桶区间（纯函数，含越界钳制）：源时间区间 → bucket 下标闭区间；两端钳进
     /// [0, count-1]（音轨可短于视频——钳一端后交换会越界，2026-11-21 draw 崩溃根因）。
     /// count ≤ 0 → nil。
@@ -444,31 +493,52 @@ final class ZoomTimelineCanvas: NSView {
         let rulerTop = bounds.height - ZoomTimelineGeometry.rulerHeight // ruler 底缘（y 向上）
         let laneCenter = ZoomTimelineGeometry.audioLaneHeight / 2
 
-        // ── 时间刻度尺（剪映 01.png：主刻度标签 + 细分刻度，画在顶部 20pt 带）──
+        // ── 时间刻度尺 + 轨道区格线（剪映 jy.png 像素复刻·Task 19b）──
         let pxPerSecRuler = scale
         let major = ZoomTimelineGeometry.rulerInterval(pxPerSec: pxPerSecRuler)
-        let minor = major / 5
+        // 帧级（pxPerFrame ≥ 6）：细分切逐帧刻度 + 帧格线（行为级，待帧级参照图校准）；
+        // 秒级细分维持 major/5（两参照细分密度口径不一致，brief 裁定）。
+        let frameGrid = ZoomTimelineGeometry.isFrameGridActive(
+            pxPerSec: pxPerSecRuler, fps: model.effectiveFPS)
+        let minor = ZoomTimelineGeometry.rulerMinorStep(
+            major: major, frameGridActive: frameGrid, fps: model.effectiveFPS)
         let visibleSpan = Double(bounds.width) / max(pxPerSecRuler, 0.001)
+        let ticks = ZoomTimelineGeometry.tickTimes(
+            offset: offset, visibleSpan: visibleSpan, step: minor, major: major,
+            pxPerSec: pxPerSecRuler)
+            .map { (time: $0, x: ZoomTimelineGeometry.timeToX($0, pxPerSec: pxPerSecRuler, offset: offset)) }
+            .filter { $0.x >= -40 && $0.x <= bounds.width + 40 }
+
+        // 轨道区格线（jy.png 秒级穿透）：每个细分刻度位置一条，ruler 底 → 视图底、
+        // 1px，画在**最底层**（背景后、红块/缩略图/波形/块之前）——被片段内容覆盖，
+        // 只在空白轨道区可见。帧级 alpha 0.06 比秒级 0.10 更淡。
+        NSColor.secondaryLabelColor.withAlphaComponent(frameGrid ? 0.06 : 0.10).setFill()
+        for rect in ZoomTimelineGeometry.gridlineRects(
+            tickXs: ticks.map(\.x), rulerTop: rulerTop) {
+            NSBezierPath(rect: rect).fill()
+        }
+
+        // 标尺刻度与标签（主刻度 14pt / 细分 7pt——jy.png 实测细分 ≈ 主刻度一半以上；
+        // 帧级细分 = 逐帧 1px × 4pt；主刻度与标签逻辑不变）
         let rulerFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        var tick: TimeInterval = 0
-        while tick <= visibleSpan + major {
-            let x = ZoomTimelineGeometry.timeToX(tick, pxPerSec: pxPerSecRuler, offset: offset)
-            guard x >= -40, x <= bounds.width + 40 else { tick += minor; continue }
-            let isMajor = abs(tick.truncatingRemainder(dividingBy: major)) < 1e-6
-                || abs(tick.truncatingRemainder(dividingBy: major) - major) < 1e-6
+        for tick in ticks {
+            let isMajor = abs(tick.time.truncatingRemainder(dividingBy: major)) < 1e-6
+                || abs(tick.time.truncatingRemainder(dividingBy: major) - major) < 1e-6
             NSColor.secondaryLabelColor.withAlphaComponent(isMajor ? 0.8 : 0.35).setFill()
             NSBezierPath(rect: CGRect(
-                x: x - 0.5, y: rulerTop,
-                width: 1, height: isMajor ? 10 : 5)).fill()
+                x: tick.x - 0.5, y: rulerTop,
+                width: 1,
+                height: isMajor ? ZoomTimelineGeometry.rulerMajorTickHeight
+                    : frameGrid ? ZoomTimelineGeometry.frameTickHeight
+                    : ZoomTimelineGeometry.rulerMinorTickHeight)).fill()
             if isMajor {
-                let label = ZoomTimelineGeometry.rulerLabel(tick) as NSString
+                let label = ZoomTimelineGeometry.rulerLabel(tick.time) as NSString
                 let attributes: [NSAttributedString.Key: Any] = [
                     .font: rulerFont, .foregroundColor: NSColor.secondaryLabelColor]
                 let size = label.size(withAttributes: attributes)
-                label.draw(at: CGPoint(x: x + 4, y: rulerTop + 4), withAttributes: attributes)
+                label.draw(at: CGPoint(x: tick.x + 4, y: rulerTop + 4), withAttributes: attributes)
                 _ = size
             }
-            tick += minor
         }
 
         // 轨道缩略图 filmstrip（剪映对齐·批次 3+4a）：槽位网格锚定**源时间**，成品轴
