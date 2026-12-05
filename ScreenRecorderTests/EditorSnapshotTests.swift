@@ -919,13 +919,14 @@ final class EditorSnapshotTests: XCTestCase {
             "帧级格线 ~125 条（每帧 @8.3pt）应检出 ≥80 列")
     }
 
-    /// 用户反馈修正快照：filmstrip 帧在视频带内**垂直居中**（不贴上缘）。画布 1000×156
-    ///（生产比例：标尺 20 / 视频带 120 / 音频子行 16）、12s 色带夹具抽帧 await 到位后
-    /// 离屏渲染 → `2026-12-05-filmstrip-center.png`。像素断言：探针列（第 10 槽位中心）
-    /// 含带中点的连续内容行范围 == 带行范围（满铺居中——帧顶 = 带顶 = 标尺底、帧底 =
-    /// 带底 = 音频子行上缘，几何上不存在「贴上缘悬空」形态）。
+    /// 用户裁定 letterbox 快照：filmstrip 帧按槽宽缩放、视频带内**垂直居中、上下留空**
+    ///（不再满铺裁切）。画布 1000×156（生产比例：标尺 20 / 视频带 120 / 音频子行 16）、
+    /// 12s 色带夹具抽帧 await 到位后离屏渲染 → `2026-12-05-filmstrip-letterbox.png`。
+    /// 像素断言：探针列（第 10 槽位中心）含带中点的连续内容段 = letterbox 帧高
+    ///（槽宽 ÷ 1.78 ≈ 47px，远小于带高 240px）且居中于带中点、带顶/带底为背景色留空。
+    /// 变异验证：槽位绘制改回 fill 满铺 → 内容段铺满带行 → 留空断言红。
     @MainActor
-    func testFilmstripVerticalCenterSnapshot() async throws {
+    func testFilmstripLetterboxSnapshot() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("EditorSnapshot-FilmstripCenter-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -949,9 +950,10 @@ final class EditorSnapshotTests: XCTestCase {
 
         let canvasSize = CGSize(width: 1000, height: 156) // 标尺 20 + 带 120 + 音频 16
         let png = try renderTimelineCanvas(model: model, zoom: 1, size: canvasSize)
-        try attachGridlineSnapshot(png, name: "2026-12-05-filmstrip-center.png")
+        try attachGridlineSnapshot(png, name: "2026-12-05-filmstrip-letterbox.png")
 
-        // 带行范围（2x）：view-pt [136, 16] → 位图行 [312 − 272, 312 − 32] = [40, 280]
+        // 带行范围（2x）：view-pt [136, 16] → 位图行 [40, 280]，带中点行 160。
+        // letterbox 帧高：槽宽 83.3px ÷ (320/180) ≈ 46.9px → 内容段 ≈ [137, 183]。
         let rep = try XCTUnwrap(NSBitmapImageRep(data: png), "PNG 解码")
         XCTAssertEqual(rep.pixelsHigh, 312, "2x 位图高度")
         let probeX = Int((10.5 * 0.5 * (1000.0 / 12.0)) * 2) // 第 10 槽位中心 ≈ 875px
@@ -964,18 +966,19 @@ final class EditorSnapshotTests: XCTestCase {
             if lum > 70 {
                 if let c = current { current = (c.lo, y) } else { current = (y, y) }
             } else if let c = current {
-                if c.lo <= 160 && 160 <= c.hi { run = c } // 只取含带中点（行 160）的连续段
+                if c.lo <= 160, 160 <= c.hi { run = c } // 只取含带中点（行 160）的连续段
                 current = nil
             }
         }
         if let c = current, c.lo <= 160, 160 <= c.hi { run = c }
-        let detected = try XCTUnwrap(run, "探针列应存在含带中点的连续内容段（缩略图）")
-        print("FILMSTRIP_CENTER probe x=\(probeX): content rows \(detected.lo)…\(detected.hi) "
-            + "(band rows 40…280)")
-        XCTAssertGreaterThanOrEqual(detected.lo, 36, "帧顶不高于带顶（行 40）− 容差")
-        XCTAssertLessThanOrEqual(detected.lo, 44, "帧顶贴带顶（行 40 ± 2pt）——居中/满铺，非贴上缘悬空")
-        XCTAssertGreaterThanOrEqual(detected.hi, 276, "帧底贴带底（行 280 ± 2pt）")
-        XCTAssertLessThanOrEqual(detected.hi, 284, "帧底不越音频子行（行 280）− 容差")
+        let detected = try XCTUnwrap(run, "探针列应存在含带中点的连续内容段（letterbox 帧）")
+        let center = (detected.lo + detected.hi) / 2
+        print("FILMSTRIP_LETTERBOX probe x=\(probeX): content rows \(detected.lo)…\(detected.hi) "
+            + "(band rows 40…280, expected ≈137…183)")
+        XCTAssertGreaterThan(detected.lo, 55, "带顶留空（行 40 与帧顶间有背景带）——非满铺")
+        XCTAssertLessThan(detected.hi, 265, "带底留空（行 280 与帧底间有背景带）——非满铺")
+        XCTAssertLessThan(detected.hi - detected.lo, 120, "帧高远小于带高（letterbox ≠ 满铺 240px）")
+        XCTAssertEqual(center, 160, accuracy: 6, "帧垂直居中（内容段中点 = 带中点 160）")
     }
 
     // MARK: 时间线画布离屏渲染（Task 19b 快照夹具）

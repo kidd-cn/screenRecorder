@@ -462,3 +462,43 @@ final class AspectFillCenteringTests: XCTestCase {
         XCTAssertEqual(rect2.midY, band.midY, "零宽退化仍垂直居中")
     }
 }
+
+/// letterbox 语义钉测（用户裁定：filmstrip 帧按槽宽缩放、视频带内垂直居中、上下留空，
+/// 不再满铺裁切）：`aspectFitRect`（槽位绘制唯一真源）整帧完整放入 target 双轴居中。
+final class AspectFitLetterboxTests: XCTestCase {
+    /// 视频带（生产比例 h=120）：strip 坐标 [16, 100]。
+    private let band = CGRect(x: 0, y: 16, width: 97, height: 84)
+
+    /// 横屏帧（16:9）→ 按槽宽缩放、带内垂直居中、上下留空（letterbox）。
+    func testFitWideImageLetterboxedCentered() {
+        let rect = ZoomTimelineGeometry.aspectFitRect(
+            imageSize: CGSize(width: 320, height: 180), in: band)
+        XCTAssertEqual(rect.width, 97, "宽图按槽宽缩放")
+        XCTAssertEqual(rect.height, 54.5625, accuracy: 0.5, "帧高 = 槽宽 ÷ 1.78（< 带高 84）")
+        XCTAssertEqual(rect.midY, band.midY, "垂直居中（帧中心 = 带中心）")
+        XCTAssertGreaterThan(rect.minY, band.minY, "带底留空（letterbox，非满铺贴带底）")
+        XCTAssertLessThan(rect.maxY, band.maxY, "带顶留空（letterbox，非贴上缘）")
+    }
+
+    /// 竖拍帧（9:16）→ fit 自然钳到带高（不溢出）、垂直居中、水平两侧留空。
+    func testFitTallImageClampedToBandHeightCentered() {
+        let rect = ZoomTimelineGeometry.aspectFitRect(
+            imageSize: CGSize(width: 180, height: 320), in: band)
+        XCTAssertEqual(rect.height, 84, "tall 帧钳到带高（不溢出兜底）")
+        XCTAssertEqual(rect.minY, band.minY, "高度贴带（钳制语义）")
+        XCTAssertEqual(rect.maxY, band.maxY)
+        XCTAssertEqual(rect.midY, band.midY, "垂直居中")
+        XCTAssertEqual(rect.midX, band.midX, "水平居中")
+        XCTAssertLessThan(rect.width, band.width, "宽 < 槽宽（两侧留空）")
+    }
+
+    /// 退化帧（零维）不崩、仍居中。
+    func testFitDegenerateImageStaysCentered() {
+        let rect = ZoomTimelineGeometry.aspectFitRect(
+            imageSize: CGSize(width: 320, height: 0), in: band)
+        XCTAssertEqual(rect.midY, band.midY, "零高退化仍垂直居中")
+        let rect2 = ZoomTimelineGeometry.aspectFitRect(
+            imageSize: CGSize(width: 0, height: 180), in: band)
+        XCTAssertEqual(rect2.midY, band.midY, "零宽退化仍垂直居中")
+    }
+}
