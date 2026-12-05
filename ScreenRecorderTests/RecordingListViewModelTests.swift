@@ -440,6 +440,102 @@ final class RecordingListViewModelTests: XCTestCase {
                       "编排成功路径照常（假件落盘）")
     }
 
+    // MARK: - 多源透传（Phase A-2：媒体池 + 来源 URL 经缝到渲染器）
+
+    /// 捕获多源参数的假渲染缝：实现协议基础重载（无缺省）+ 多源变体；记录经缝传入的
+    /// clips（用于验证 re-validate 携带媒体池）、mediaSources、poolSourceURLs，落一个
+    /// 非空真实文件返回（既有 fake 同纪律）。
+    private final class MultiSourceCapturingZoomRenderer: ZoomRendering {
+        let outputURL: URL
+        private let lock = NSLock()
+        private var capturedStorage:
+            (clips: [EditClip], mediaSources: [EditMediaSource], poolURLs: [String: URL])?
+        var captured: (clips: [EditClip], mediaSources: [EditMediaSource],
+                       poolURLs: [String: URL])? {
+            lock.lock()
+            defer { lock.unlock() }
+            return capturedStorage
+        }
+
+        init(outputURL: URL) { self.outputURL = outputURL }
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            options: ExportVideoOptions, progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            try Data("zoomed".utf8).write(to: outputURL)
+            return outputURL
+        }
+
+        func render(
+            sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+            transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+            blendMode: EditBlendMode, destinationURL: URL?, sourceVolume: Double,
+            mediaSources: [EditMediaSource], poolSourceURLs: [String: URL],
+            options: ExportVideoOptions, progress: @escaping (Double) -> Void
+        ) async throws -> URL {
+            lock.lock()
+            capturedStorage = (clips, mediaSources, poolSourceURLs)
+            lock.unlock()
+            try Data("zoomed".utf8).write(to: outputURL)
+            return outputURL
+        }
+    }
+
+    /// 整片导出：mediaSources / poolSourceURLs 经缝到达渲染器；且 `renderZoom` 内部的
+    /// re-validate 携带媒体池——池来源片段不被当悬空丢弃（评审点名的隐患；变异：
+    /// 去掉 re-validate 的 mediaSources → 捕获 clips 少一段 → 红）。
+    func testRenderZoomForwardsMediaSourcesAndPoolURLsToSeam() async throws {
+        let outputURL = directory.appendingPathComponent("多源透传_缩放.mp4")
+        let seam = MultiSourceCapturingZoomRenderer(outputURL: outputURL)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory),
+            durationProvider: { _ in 42.0 }, zoomRenderer: seam)
+        let item = makeItem(named: "多源透传.mp4")
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "b.mp4")
+        let poolURL = directory.appendingPathComponent("b.mp4")
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")]
+
+        await vm.renderZoom(
+            item, segments: [], clips: clips, mediaSources: [pool],
+            poolSourceURLs: ["pool-b": poolURL],
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264))
+
+        let captured = try XCTUnwrap(seam.captured, "多源变体应被调用（生产缝存在性）")
+        XCTAssertEqual(captured.mediaSources, [pool], "媒体池经缝透传")
+        XCTAssertEqual(captured.poolURLs, ["pool-b": poolURL], "来源 URL 解析结果经缝透传")
+        XCTAssertEqual(captured.clips.map(\.sourceID), [nil, "pool-b"] as [String?],
+                       "re-validate 携带媒体池——池来源片段不被当悬空丢弃")
+    }
+
+    /// 片段导出：poolSourceURLs 与文档媒体池经缝到达渲染器（子文档带池来源时不被
+    /// 重校验丢弃）。
+    func testRenderClipForwardsPoolSourceURLsAndDocumentMediaSources() async throws {
+        let outputURL = directory.appendingPathComponent("片段多源.mp4")
+        let seam = MultiSourceCapturingZoomRenderer(outputURL: outputURL)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory),
+            durationProvider: { _ in 42.0 }, zoomRenderer: seam)
+        let item = makeItem(named: "片段多源.mp4")
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "b.mp4")
+        let poolURL = directory.appendingPathComponent("b.mp4")
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool])
+
+        await vm.renderClip(
+            item, document: document, poolSourceURLs: ["pool-b": poolURL],
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264))
+
+        let captured = try XCTUnwrap(seam.captured, "多源变体应被调用")
+        XCTAssertEqual(captured.mediaSources, [pool], "文档媒体池经缝透传")
+        XCTAssertEqual(captured.poolURLs, ["pool-b": poolURL], "池来源 URL 经缝透传")
+        XCTAssertEqual(captured.clips.first?.sourceID, "pool-b",
+                       "片段重校验携带媒体池——池来源片段保留")
+    }
+
     // MARK: - 导出片段（02.png Task 10c 独立入口：不删原片、不清草稿、不走导出后动作）
 
     /// 遵从目标地址的假渲染缝：把 VM 经缝传入的 `destinationURL` 落成非空真实文件并原样返回

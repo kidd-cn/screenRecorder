@@ -224,9 +224,11 @@ enum OfflineZoomRenderer {
         sourceVolume: Double,
         fadeIn: TimeInterval, fadeOut: TimeInterval,
         keyframes: [EditKeyframe] = [],
-        blackGain: @escaping (TimeInterval) -> Double = { _ in 1 }
+        blackGain: @escaping (TimeInterval) -> Double = { _ in 1 },
+        poolSourceURLs: [String: URL] = [:]
     ) async throws -> PitchPreservedAudio {
         guard !clips.isEmpty else { throw RenderError.noRenderableSamples }
+        let resolution = EditSourceResolution(mainURL: sourceURL, poolURLs: poolSourceURLs)
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
         let timePitch = AVAudioUnitTimePitch()
@@ -243,12 +245,30 @@ enum OfflineZoomRenderer {
             .offline, format: renderFormat, maximumFrameCount: maximumFrameCount)
         engine.prepare()
         try engine.start()
-        let file = try AVAudioFile(forReading: sourceURL)
-        let fileFrames = AVAudioFrameCount(file.length)
-        let fileRate = file.processingFormat.sampleRate
-        let fileChannels = max(Int(file.processingFormat.channelCount), 1)
+        // 多源（Phase A-2）：逐来源打开 AVAudioFile，同源连续片段复用文件句柄。
+        var audioFiles: [String?: AVAudioFile] = [:]
+        var unavailableSources = Set<String?>()
+        func audioFile(for sourceID: String?) -> AVAudioFile? {
+            if let cached = audioFiles[sourceID] { return cached }
+            if unavailableSources.contains(sourceID) { return nil }
+            guard let url = resolution.url(for: sourceID) else {
+                NSLog("OfflineZoomRenderer: 变调音轨来源解析失败，片段按静音处理（%@）",
+                      sourceID ?? "主源")
+                unavailableSources.insert(sourceID)
+                return nil
+            }
+            guard let file = try? AVAudioFile(forReading: url) else {
+                NSLog("OfflineZoomRenderer: 变调音轨打开失败（无音轨/不可读），片段按静音处理（%@）",
+                      url.lastPathComponent)
+                unavailableSources.insert(sourceID)
+                return nil
+            }
+            audioFiles[sourceID] = file
+            return file
+        }
         var output: [Float] = []
-        output.reserveCapacity(Int((CMTimeGetSeconds(try await AVURLAsset(url: sourceURL).load(.duration)) * targetRate).rounded(.up)) * 2)
+        let expectedDuration = clips.reduce(0) { $0 + $1.displayDuration }
+        output.reserveCapacity(Int((expectedDuration * targetRate).rounded(.up)) * 2)
         try player.play()
         for clip in clips {
             // 定格/倒放段：音频静音（Task 8）——追加 displayDuration × targetRate 帧零，
@@ -263,9 +283,27 @@ enum OfflineZoomRenderer {
             }
             let clipSourceFrames = clip.sourceEnd - clip.sourceStart
             guard clipSourceFrames > 0.05 else { continue }
+            // 来源不可用（解析失败 / 视频纯文件无音轨）：按片段显示时长补静音，保持
+            // 整条音轨与成片等长（不因一个来源塌缩整轨）。
+            guard let file = audioFile(for: clip.sourceID) else {
+                let silenceFrames = Int((clip.displayDuration * targetRate).rounded(.up))
+                output.append(contentsOf: [Float](repeating: 0, count: silenceFrames * 2))
+                continue
+            }
+            let fileFrames = AVAudioFrameCount(file.length)
+            let fileRate = file.processingFormat.sampleRate
             let startFrame = AVAudioFramePosition(max(clip.sourceStart, 0) * fileRate)
+            guard startFrame < AVAudioFramePosition(fileFrames) else {
+                let silenceFrames = Int((clip.displayDuration * targetRate).rounded(.up))
+                output.append(contentsOf: [Float](repeating: 0, count: silenceFrames * 2))
+                continue
+            }
             let frameCount = AVAudioFrameCount(min(clipSourceFrames * fileRate, Double(fileFrames) - Double(startFrame)))
-            guard frameCount > 0 else { continue }
+            guard frameCount > 0 else {
+                let silenceFrames = Int((clip.displayDuration * targetRate).rounded(.up))
+                output.append(contentsOf: [Float](repeating: 0, count: silenceFrames * 2))
+                continue
+            }
             timePitch.rate = Float(clip.speed)
             let expectedOutputFrames = AVAudioFrameCount((Double(frameCount) / fileRate / clip.speed * targetRate).rounded(.up))
             player.scheduleSegment(
@@ -952,28 +990,81 @@ enum OfflineZoomRenderer {
         }
     }
 
+    /// 单个来源的几何/轨道上下文（多源 Phase A-2）：逐片段 reader 按片段来源取用；
+    /// preferredTransform 归位口径与单源既有实现逐项一致（本应用成片恒 identity）。
+    private struct SourceContext {
+        let sourceID: String?
+        let url: URL
+        let asset: AVURLAsset
+        let duration: TimeInterval
+        let videoTrack: AVAssetTrack
+        let orientedSize: CGSize
+        let orientedTransform: CGAffineTransform
+        let audioTracks: [AVAssetTrack]
+        let nominalFrameRate: Double
+    }
+
+    /// 多源 PCM 归一：首条可解码音轨的采样率/声道（各来源 reader 输出统一到该格式，
+    /// 才能喂给同一个 AAC 写输入）。无可用音轨 → nil（沿用来源原格式）。
+    private static func firstDecodableAudioFormat(
+        contexts: [SourceContext]
+    ) async -> (rate: Double, channels: Int)? {
+        for context in contexts {
+            for track in context.audioTracks {
+                guard let descriptions = try? await track.load(.formatDescriptions),
+                      let description = descriptions.first,
+                      let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+                      asbd.mSampleRate > 0 else { continue }
+                return (Double(asbd.mSampleRate), max(Int(asbd.mChannelsPerFrame), 1))
+            }
+        }
+        return nil
+    }
+
+    /// 音轨 reader 输出设置（LPCM 16-bit 交错）。多源时追加采样率/声道让 reader 统一
+    /// 重采样；单源（commonFormat nil）与既有设置逐位一致。
+    private static func audioReaderSettings(
+        commonFormat: (rate: Double, channels: Int)?
+    ) -> [String: Any] {
+        var settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        if let commonFormat {
+            settings[AVSampleRateKey] = commonFormat.rate
+            settings[AVNumberOfChannelsKey] = commonFormat.channels
+        }
+        return settings
+    }
+
     // MARK: - 渲染
 
     /// 录像 → 缩放/剪辑成片 MP4（剪辑 v2 片段流）。`segments`/`clips` 各先经 validate
-    /// 规整；clips 空 = 全程恒等直通转码。折叠语义：clips 定义成品轨——源帧 PTS t 经
-    /// `EditDocument.outputTime(t)` 映射（裁掉区间 nil = 跳帧；速度 ≠ 1 由映射折算），
-    /// 缩放段照常在源时间轴上查找变换（映射不动源坐标语义）。含剪辑痕迹 → 输出命名
-    /// `_剪辑.mp4`，否则 `_缩放.mp4`。画面变换逐帧取 `effectiveTransform(atOutputTime:)`
+    /// 规整；clips 空 = 全程恒等直通转码。
+    /// **逐片段驱动（多源拼接 Phase A-2）**：按 `compositionPlacements` 顺序为每个片段
+    /// 打开其来源（`sourceID` → `poolSourceURLs`；nil = 主源）的 `AVAssetReader`，读取
+    /// `[sourceStart, sourceEnd)`；输出的 PTS = `outputStart + (源时间 − sourceStart)/speed`。
+    /// 同一来源的连续片段复用 reader（源区间回跳/换源才重开）。来源解析失败（池 URL 缺失）
+    /// 的片段跳过并记日志——其余片段正常导出、输出时间线前移。缩放段仍锚在**主源时间轴**
+    ///（池来源片段不套主源缩放段——两套源时间轴不可混用）。含剪辑痕迹 → `_剪辑.mp4`，
+    /// 否则 `_缩放.mp4`。画面变换逐帧取 `effectiveTransform(atOutputTime:)`
     ///（变换关键帧插值覆盖，无关键帧 = 静态原样）；`blendMode`（02.png 混合）走
     /// applyingFrameTransform 尾部分派（normal = 既有填黑合成不变）。
-    /// 定格/倒放（02.png Task 7）：reader 顺序读不到逆序帧、也读不到定格段——两者经
-    /// `synthesizedFramePlan` 按源帧率铺成合成帧计划，渲染循环在每个将写入的 reader 帧前
-    /// 与 reader 耗尽后 `flushSynthFrames` 穿插写入（generator 取源帧 → 同一 CI 变换/混合/
-    /// 调整链 → adaptor）；倒放段的 reader 样本由 `isSynthesizedSourceTime` 丢弃闸拦下
-    ///（否则降序 PTS 喂 writer 会失败/花屏——本任务正确性核心）。含定格/倒放的文档音轨
-    /// 整条走离线渲染器（定格/倒放段静音窗口由 `renderPitchPreservedAudio` 内落地，Task 8）；
-    /// 无定格/倒放时计划为空、渲染路径零变化。
+    /// 定格/倒放（02.png Task 7）：经 `synthesizedFramePlan` 铺成合成帧计划，渲染循环按
+    /// 输出时刻穿插写入；generator **按片段来源**取帧（跨源合成段取对应来源 asset）。
+    /// 含定格/倒放的文档音轨整条走离线渲染器（`renderPitchPreservedAudio` 逐来源打开
+    /// AVAudioFile；定格/倒放段静音窗口同函数内落地，Task 8）。
     /// `destinationURL`（02.png Task 10c 导出片段）：nil → 既有命名分流逐位不变（含剪辑痕迹
     /// `_剪辑.mp4` / 纯缩放段 `_缩放.mp4`）；非 nil → 直接用该地址（调用方负责保证不冲突，
     /// 片段导出经 `clipDestinationURL` 取无冲突地址）——只换落盘位置，渲染语义不变。
-    /// `sourceVolume`（Task 18b 原声音量接线）：0…1，构造 `editDocument` 时传入——两条音频
-    /// 路径按各自既有机制消费（pitch 离线路径逐帧增益、reader PCM 路径 `scaledAudioSample`
-    /// 逐包缩放），默认 1 = 既有调用零改动，0 = 消除原声。
+    /// `sourceVolume`（Task 18b 原声音量接线）：0…1，构造有效文档时传入——两条音频路径按
+    /// 各自既有机制消费（pitch 离线路径逐帧增益、reader PCM 路径 `scaledAudioSample` 逐包
+    /// 缩放），默认 1 = 既有调用零改动，0 = 消除原声。
+    /// `mediaSources` / `poolSourceURLs`（多源 Phase A-2）：媒体池用于 re-validate 不丢
+    /// 带 sourceID 的片段；解析结果供逐片段打开来源。默认空 = 主源行为逐位不变。
     /// `context` 供 headless 测试注入软件渲染上下文。
     static func render(sourceURL: URL, segments: [ZoomSegment], clips: [EditClip]? = nil,
                        keyframes: [EditKeyframe] = [], transitions: [Int: EditTransition] = [:],
@@ -988,6 +1079,7 @@ enum OfflineZoomRenderer {
                        progress: @escaping (Double) -> Void,
                        context: CIContext = CIContext(options: [.useSoftwareRenderer: false])) async throws -> URL {
         let timeline = ZoomSegment.validate(segments)
+        let resolution = EditSourceResolution(mainURL: sourceURL, poolURLs: poolSourceURLs)
         // clips nil = 未剪辑（全程直通，纯缩放渲染兼容）；[] = 无内容保留（全删 →
         // noRenderableSamples）；非空 = 片段流成品轨。
         // 多源（Phase A-2）：re-validate 必须携带 mediaSources——漏带会让带 sourceID 的
@@ -999,81 +1091,141 @@ enum OfflineZoomRenderer {
                                                adjust: adjust, blendMode: blendMode,
                                                mediaSources: mediaSources))
         }
-        let validatedClips = validatedDocument?.clips
-        let validatedTransitions = validatedDocument?.transitions ?? [:]
         let push = ExportCore.deduplicatedProgress(progress)
-        let asset = AVURLAsset(url: sourceURL)
 
-        guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+        // 主源存在性/时长（既有防线；输出画布在多源下取首个有效片段的来源）。
+        let mainAsset = AVURLAsset(url: sourceURL)
+        guard try await mainAsset.loadTracks(withMediaType: .video).first != nil else {
             throw ExportError.emptySource
         }
-        let durationSeconds = CMTimeGetSeconds(try await asset.load(.duration))
+        let durationSeconds = CMTimeGetSeconds(try await mainAsset.load(.duration))
         guard durationSeconds.isFinite, durationSeconds > 0 else { throw ExportError.emptySource }
-        let editDocument = EditDocument(
-            clips: validatedClips ?? EditDocument.initial(duration: durationSeconds).clips,
+
+        let namingDocument = EditDocument(
+            clips: validatedDocument?.clips ?? EditDocument.initial(duration: durationSeconds).clips,
             zoomSegments: [], sourceVolume: sourceVolume, keyframes: keyframes,
-            transitions: validatedTransitions, transform: transform, adjust: adjust,
-            blendMode: blendMode, mediaSources: mediaSources)
+            transitions: validatedDocument?.transitions ?? [:], transform: transform,
+            adjust: adjust, blendMode: blendMode, mediaSources: mediaSources)
 
-        let naturalSize = try await videoTrack.load(.naturalSize)
-        let preferredTransform = try await videoTrack.load(.preferredTransform)
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        // MARK: 来源上下文（逐来源几何/轨道；解析失败 → nil，其片段跳过并记日志）
 
-        // 输出画布：源可视尺寸（preferredTransform 归位后）为准；maxHeight 只降不升
-        //（ExportCore.scaledRenderSize 同一缩放真源，宽取偶）。旋转归位做平移补偿
-        //（本应用成片恒 identity——ScreenCaptureKit/AVCaptureSession 出帧即横正向；
-        // 归位链为外部文件兜底）。
-        let orientedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
-        let orientedSize = CGSize(width: abs(orientedRect.width), height: abs(orientedRect.height))
+        var contextCache: [String?: SourceContext] = [:]
+        var contextAttempted = Set<String?>()
+        func loadSourceContext(_ sourceID: String?) async -> SourceContext? {
+            if contextAttempted.contains(sourceID) { return contextCache[sourceID] }
+            contextAttempted.insert(sourceID)
+            guard let url = resolution.url(for: sourceID) else {
+                NSLog("OfflineZoomRenderer: 来源解析失败，该来源片段跳过（%@）",
+                      sourceID ?? "主源")
+                return nil
+            }
+            let asset = AVURLAsset(url: url)
+            guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first else {
+                NSLog("OfflineZoomRenderer: 来源无视频轨，该来源片段跳过（%@）",
+                      url.lastPathComponent)
+                return nil
+            }
+            let naturalSize = (try? await videoTrack.load(.naturalSize)) ?? .zero
+            let preferredTransform = (try? await videoTrack.load(.preferredTransform)) ?? .identity
+            let orientedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
+            let orientedSize = CGSize(
+                width: abs(orientedRect.width), height: abs(orientedRect.height))
+            guard orientedSize.width > 0, orientedSize.height > 0 else {
+                NSLog("OfflineZoomRenderer: 来源可视尺寸无效，该来源片段跳过（%@）",
+                      url.lastPathComponent)
+                return nil
+            }
+            var orientedTransform = preferredTransform
+            orientedTransform.tx -= orientedRect.minX
+            orientedTransform.ty -= orientedRect.minY
+            let assetDuration = CMTimeGetSeconds((try? await asset.load(.duration)) ?? .zero)
+            let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+            let nominal = (try? await videoTrack.load(.nominalFrameRate)) ?? 0
+            let context = SourceContext(
+                sourceID: sourceID, url: url, asset: asset,
+                duration: assetDuration.isFinite ? assetDuration : 0,
+                videoTrack: videoTrack, orientedSize: orientedSize,
+                orientedTransform: orientedTransform, audioTracks: audioTracks,
+                nominalFrameRate: Double(nominal))
+            contextCache[sourceID] = context
+            return context
+        }
+
+        // 未剪辑（clips nil）→ 主源全程单片段；显式 clips → 逐片段解析来源。
+        let requestedDocument = validatedDocument
+            ?? EditDocument.initial(duration: durationSeconds)
+
+        var kept: [(placement: CompositionPlacement, context: SourceContext)] = []
+        for placement in EditDocument.compositionPlacements(requestedDocument) {
+            guard let context = await loadSourceContext(placement.sourceID) else {
+                NSLog("OfflineZoomRenderer: 片段来源不可达，跳过（sourceID=%@，源 %.3f–%.3fs）",
+                      placement.sourceID ?? "主源", placement.sourceStart, placement.sourceEnd)
+                continue
+            }
+            kept.append((placement, context))
+        }
+        guard !kept.isEmpty else { throw RenderError.noRenderableSamples }
+
+        // 有效片段 / 接缝映射：跳过片段后输出时间线前移（brief 测试 5）；两侧都存活
+        // 且仍相邻的接缝保留其转场，其余丢弃。
+        var effectiveClips: [EditClip] = []
+        var effectiveTransitions: [Int: EditTransition] = [:]
+        var newIndexByOld: [Int: Int] = [:]
+        for (placement, _) in kept {
+            newIndexByOld[placement.clipIndex] = effectiveClips.count
+            effectiveClips.append(requestedDocument.clips[placement.clipIndex])
+        }
+        for (seam, transition) in validatedDocument?.transitions ?? [:] {
+            guard let leftNew = newIndexByOld[seam - 1],
+                  let rightNew = newIndexByOld[seam], rightNew == leftNew + 1 else { continue }
+            effectiveTransitions[rightNew] = transition
+        }
+        let renderDocument = EditDocument(
+            clips: effectiveClips, zoomSegments: [], sourceVolume: sourceVolume,
+            keyframes: keyframes, transitions: effectiveTransitions, transform: transform,
+            adjust: adjust, blendMode: blendMode, mediaSources: mediaSources)
+        let placements = EditDocument.compositionPlacements(renderDocument)
+        let outDuration = renderDocument.outputDuration
+
+        // 输出画布：首片段来源可视尺寸（设计开放问题 1 定稿）；maxHeight 只降不升。
+        let firstContext = kept[0].context
         let outputSize = ExportCore.scaledRenderSize(
-            sourceSize: orientedSize, maxHeight: options.maxHeight) ?? orientedSize
-        var orientedTransform = preferredTransform
-        orientedTransform.tx -= orientedRect.minX
-        orientedTransform.ty -= orientedRect.minY
-        let canvasScale = CGAffineTransform(
-            scaleX: outputSize.width / orientedSize.width,
-            y: outputSize.height / orientedSize.height)
+            sourceSize: firstContext.orientedSize, maxHeight: options.maxHeight)
+            ?? firstContext.orientedSize
         let outputWidth = Int(outputSize.width.rounded())
         let outputHeight = Int(outputSize.height.rounded())
+        func canvasScale(for context: SourceContext) -> CGAffineTransform {
+            CGAffineTransform(
+                scaleX: outputSize.width / context.orientedSize.width,
+                y: outputSize.height / context.orientedSize.height)
+        }
+        let mainContext = contextCache[nil]
 
-        // 音轨路径裁决（批次 4c）：任一 clip 速度 ≠ 1 → 整条音轨走变调不变声离线渲染
-        //（AVAudioUnitTimePitch，音高保持）；否则沿用 reader PCM 包路径（原速透传）。
-        // 含定格/倒放的文档同样整条走离线渲染器（Task 7）：reader 包路径按源 PTS 线性
-        // 透传，无法表达倒放段的输出镜像；定格/倒放段静音窗口在离线渲染器内落地
-        //（renderPitchPreservedAudio 追加零帧，Task 8——与 mutedOutputWindows 同口径）。
-        // 无音轨（纯视频录制：系统声关闭 + 麦克风关闭/混音失败的「仅视频轨」形态）→
-        // 完全不进离线音频渲染器（评审 I3：`AVAudioFile(forReading:)` 对无音轨源抛错，
-        // 定格/倒放/变速按钮在纯视频源上 100% 导出失败）。视频侧时序不受影响。
-        let needsPitchPreservedAudio = !audioTracks.isEmpty && editDocument.clips.contains {
-            abs($0.speed - 1) > 1e-6 || $0.frozenDuration != nil || $0.reversed
+        // 音轨路径裁决（既有语义 + 多源）：任一非合成片段速度 ≠ 1 → 整条走变调不变声
+        // 离线渲染器；含定格/倒放同样走离线渲染器（reader PCM 包路径表达不了合成段，
+        // 定格/倒放段静音窗口在离线渲染器内落地）。无任何来源含音轨 → 纯视频。
+        let anySourceHasAudio = kept.contains { !$0.context.audioTracks.isEmpty }
+        let needsPitchPreservedAudio = anySourceHasAudio && placements.contains {
+            abs($0.speed - 1) > 1e-6 || $0.isFrozen || $0.isReversed
         }
         let fadeSeconds: TimeInterval = 0.5
 
-        // reader：视频 BGRA 像素缓冲；音轨 PCM 解码（AAC 重编码的源口径）
-        let reader = try AVAssetReader(asset: asset)
-        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-        ])
-        videoOutput.alwaysCopiesSampleData = false
-        reader.add(videoOutput)
-        var audioOutput: AVAssetReaderAudioMixOutput?
-        if let audioTrack = audioTracks.first, !needsPitchPreservedAudio {
-            let output = AVAssetReaderAudioMixOutput(audioTracks: [audioTrack], audioSettings: [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsNonInterleaved: false,
-            ])
-            reader.add(output)
-            audioOutput = output
+        // 多源 PCM 音轨归一：不同来源采样率/声道可能不同，逐片段 reader 的 PCM 输出须
+        // 落到同一格式才能喂同一个 AAC 写输入。单源（无池来源片段）保持既有设置。
+        let needsCommonAudioFormat = placements.contains { $0.sourceID != nil }
+        let commonAudioFormat: (rate: Double, channels: Int)?
+        if needsCommonAudioFormat {
+            commonAudioFormat = await OfflineZoomRenderer.firstDecodableAudioFormat(
+                contexts: kept.map(\.context))
+        } else {
+            commonAudioFormat = nil
         }
 
         // writer（不 claim；冲突惯例命名保证目标不存在）。输出地址：调用方显式指定
         //（Task 10c 导出片段，经 `clipDestinationURL` 取无冲突地址）→ 直接用；否则既有
         // 剪辑命名分流逐位不变（含剪辑痕迹 → `_剪辑`；纯缩放段 → 既有 `_缩放`）。
         let outputURL = destinationURL
-            ?? (editDocument.hasEdits(sourceDuration: durationSeconds)
+            ?? (namingDocument.hasEdits(sourceDuration: durationSeconds)
                 ? editedDestinationURL(for: sourceURL)
                 : zoomedDestinationURL(for: sourceURL))
         let writer = try AVAssetWriter(url: outputURL, fileType: .mp4)
@@ -1095,54 +1247,169 @@ enum OfflineZoomRenderer {
 
         push(0)
 
-        // 音频输入须在 startWriting 前装配（AVAssetWriter 硬约束）——首个 PCM 样本
-        // 在 reader.startReading 后拉取取解码格式建 AAC 输入（copyNextSampleBuffer
-        // 须待 reader 进入 reading；该样本暂存）。视频首样本同步装配期拉取：会话锚点
-        // 须取**双轨最小首 PTS**（R1 F1——见类注释）。音轨存在但零样本时 audioInput
-        // 保持 nil：音轨侧拉到 nil 即收尾，按纯视频装配。
-        var audioInput: AVAssetWriterInput?
-        /// 变调不变声渲染缓冲（待分包追加；nil = 走 reader 包路径）。
-        var stretchAudioAppender: (samples: [Float], frames: Int, channels: Int,
-                                   rate: Double, description: CMFormatDescription, appendedFrames: Int)?
-        var pendingVideoSample: CMSampleBuffer?
-        var pendingAudioSample: CMSampleBuffer?
-        /// 会话锚点（双轨最小首 PTS——**折叠后**口径；appenders 据此兜底跳过早于锚点的
-        /// 病态样本）
-        var sessionAnchor: CMTime = .invalid
-        /// 已写入视频帧数（R1 F3 零可解码视频帧防线）
-        var appendedVideoFrames = 0
+        /// 会话锚点 = 输出时间线 0（A-2 逐片段输出的 PTS 由片段落位直接给出，恒 ≥ 0；
+        /// 病态负 PTS 由 append 兜底跳过）。
+        let sessionAnchor: CMTime = .zero
 
-        // MARK: 片段流映射缝（剪辑 v2）：源时间 → 输出时间（EditDocument 映射真源）
-        /// 源时间的输出 PTS（裁掉区间调用方先跳；60000 网格误差 ≤8µs；速度已折算）。
-        let outDuration = editDocument.outputDuration
-        func outputPTS(_ t: Double) -> CMTime? {
-            editDocument.outputTime(forSourceTime: t).map {
-                CMTime(seconds: $0, preferredTimescale: 60000)
-            }
+        // MARK: 音频输入装配（AVAssetWriter 硬约束：startWriting 前）
+
+        /// 由 PCM 格式描述建 AAC 写输入（两条音频路径共用——单一真源）。
+        func makeAudioInput(from description: CMFormatDescription) -> AVAssetWriterInput? {
+            guard let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
+            else { return nil }
+            let channels = Int(asbd.mChannelsPerFrame)
+            let input = AVAssetWriterInput(
+                mediaType: .audio,
+                outputSettings: [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC,
+                    AVSampleRateKey: asbd.mSampleRate,
+                    AVNumberOfChannelsKey: channels,
+                    AVEncoderBitRateKey: channels >= 2 ? 128_000 : 96_000,
+                    AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+                ],
+                sourceFormatHint: description)
+            input.expectsMediaDataInRealTime = true
+            guard writer.canAdd(input) else { return nil }
+            writer.add(input)
+            return input
         }
-        /// 装配期拉取首个**存活**样本（裁掉区间样本逐个跳过；轨耗尽 → nil）。
-        /// 倒放段样本同样视为不存活（Task 7）：其输出 PTS 是镜像值，若被取作会话锚点
-        /// 会把锚点抬到段中段，令早于它的合成帧被「早于锚点兜底」误跳——闸与
-        /// appendVideo 的丢弃口径一致。
-        func firstKeptSample(from output: AVAssetReaderOutput) -> CMSampleBuffer? {
+
+        /// 片段的音轨 reader（独立于视频 reader；按来源 asset 打开，timeRange 精确到片段）。
+        func makeAudioReader(
+            context: SourceContext, sourceStart: TimeInterval, sourceEnd: TimeInterval
+        ) throws -> (reader: AVAssetReader, output: AVAssetReaderAudioMixOutput) {
+            let reader = try AVAssetReader(asset: context.asset)
+            reader.timeRange = CMTimeRange(
+                start: CMTime(seconds: sourceStart, preferredTimescale: 600),
+                duration: CMTime(seconds: max(sourceEnd - sourceStart, 0),
+                                 preferredTimescale: 600))
+            let output = AVAssetReaderAudioMixOutput(
+                audioTracks: context.audioTracks,
+                audioSettings: OfflineZoomRenderer.audioReaderSettings(
+                    commonFormat: commonAudioFormat))
+            output.alwaysCopiesSampleData = false
+            reader.add(output)
+            guard reader.startReading() else {
+                throw RenderError.readerFailed(status: reader.status, underlying: reader.error)
+            }
+            return (reader, output)
+        }
+
+        func firstAudioSample(
+            from output: AVAssetReaderOutput, sourceStart: TimeInterval, sourceEnd: TimeInterval
+        ) -> CMSampleBuffer? {
             while let sample = output.copyNextSampleBuffer() {
                 let t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
-                guard t.isFinite, editDocument.outputTime(forSourceTime: t) != nil,
-                      !editDocument.isSynthesizedSourceTime(t) else { continue }
+                guard t.isFinite else { continue }
+                if t < sourceStart - 1e-9 { continue }
+                if t >= sourceEnd - 1e-9 { return nil }
                 return sample
             }
             return nil
         }
 
-        /// 离线无丢帧：轮询到受理再追加（取消感知、writer 失败即抛——不吞错误空转）。
-        /// 看门狗主体在 `waitForInputReady`（R1 F2 有界等待；timeout/poll 测试缝
-        /// 单一事实源，生产默认 30s / 5ms）。
-        func waitForReady(_ input: AVAssetWriterInput, mediaType: String) async throws {
-            try await OfflineZoomRenderer.waitForInputReady(
-                mediaType: mediaType,
-                isReady: { input.isReadyForMoreMediaData },
-                writerStatus: { writer.status },
-                writerError: { writer.error })
+        var audioInput: AVAssetWriterInput?
+        /// 变调不变声渲染缓冲（待分包追加；nil = 走 reader PCM 路径）。
+        var stretchAudioAppender: (samples: [Float], frames: Int, channels: Int,
+                                   rate: Double, description: CMFormatDescription,
+                                   appendedFrames: Int)?
+        /// 预取的首个 PCM 音频样本 + 其 reader（主循环按片段下标复用，不重开）。
+        var pendingAudio: (placementIndex: Int, reader: AVAssetReader,
+                           output: AVAssetReaderAudioMixOutput, sample: CMSampleBuffer)?
+
+        do {
+            if needsPitchPreservedAudio {
+                let stretched = try await OfflineZoomRenderer.renderPitchPreservedAudio(
+                    sourceURL: sourceURL, clips: renderDocument.clips,
+                    sourceVolume: renderDocument.sourceVolume,
+                    fadeIn: fadeSeconds, fadeOut: fadeSeconds,
+                    keyframes: renderDocument.keyframes,
+                    blackGain: { renderDocument.blackTransitionGain(atOutputTime: $0) },
+                    poolSourceURLs: poolSourceURLs)
+                var asbd = AudioStreamBasicDescription(
+                    mSampleRate: stretched.sampleRate, mFormatID: kAudioFormatLinearPCM,
+                    mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                    mBytesPerPacket: UInt32(stretched.channelCount * 4),
+                    mFramesPerPacket: 1, mBytesPerFrame: UInt32(stretched.channelCount * 4),
+                    mChannelsPerFrame: UInt32(stretched.channelCount),
+                    mBitsPerChannel: 32, mReserved: 0)
+                var descriptionOut: CMFormatDescription?
+                let asbdStatus = CMAudioFormatDescriptionCreate(
+                    allocator: kCFAllocatorDefault, asbd: &asbd, layoutSize: 0, layout: nil,
+                    magicCookieSize: 0, magicCookie: nil, extensions: nil,
+                    formatDescriptionOut: &descriptionOut)
+                guard asbdStatus == noErr, let audioDescription = descriptionOut,
+                      let input = makeAudioInput(from: audioDescription) else {
+                    throw RenderError.cannotAddAudioInput
+                }
+                audioInput = input
+                stretchAudioAppender = (samples: stretched.samples, frames: stretched.frameCount,
+                                        channels: stretched.channelCount,
+                                        rate: stretched.sampleRate, description: audioDescription,
+                                        appendedFrames: 0)
+            } else if anySourceHasAudio {
+                // 预取首个可解码 PCM 样本（跨来源扫描——输入格式/会话装配依赖它；
+                // PCM 路径下不存在合成段，此处防御跳过）。
+                for (index, placement) in placements.enumerated() {
+                    guard !placement.isFrozen, !placement.isReversed,
+                          let context = contextCache[placement.sourceID],
+                          !context.audioTracks.isEmpty else { continue }
+                    guard let made = try? makeAudioReader(
+                        context: context, sourceStart: placement.sourceStart,
+                        sourceEnd: placement.sourceEnd) else {
+                        NSLog("OfflineZoomRenderer: 音轨 reader 打开失败，跳过该来源音轨（%@）",
+                              context.url.lastPathComponent)
+                        continue
+                    }
+                    if let first = firstAudioSample(
+                        from: made.output, sourceStart: placement.sourceStart,
+                        sourceEnd: placement.sourceEnd) {
+                        pendingAudio = (index, made.reader, made.output, first)
+                        break
+                    }
+                    made.reader.cancelReading()
+                }
+                if let first = pendingAudio?.sample {
+                    guard let description = CMSampleBufferGetFormatDescription(first),
+                          let input = makeAudioInput(from: description) else {
+                        throw RenderError.cannotAddAudioInput
+                    }
+                    audioInput = input
+                }
+            }
+
+            writer.startWriting()
+            writer.startSession(atSourceTime: sessionAnchor)
+        } catch {
+            try? FileManager.default.removeItem(at: outputURL) // 装配失败不留残壳
+            throw error
+        }
+
+        // MARK: 逐帧处理状态（闭包内嵌，共享 writer/时间线状态）
+
+        /// 已写入视频帧数（R1 F3 零可解码视频帧防线）
+        var appendedVideoFrames = 0
+        /// fps 档丢帧的源时间 tick（同源 reader run 内有效；换 reader 重置）
+        var lastKeptTick: Int?
+        /// 当前视频 reader run（同源连续片段复用；源区间回跳/换源时重开）
+        var activeReader: AVAssetReader?
+        var activeOutput: AVAssetReaderTrackOutput?
+        var activeContext: SourceContext?
+        var activeSourceEnd: TimeInterval = 0
+        var bufferedVideoSample: CMSampleBuffer?
+
+        /// 逐来源图像 generator 缓存（合成帧 + 溶解对侧帧共用；按来源 asset 取帧）。
+        var imageGenerators: [String?: AVAssetImageGenerator] = [:]
+        func imageGenerator(for sourceID: String?) -> AVAssetImageGenerator? {
+            if let cached = imageGenerators[sourceID] { return cached }
+            guard let context = contextCache[sourceID] else { return nil }
+            let generator = AVAssetImageGenerator(asset: context.asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = context.orientedSize
+            generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 60)
+            generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 60)
+            imageGenerators[sourceID] = generator
+            return generator
         }
 
         /// 输出像素缓冲（逐帧直建——离线非热路径，池化优化归真机验收注记）。
@@ -1157,103 +1424,109 @@ enum OfflineZoomRenderer {
             return buffer
         }
 
-        /// zoom 查表（快赢批 Q1 提为局部函数——reader 帧与合成帧**同一函数**，不留第二份
-        /// 拷贝）：该源时刻所在 segment 的进度 → contentTransform（CI 画布 y 向上，
-        /// bounds = 源可视尺寸；源时间轴查找——zoom 段锚在源时间轴，片段流映射不改源坐标）。
-        func zoomTransform(atSourceTime t: Double) -> CGAffineTransform? {
-            timeline.first(where: { $0.start <= t && t < $0.end }).flatMap { segment in
+        /// 离线无丢帧：轮询到受理再追加（取消感知、writer 失败即抛——不吞错误空转）。
+        func waitForReady(_ input: AVAssetWriterInput, mediaType: String) async throws {
+            try await OfflineZoomRenderer.waitForInputReady(
+                mediaType: mediaType,
+                isReady: { input.isReadyForMoreMediaData },
+                writerStatus: { writer.status },
+                writerError: { writer.error })
+        }
+
+        /// 进度按**成品时间**推进（合成帧与 reader 帧统一口径）。
+        func pushFrameProgress(_ outputSecond: Double?) {
+            guard let second = outputSecond else { return }
+            push(max(0, min(0.95, 0.95 * second / max(outDuration, 0.001))))
+        }
+
+        /// zoom 查表（reader 帧与合成帧**同一函数**）：zoom 段锚定**主源时间轴**——
+        /// 池来源片段不套主源缩放段（两套源时间轴不可混用；A-2 范围口径）。
+        func zoomTransform(atSourceTime t: Double, sourceID: String?) -> CGAffineTransform? {
+            guard sourceID == nil, let mainContext else { return nil }
+            return timeline.first(where: { $0.start <= t && t < $0.end }).flatMap { segment in
                 ZoomTransforms.contentTransform(
                     center: segment.center,
                     level: CGFloat(segment.level),
                     progress: zoomProgress(for: segment, at: t),
-                    in: CGRect(origin: .zero, size: orientedSize))
+                    in: CGRect(origin: .zero, size: mainContext.orientedSize))
             }
         }
 
-        // 转场窗口 + 溶解取帧器（对侧帧经独立 generator 取；容差 1/60 保可靠）
+        // 转场窗口（成品时间轴；有效片段/接缝）
         let transitionWindows = OfflineZoomRenderer.transitionWindows(
-            clips: editDocument.clips, transitions: editDocument.transitions)
-        let crossfadeGenerator: AVAssetImageGenerator? = transitionWindows.contains { $0.kind == .crossfade }
-            ? {
-                let generator = AVAssetImageGenerator(asset: asset)
-                generator.appliesPreferredTrackTransform = true
-                generator.maximumSize = CGSize(width: orientedSize.width, height: orientedSize.height)
-                generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 60)
-                generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 60)
-                return generator
-            }()
-            : nil
+            clips: renderDocument.clips, transitions: renderDocument.transitions)
 
-        // 合成帧计划（Task 7 定格/倒放）：fps 取导出档位 `options.fps`（快赢批 Q2——用户选了
-        // 24/60fps 档时合成帧按档位节奏铺，成片不再是变帧率；nil/≤0 = 沿用源——帧率取源
-        // 视频轨 nominalFrameRate（回退 30——无帧率元数据/非有限/≤0 的外部文件））。
-        // 计划为空 = 无定格/倒放，渲染路径零变化。
-        let nominalFrameRate = try await videoTrack.load(.nominalFrameRate)
-        let sourceFPS = nominalFrameRate.isFinite && nominalFrameRate > 0 ? Double(nominalFrameRate) : 30
+        // 合成帧计划（定格/倒放）：fps 取导出档位，nil/≤0 沿用首片段来源帧率（回退 30）。
+        let sourceFPS: Double = {
+            let nominal = firstContext.nominalFrameRate
+            return nominal.isFinite && nominal > 0 ? Double(nominal) : 30
+        }()
         let synthesizedFPS = options.fps.flatMap { $0 > 0 ? Double($0) : nil } ?? sourceFPS
         let synthPlan = OfflineZoomRenderer.synthesizedFramePlan(
-            clips: editDocument.clips, framesPerSecond: synthesizedFPS)
-        /// 合成帧取帧器（定格/倒放帧经独立 generator 按源时刻取；容差 1/60 同 crossfadeGenerator）
-        let synthGenerator: AVAssetImageGenerator? = synthPlan.isEmpty ? nil : {
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: orientedSize.width, height: orientedSize.height)
-            generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 60)
-            generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 60)
-            return generator
-        }()
-        /// 合成帧计划游标（已写入的 plan 帧数——plan 按输出时刻升序，flush 只前进）
+            clips: renderDocument.clips, framesPerSecond: synthesizedFPS)
+        /// 计划游标（已写入帧数——计划按输出时刻升序，只前进）
         var synthCursor = 0
+        /// 当前计划帧所属片段游标（输出时刻升序）
+        var synthPlacementCursor = 0
 
-        /// 冲刷合成帧（Task 7）：把计划中 `outputTime < beforeOutput` 的尚未写入帧按序经
-        /// generator 取源帧 → 输出像素缓冲（CI：zoom 查表（快赢批 Q1——合成帧按其
-        /// `sourceTime` 与 reader 帧同一查表/concat 顺序：zoom 段锚在源时间轴、内容锚定，
-        /// 定格/倒放经过缩放段画面同样缩放）+ 画面变换 + 混合 + 调整，与 reader 帧同
-        /// 路径）→ adaptor 追加。调用时机：每个**将写入**的 reader 样本前（保证成品 PTS
-        /// 单调递增——合成帧先于其后继的 reader 帧）、reader 耗尽后（尾段剩余）。
-        /// 合成帧恒走渲染路径（generator 出 CGImage 须转像素缓冲，无直通可言）；取帧
-        /// 失败 → 跳过该帧（不中断整片导出——定格/倒放为锦上添花，缺一帧不致花屏，
-        /// PTS 仍单调）。
+        /// 冲刷合成帧：把计划中 `outputTime < beforeOutput` 的尚未写入帧按输出时刻升序
+        /// 经**该片段来源**的 generator 取帧 → 输出像素缓冲（zoom/画面变换/混合/调整与
+        /// reader 帧同一套函数）→ adaptor 追加。取帧失败跳过该帧（不中断整片导出）。
         func flushSynthFrames(before beforeOutput: TimeInterval) async throws {
-            guard let generator = synthGenerator else { return }
-            while synthCursor < synthPlan.count, synthPlan[synthCursor].outputTime < beforeOutput {
+            guard !synthPlan.isEmpty else { return }
+            while synthCursor < synthPlan.count,
+                  synthPlan[synthCursor].outputTime < beforeOutput {
                 let frame = synthPlan[synthCursor]
                 synthCursor += 1
-                guard let cgImage = try? await generator.image(
-                    at: CMTime(seconds: frame.sourceTime, preferredTimescale: 600)).image else { continue }
+                while synthPlacementCursor + 1 < placements.count,
+                      placements[synthPlacementCursor + 1].outputStart
+                        <= frame.outputTime + 1e-9 {
+                    synthPlacementCursor += 1
+                }
+                guard placements.indices.contains(synthPlacementCursor) else { continue }
+                let placement = placements[synthPlacementCursor]
+                guard placement.isFrozen || placement.isReversed,
+                      let sourceContext = contextCache[placement.sourceID],
+                      let generator = imageGenerator(for: placement.sourceID),
+                      let cgImage = try? await generator.image(
+                        at: CMTime(seconds: frame.sourceTime, preferredTimescale: 600)).image
+                else { continue }
                 var image = CIImage(cgImage: cgImage)
-                // 归位到源可视尺寸：generator（appliesPreferredTrackTransform）已施加
-                // preferredTransform 旋转——此处只做 reader 侧 orientedTransform 的**min 补偿**
-                // 对应物（平移到原点），不再叠 orientedTransform（否则双重变换）；maximumSize
-                // 对奇数宽会向下取整 → 等比放大到 ≥ orientedSize 后裁到画布（放大后覆盖
-                // 全画布，无需补边）。随后与 reader 帧同序叠 zoom（`zoomTransform(
-                // atSourceTime:)`，oriented → zoom → canvasScale）与 canvasScale 到输出
-                // 尺寸——合成帧与 reader 帧同一几何口径（本应用成片恒 identity，两路径等价）。
+                // 归位到该来源可视尺寸：generator（appliesPreferredTrackTransform）已施加
+                // preferredTransform 旋转——此处只做平移到原点补偿；maximumSize 对奇数宽
+                // 会向下取整 → 等比放大到 ≥ 可视尺寸后裁到画布。随后与 reader 帧同序叠
+                // zoom（主源）与 canvasScale 到输出尺寸。
                 let width = image.extent.width
                 let height = image.extent.height
-                if width > 0, height > 0, width < orientedSize.width || height < orientedSize.height {
-                    let fit = max(orientedSize.width / width, orientedSize.height / height)
+                if width > 0, height > 0,
+                   width < sourceContext.orientedSize.width
+                    || height < sourceContext.orientedSize.height {
+                    let fit = max(sourceContext.orientedSize.width / width,
+                                  sourceContext.orientedSize.height / height)
                     image = image.transformed(by: CGAffineTransform(scaleX: fit, y: fit))
                 }
                 if image.extent.origin != .zero {
                     image = image.transformed(by: CGAffineTransform(
                         translationX: -image.extent.origin.x, y: -image.extent.origin.y))
                 }
-                image = image.cropped(to: CGRect(origin: .zero, size: orientedSize))
-                image = image.transformed(by: zoomTransform(atSourceTime: frame.sourceTime) ?? .identity)
-                image = image.transformed(by: canvasScale)
-                let frameTransform = editDocument.effectiveTransform(atOutputTime: frame.outputTime)
+                image = image.cropped(
+                    to: CGRect(origin: .zero, size: sourceContext.orientedSize))
+                image = image.transformed(by: zoomTransform(
+                    atSourceTime: frame.sourceTime, sourceID: placement.sourceID) ?? .identity)
+                image = image.transformed(by: canvasScale(for: sourceContext))
+                let frameTransform = renderDocument.effectiveTransform(atOutputTime: frame.outputTime)
                 if !frameTransform.isIdentity || blendMode != .normal {
                     image = OfflineZoomRenderer.applyingFrameTransform(
                         image, transform: frameTransform, blend: blendMode)
                 }
-                if !editDocument.adjust.isIdentity {
-                    image = OfflineZoomRenderer.applyingAdjust(image, adjust: editDocument.adjust)
+                if !renderDocument.adjust.isIdentity {
+                    image = OfflineZoomRenderer.applyingAdjust(
+                        image, adjust: renderDocument.adjust)
                 }
                 let rendered = try makeOutputBuffer()
                 context.render(image, to: rendered)
                 let outPTS = CMTime(seconds: frame.outputTime, preferredTimescale: 60000)
-                guard CMTimeCompare(outPTS, sessionAnchor) >= 0 else { continue } // 同 reader 帧兜底
+                guard CMTimeCompare(outPTS, sessionAnchor) >= 0 else { continue }
                 try await waitForReady(videoInput, mediaType: "视频")
                 guard adaptor.append(rendered, withPresentationTime: outPTS) else {
                     throw RenderError.appendFailedVideo(underlying: writer.error)
@@ -1263,173 +1536,214 @@ enum OfflineZoomRenderer {
             }
         }
 
-        var lastKeptTick: Int?
-        var videoDone = false
-        var audioDone = audioOutput == nil || stretchAudioAppender != nil
+        /// 单个 reader 视频帧：输出 PTS = 片段落位 + (源时间 − 源入点)/速度；效果链
+        /// （oriented 补偿 → zoom（主源）→ canvasScale → 画面变换/混合 → 调整 → 转场）
+        /// 与既有单源实现同一套函数。
+        func appendVideoFrame(
+            _ sample: CMSampleBuffer, sourceTime t: Double,
+            placement: CompositionPlacement, sourceContext: SourceContext
+        ) async throws {
+            guard let sourceBuffer = CMSampleBufferGetImageBuffer(sample) else { return }
+            let outSeconds = placement.outputStart + (t - placement.sourceStart) / placement.speed
+            // fps 档（nil/≤0 = 沿用源全帧）：按**源时间轴**等隔丢帧——同一 tick 只保首帧。
+            if let fps = options.fps, fps > 0 {
+                let tick = Int((t * Double(fps)).rounded(.down))
+                if tick == lastKeptTick {
+                    pushFrameProgress(outSeconds)
+                    return
+                }
+                lastKeptTick = tick
+            }
+            let total = sourceContext.orientedTransform
+                .concatenating(zoomTransform(
+                    atSourceTime: t, sourceID: placement.sourceID) ?? .identity)
+                .concatenating(canvasScale(for: sourceContext))
+            let frameTransform = renderDocument.effectiveTransform(atOutputTime: outSeconds)
+            let hasFrameTransform = !frameTransform.isIdentity
+            let adjustValue = renderDocument.adjust
+            let hasAdjust = !adjustValue.isIdentity
+            var outputBuffer: CVPixelBuffer
+            if total == .identity && !hasFrameTransform && !hasAdjust && blendMode == .normal {
+                outputBuffer = sourceBuffer // 无缩放/变换/混合且画布同尺寸：零渲染直通
+            } else {
+                var image = CIImage(cvPixelBuffer: sourceBuffer).transformed(by: total)
+                if hasFrameTransform || blendMode != .normal {
+                    image = OfflineZoomRenderer.applyingFrameTransform(
+                        image, transform: frameTransform, blend: blendMode)
+                }
+                if hasAdjust {
+                    image = OfflineZoomRenderer.applyingAdjust(image, adjust: adjustValue)
+                }
+                let rendered = try makeOutputBuffer()
+                context.render(image, to: rendered)
+                outputBuffer = rendered
+            }
+            // 转场合成：窗口内二次渲染——黑场乘增益 / 溶解混**对侧片段来源**的帧
+            //（跨源接缝同样支持；对侧 generator 按对侧 clip.sourceID 取）。
+            if let window = transitionWindows.first(where: {
+                outSeconds >= $0.start && outSeconds < $0.end
+            }) {
+                let progress = (outSeconds - window.start) / max(window.end - window.start, 1e-9)
+                let baseImage = CIImage(cvPixelBuffer: outputBuffer)
+                var composed: CIImage?
+                switch window.kind {
+                case .black:
+                    let factor = abs(progress - 0.5) * 2 // 中点 0 全黑、两端 1
+                    composed = baseImage.applyingFilter("CIColorMatrix", parameters: [
+                        "inputRVector": CIVector(x: CGFloat(factor), y: 0, z: 0, w: 0),
+                        "inputGVector": CIVector(x: 0, y: CGFloat(factor), z: 0, w: 0),
+                        "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(factor), w: 0),
+                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                    ])
+                case .crossfade:
+                    let otherIndex = outSeconds < window.boundary
+                        ? window.seam : window.seam - 1
+                    if renderDocument.clips.indices.contains(otherIndex) {
+                        let otherClip = renderDocument.clips[otherIndex]
+                        if let otherSource = OfflineZoomRenderer.crossfadeOtherSourceTime(
+                            t: outSeconds, window: window, clips: renderDocument.clips),
+                           let generator = imageGenerator(for: otherClip.sourceID),
+                           let otherCG = try? await generator.image(
+                            at: CMTime(seconds: otherSource, preferredTimescale: 600)).image {
+                            var other = CIImage(cgImage: otherCG)
+                            let scale = baseImage.extent.width / max(other.extent.width, 1)
+                            other = other.transformed(
+                                by: CGAffineTransform(scaleX: scale, y: scale))
+                            let half = window.boundary
+                            // 前半：main=A → target=B（time=progress）；后半：main=B → target=A
+                            //（time=1−progress）——中点两侧皆 50/50 连续。
+                            let linear = outSeconds < half ? progress : 1 - progress
+                            let eased = linear * linear * (3 - 2 * linear) // smoothstep
+                            composed = baseImage.applyingFilter("CIDissolveTransition", parameters: [
+                                "inputTargetImage": other.clampedToExtent(),
+                                "inputTime": eased,
+                            ])
+                        }
+                    }
+                }
+                if let composed {
+                    let rendered = try makeOutputBuffer()
+                    let finalImage = hasAdjust
+                        ? OfflineZoomRenderer.applyingAdjust(composed, adjust: adjustValue)
+                        : composed
+                    context.render(finalImage, to: rendered)
+                    outputBuffer = rendered
+                }
+            }
+            // 写入本 reader 帧前先冲刷早于它的合成帧（保证成品 PTS 单调递增）
+            try await flushSynthFrames(before: outSeconds)
+            let outPTS = CMTime(seconds: outSeconds, preferredTimescale: 60000)
+            guard CMTimeCompare(outPTS, sessionAnchor) >= 0 else { return }
+            try await waitForReady(videoInput, mediaType: "视频")
+            guard adaptor.append(outputBuffer, withPresentationTime: outPTS) else {
+                throw RenderError.appendFailedVideo(underlying: writer.error)
+            }
+            appendedVideoFrames += 1
+            pushFrameProgress(outSeconds)
+        }
+
+        /// 关闭当前视频 reader run（失败态先留证据再由调用方统一抛出）。
+        func closeActiveReader() {
+            activeReader?.cancelReading()
+            activeReader = nil
+            activeOutput = nil
+            activeContext = nil
+            bufferedVideoSample = nil
+        }
+
         do {
-            guard reader.startReading() else {
-                throw RenderError.readerFailed(status: reader.status, underlying: reader.error)
-            }
-            // 变调不变声路径：整条成片音轨离线渲染（含裁切/速度/原声音量/淡入淡出），
-            // AAC 输入从渲染格式装配；audioOutput 关闭（不再走 reader 包路径）。
-            if needsPitchPreservedAudio {
-                let stretched = try await renderPitchPreservedAudio(
-                    sourceURL: sourceURL, clips: editDocument.clips,
-                    sourceVolume: editDocument.sourceVolume,
-                    fadeIn: fadeSeconds, fadeOut: fadeSeconds,
-                    keyframes: editDocument.keyframes,
-                    blackGain: { editDocument.blackTransitionGain(atOutputTime: $0) })
-                var asbd = AudioStreamBasicDescription(
-                    mSampleRate: stretched.sampleRate, mFormatID: kAudioFormatLinearPCM,
-                    mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-                    mBytesPerPacket: UInt32(stretched.channelCount * 4),
-                    mFramesPerPacket: 1, mBytesPerFrame: UInt32(stretched.channelCount * 4),
-                    mChannelsPerFrame: UInt32(stretched.channelCount),
-                    mBitsPerChannel: 32, mReserved: 0)
-                var descriptionOut: CMFormatDescription?
-                let asbdStatus = CMAudioFormatDescriptionCreate(
-                    allocator: kCFAllocatorDefault, asbd: &asbd, layoutSize: 0, layout: nil,
-                    magicCookieSize: 0, magicCookie: nil, extensions: nil,
-                    formatDescriptionOut: &descriptionOut)
-                guard asbdStatus == noErr, let audioDescription = descriptionOut else {
-                    throw RenderError.cannotAddAudioInput
+            // MARK: 视频：按 compositionPlacements 顺序逐片段推进
+            for placement in placements {
+                if Task.isCancelled {
+                    closeActiveReader()
+                    throw CancellationError()
                 }
-                let channels = Int(asbd.mChannelsPerFrame)
-                let input = AVAssetWriterInput(
-                    mediaType: .audio,
-                    outputSettings: [
-                        AVFormatIDKey: kAudioFormatMPEG4AAC,
-                        AVSampleRateKey: stretched.sampleRate,
-                        AVNumberOfChannelsKey: channels,
-                        AVEncoderBitRateKey: channels >= 2 ? 128_000 : 96_000,
-                        AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-                    ],
-                    sourceFormatHint: audioDescription)
-                input.expectsMediaDataInRealTime = true
-                guard writer.canAdd(input) else { throw RenderError.cannotAddAudioInput }
-                writer.add(input)
-                audioInput = input
-                // 渲染缓冲分包追加（progressive；锚点 = 0——音轨从成片 0 起且覆盖全片）
-                stretchAudioAppender = (samples: stretched.samples, frames: stretched.frameCount,
-                                        channels: stretched.channelCount,
-                                        rate: stretched.sampleRate, description: audioDescription,
-                                        appendedFrames: 0)
-            } else if let audioOutput, let first = firstKeptSample(from: audioOutput) {
-                guard let description = CMSampleBufferGetFormatDescription(first),
-                      let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
-                else { throw RenderError.cannotAddAudioInput }
-                let channels = Int(asbd.mChannelsPerFrame)
-                let input = AVAssetWriterInput(
-                    mediaType: .audio,
-                    outputSettings: [
-                        AVFormatIDKey: kAudioFormatMPEG4AAC,
-                        AVSampleRateKey: asbd.mSampleRate,
-                        AVNumberOfChannelsKey: channels,
-                        AVEncoderBitRateKey: channels >= 2 ? 128_000 : 96_000,
-                        AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-                    ],
-                    sourceFormatHint: description)
-                input.expectsMediaDataInRealTime = true
-                guard writer.canAdd(input) else { throw RenderError.cannotAddAudioInput }
-                writer.add(input)
-                audioInput = input
-                pendingAudioSample = first
-            }
-            // 视频首样本装配期拉取（存活样本；锚点取双轨折叠后最小 PTS）
-            if let first = firstKeptSample(from: videoOutput) {
-                pendingVideoSample = first
-            }
-
-            // 会话锚点 = 双轨首存活样本**折叠后** PTS 的最小值（剪辑 v1 改口径——锚点
-            // 与 appends 同一折叠缝，「早于锚点兜底跳过」语义不变）；双轨均无存活样本
-            //（全片被剪/损坏源）→ R1 F3 防线抛类型化错误，不触达未启动会话的
-            // finishWriting
-            let videoFirst = pendingVideoSample.flatMap {
-                outputPTS(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp($0)))
-            }
-            let audioFirst = pendingAudioSample.flatMap {
-                outputPTS(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp($0)))
-            }
-            switch (videoFirst, audioFirst) {
-            case let (v?, a?):
-                sessionAnchor = CMTimeCompare(v, a) <= 0 ? v : a
-            case let (v?, nil):
-                sessionAnchor = v
-            case let (nil, a?):
-                sessionAnchor = a
-            case (nil, nil) where stretchAudioAppender != nil:
-                sessionAnchor = .zero // 变调路径：音轨从 0 起整条追加，锚点取视频首帧后置 0
-            case (nil, nil):
-                // 全合成帧文档（全片倒放/定格，reader 无存活样本；无音轨时 stretch 也为
-                // nil）——先不抛错，交给下方计划首帧兜底（评审 I3）。
-                sessionAnchor = .invalid
-            }
-            // 锚点纳入合成帧计划首帧（Task 7 评审修复 #1；评审 I3 移到兜底判定前）：
-            // firstKeptSample 跳过全部合成样本后，首个存活 reader 帧可能属**后继**普通段
-            //（前导定格/倒放形态），其折叠 PTS 会让锚点抬到前导段之后——flushSynthFrames
-            // 的「早于锚点兜底」会把前导段整段静默丢弃。计划首帧即成片最早帧，取 min 把
-            // 锚点钉回前导段起点；全合成帧文档则直接用它（`.zero` 兜底无可行性判断）。
-            if let firstPlan = synthPlan.first {
-                let planFirst = CMTime(seconds: firstPlan.outputTime, preferredTimescale: 60000)
-                if sessionAnchor.isValid == false || CMTimeCompare(planFirst, sessionAnchor) < 0 {
-                    sessionAnchor = planFirst
+                if placement.isFrozen || placement.isReversed {
+                    // 合成段（定格/倒放）不读源：按输出时刻补齐该段计划帧。
+                    try await flushSynthFrames(
+                        before: placement.outputStart + placement.outputDuration)
+                    continue
                 }
-            } else if sessionAnchor.isValid == false {
-                throw RenderError.noRenderableSamples
-            }
-            writer.startWriting()
-            writer.startSession(atSourceTime: sessionAnchor)
-
-            // 双轨首样本按折叠后 PTS 序入轨（均 ≥ 锚点）
-            switch (pendingVideoSample, pendingAudioSample) {
-            case let (v?, a?):
-                let vOut = outputPTS(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(v))) ?? .positiveInfinity
-                let aOut = outputPTS(CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(a))) ?? .positiveInfinity
-                if CMTimeCompare(vOut, aOut) <= 0 {
-                    try await appendVideo(v)
-                    try await appendAudio(a)
-                } else {
-                    try await appendAudio(a)
-                    try await appendVideo(v)
-                }
-            case let (v?, nil):
-                try await appendVideo(v)
-            case let (nil, a?):
-                try await appendAudio(a)
-            default:
-                break
-            }
-            pendingVideoSample = nil
-            pendingAudioSample = nil
-
-            while !videoDone || !audioDone {
-                if Task.isCancelled { throw CancellationError() }
-
-                if !videoDone {
-                    if let sample = videoOutput.copyNextSampleBuffer() {
-                        try await appendVideo(sample)
-                    } else {
-                        videoDone = true
+                guard let context = contextCache[placement.sourceID] else { continue }
+                // 同源连续片段复用 reader（同源不重开）；源区间回跳 → 新 reader 重定位。
+                let canReuse = activeReader != nil
+                    && activeContext?.sourceID == placement.sourceID
+                    && placement.sourceStart >= activeSourceEnd - 1e-9
+                if !canReuse {
+                    closeActiveReader()
+                    let reader = try AVAssetReader(asset: context.asset)
+                    let remaining = max(context.duration - placement.sourceStart, 0.001)
+                    reader.timeRange = CMTimeRange(
+                        start: CMTime(seconds: placement.sourceStart, preferredTimescale: 600),
+                        duration: CMTime(seconds: remaining, preferredTimescale: 600))
+                    let output = AVAssetReaderTrackOutput(
+                        track: context.videoTrack,
+                        outputSettings: [
+                            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                        ])
+                    output.alwaysCopiesSampleData = false
+                    reader.add(output)
+                    guard reader.startReading() else {
+                        throw RenderError.readerFailed(
+                            status: reader.status, underlying: reader.error)
                     }
+                    activeReader = reader
+                    activeOutput = output
+                    activeContext = context
+                    lastKeptTick = nil
                 }
-                if !audioDone, let audioOutput {
-                    if let sample = audioOutput.copyNextSampleBuffer() {
-                        try await appendAudio(sample)
-                    } else {
-                        audioDone = true
+                guard let output = activeOutput else { continue }
+                while true {
+                    if Task.isCancelled {
+                        closeActiveReader()
+                        throw CancellationError()
                     }
+                    let sample: CMSampleBuffer?
+                    if let buffered = bufferedVideoSample {
+                        sample = buffered
+                        bufferedVideoSample = nil
+                    } else {
+                        sample = output.copyNextSampleBuffer()
+                    }
+                    guard let sample else { break }
+                    let t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+                    guard t.isFinite else { continue }
+                    if t < placement.sourceStart - 1e-9 { continue }
+                    if t >= placement.sourceEnd - 1e-9 {
+                        bufferedVideoSample = sample
+                        break
+                    }
+                    try await appendVideoFrame(
+                        sample, sourceTime: t, placement: placement,
+                        sourceContext: context)
+                }
+                activeSourceEnd = placement.sourceEnd
+                if let reader = activeReader, reader.status == .failed {
+                    let status = reader.status
+                    let error = reader.error
+                    closeActiveReader()
+                    throw RenderError.readerFailed(status: status, underlying: error)
                 }
             }
-            // reader 耗尽：冲刷计划尾部剩余合成帧（定格/倒放段收尾——其后已无 reader 帧
-            // 触发插入点；before = +∞ 即全部写入，仍按输出时刻升序）
+            // 收尾：尾段剩余合成帧（其后已无 reader 帧触发插入点）
             try await flushSynthFrames(before: .infinity)
-            // 变调不变声音轨分包追加（视频流结束后统一写；锚点 0 起PTS 连续递进）
+            if let reader = activeReader, reader.status == .failed {
+                let status = reader.status
+                let error = reader.error
+                closeActiveReader()
+                throw RenderError.readerFailed(status: status, underlying: error)
+            }
+            closeActiveReader()
+
+            // MARK: 音轨
             if let appender = stretchAudioAppender, let audioInput {
+                // 变调不变声音轨分包追加（视频流结束后统一写；锚点 0 起 PTS 连续递进）
                 let chunkFrames = 4096
                 var appended = 0
                 while appended < appender.frames {
                     let count = min(chunkFrames, appender.frames - appended)
-                    let pts = CMTime(value: CMTimeValue(appended), timescale: CMTimeScale(appender.rate))
+                    let pts = CMTime(value: CMTimeValue(appended),
+                                     timescale: CMTimeScale(appender.rate))
                     guard let packet = OfflineZoomRenderer.interleavedFloatSample(
                         samples: appender.samples, chunkStartFrame: appended, chunkFrames: count,
                         channelCount: appender.channels, sampleRate: appender.rate,
@@ -1442,20 +1756,97 @@ enum OfflineZoomRenderer {
                     }
                     appended += count
                 }
+            } else if let audioInput {
+                // PCM 路径：按片段逐一读取**其来源**音轨，掺入输出时间轴（速度换算同视频）。
+                // PCM 路径下无合成段（有则整条已走变调离线路径）；无音轨来源留空档。
+                for (index, placement) in placements.enumerated() {
+                    if Task.isCancelled { throw CancellationError() }
+                    guard !placement.isFrozen, !placement.isReversed,
+                          let context = contextCache[placement.sourceID],
+                          !context.audioTracks.isEmpty else { continue }
+                    let reader: AVAssetReader
+                    let output: AVAssetReaderAudioMixOutput
+                    var firstSample: CMSampleBuffer?
+                    if let pending = pendingAudio, pending.placementIndex == index {
+                        reader = pending.reader
+                        output = pending.output
+                        firstSample = pending.sample
+                        pendingAudio = nil
+                    } else {
+                        guard let made = try? makeAudioReader(
+                            context: context, sourceStart: placement.sourceStart,
+                            sourceEnd: placement.sourceEnd) else {
+                            NSLog("OfflineZoomRenderer: 音轨 reader 打开失败，跳过该片段音轨（%@）",
+                                  context.url.lastPathComponent)
+                            continue
+                        }
+                        reader = made.reader
+                        output = made.output
+                    }
+                    defer { reader.cancelReading() }
+                    var sample = firstSample
+                    while true {
+                        if Task.isCancelled { throw CancellationError() }
+                        let current: CMSampleBuffer?
+                        if let held = sample {
+                            current = held
+                            sample = nil
+                        } else {
+                            current = output.copyNextSampleBuffer()
+                        }
+                        guard let current else { break }
+                        let t = CMTimeGetSeconds(
+                            CMSampleBufferGetPresentationTimeStamp(current))
+                        guard t.isFinite else { continue }
+                        if t < placement.sourceStart - 1e-9 { continue }
+                        if t >= placement.sourceEnd - 1e-9 { break }
+                        let outSeconds = placement.outputStart
+                            + (t - placement.sourceStart) / placement.speed
+                        let outPTS = CMTime(seconds: outSeconds, preferredTimescale: 60000)
+                        guard CMTimeCompare(outPTS, sessionAnchor) >= 0 else { continue }
+                        try await waitForReady(audioInput, mediaType: "音频")
+                        // 关键帧插值优先，回退自动淡入淡出（包中点粒度 ≈23ms 不可感知）
+                        var gain = Float(renderDocument.sourceVolume)
+                        gain *= Float(renderDocument.sourceGain(
+                            atOutputTime: outSeconds
+                                + CMTimeGetSeconds(CMSampleBufferGetDuration(current)) / 2,
+                            fadeSeconds: fadeSeconds))
+                        gain *= Float(renderDocument.blackTransitionGain(
+                            atOutputTime: outSeconds))
+                        var outgoing = current
+                        if abs(placement.speed - 1) > 1e-6,
+                           let resampled = OfflineZoomRenderer.resampledAudioSample(
+                            current, speed: placement.speed, outputPTS: outPTS) {
+                            outgoing = resampled
+                        }
+                        if abs(gain - 1) > 1e-4,
+                           let scaled = OfflineZoomRenderer.scaledAudioSample(
+                            outgoing, volume: gain) {
+                            outgoing = scaled
+                        }
+                        guard let remapped = OfflineZoomRenderer.sampleBuffer(
+                            outgoing, withPresentationTime: outPTS) else {
+                            throw RenderError.appendFailedAudio(underlying: writer.error)
+                        }
+                        guard audioInput.append(remapped) else {
+                            throw RenderError.appendFailedAudio(underlying: writer.error)
+                        }
+                    }
+                    if reader.status == .failed {
+                        throw RenderError.readerFailed(
+                            status: reader.status, underlying: reader.error)
+                    }
+                }
             }
         } catch {
-            reader.cancelReading()
+            closeActiveReader()
             try? FileManager.default.removeItem(at: outputURL) // 不留半截成片
             throw error
         }
-        guard reader.status == .completed else {
-            try? FileManager.default.removeItem(at: outputURL)
-            throw RenderError.readerFailed(status: reader.status, underlying: reader.error)
-        }
+
         guard appendedVideoFrames > 0 else {
-            // 零可解码视频帧防线（R1 F3）：视频轨在但一帧都解不出（无音轨的损坏源
-            // 已在装配期锚点防线拦截；此处拦「音轨在、视频零帧」形态）——不产出
-            // 无视频的半残成片
+            // 零可解码视频帧防线（R1 F3）：视频轨在但一帧都解不出——不产出无视频的
+            // 半残成片。
             try? FileManager.default.removeItem(at: outputURL)
             throw RenderError.noRenderableSamples
         }
@@ -1471,165 +1862,5 @@ enum OfflineZoomRenderer {
         }
         push(1.0)
         return outputURL
-
-        // MARK: 逐帧处理（闭包内嵌，共享 reader/writer/时间线状态）
-
-        func appendVideo(_ sample: CMSampleBuffer) async throws {
-            let t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
-            // 裁掉区间的帧直接跳过（片段流映射 nil = 不进成品）
-            guard let outSeconds = editDocument.outputTime(forSourceTime: t) else {
-                pushFrameProgress(nil)
-                return
-            }
-            // 早于会话锚点的病态样本兜底跳过（R1 F1——B 帧源解码序首个样本 PTS 未必
-            // 最小；不给「早于会话起点的追加」留门。正常源零行为变化）
-            let outPTS = CMTime(seconds: outSeconds, preferredTimescale: 60000)
-            guard CMTimeCompare(outPTS, sessionAnchor) >= 0 else { return }
-            // 倒放段丢弃闸（Task 7 正确性核心）：reader 顺序样本落进 reversed 段 → 不写
-            //（其输出 PTS 为镜像降序，直写会让 writer 收到降序时间戳而失败/花屏）；
-            // 倒放帧改由合成帧计划按镜像源时间经 generator 取帧写入。
-            guard !editDocument.isSynthesizedSourceTime(t) else {
-                pushFrameProgress(nil)
-                return
-            }
-            guard let sourceBuffer = CMSampleBufferGetImageBuffer(sample) else { return } // 无像素载荷：跳过
-
-            // fps 档（nil/≤0 = 沿用源全帧）：按**源时间轴**等隔丢帧——同一 tick 只保留
-            // 首帧，输出 PTS 经片段流映射平移/折算速度；首帧恒保留。
-            if let fps = options.fps, fps > 0 {
-                let tick = Int((t * Double(fps)).rounded(.down))
-                if tick == lastKeptTick {
-                    pushFrameProgress(t)
-                    return
-                }
-                lastKeptTick = tick
-            }
-
-            // 缩放变换（与实时同一真源，源时间轴查找——片段流映射不改源坐标；查表在
-            // `zoomTransform(atSourceTime:)`——reader 帧与合成帧同一函数）。
-            let total = orientedTransform
-                .concatenating(zoomTransform(atSourceTime: t) ?? .identity)
-                .concatenating(canvasScale)
-
-            // 画面变换（剪映 02.png「画面」面板）：缩放/位置/旋转/圆角——画布不变、余处填黑。
-            // 变换关键帧（Task 6）：逐属性按成品时间插值覆盖静态值；无关键帧时恰为
-            // 静态变换（直通判定与变换路径行为逐位不变）。
-            let frameTransform = editDocument.effectiveTransform(atOutputTime: outSeconds)
-            let hasFrameTransform = !frameTransform.isIdentity
-            let adjustValue = editDocument.adjust
-            let hasAdjust = !adjustValue.isIdentity
-            var outputBuffer: CVPixelBuffer
-            if total == .identity && !hasFrameTransform && !hasAdjust && blendMode == .normal {
-                outputBuffer = sourceBuffer // 无缩放/变换/混合且画布同尺寸：零渲染直通
-            } else {
-                var image = CIImage(cvPixelBuffer: sourceBuffer).transformed(by: total)
-                if hasFrameTransform || blendMode != .normal {
-                    image = OfflineZoomRenderer.applyingFrameTransform(image, transform: frameTransform,
-                                                                       blend: blendMode)
-                }
-                if hasAdjust {
-                    image = OfflineZoomRenderer.applyingAdjust(image, adjust: adjustValue)
-                }
-                let rendered = try makeOutputBuffer()
-                context.render(image, to: rendered)
-                outputBuffer = rendered
-            }
-
-            // 转场合成（批次 4c-2）：窗口内二次渲染——黑场乘增益 / 溶解混对侧帧。
-            if let window = transitionWindows.first(where: { outSeconds >= $0.start && outSeconds < $0.end }) {
-                let progress = (outSeconds - window.start) / max(window.end - window.start, 1e-9)
-                let baseImage = CIImage(cvPixelBuffer: outputBuffer)
-                var composed: CIImage?
-                switch window.kind {
-                case .black:
-                    let factor = abs(progress - 0.5) * 2 // 中点 0 全黑、两端 1
-                    composed = baseImage.applyingFilter("CIColorMatrix", parameters: [
-                        "inputRVector": CIVector(x: CGFloat(factor), y: 0, z: 0, w: 0),
-                        "inputGVector": CIVector(x: 0, y: CGFloat(factor), z: 0, w: 0),
-                        "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(factor), w: 0),
-                        "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
-                    ])
-                case .crossfade:
-                    if let generator = crossfadeGenerator,
-                       let otherSource = OfflineZoomRenderer.crossfadeOtherSourceTime(
-                        t: outSeconds, window: window, clips: editDocument.clips),
-                       let otherCG = try? await generator.image(
-                        at: CMTime(seconds: otherSource, preferredTimescale: 600)).image {
-                        var other = CIImage(cgImage: otherCG)
-                        let scale = baseImage.extent.width / max(other.extent.width, 1)
-                        other = other.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                        let half = window.boundary
-                        // 前半：main=A → target=B（time=progress）；后半：main=B → target=A
-                        //（time=1−progress）——中点两侧皆 50/50 连续。
-                        let linear = outSeconds < half ? progress : 1 - progress
-                        let eased = linear * linear * (3 - 2 * linear) // smoothstep：两端驻留更久
-                        composed = baseImage.applyingFilter("CIDissolveTransition", parameters: [
-                            "inputTargetImage": other.clampedToExtent(),
-                            "inputTime": eased,
-                        ])
-                    }
-                }
-                if let composed {
-                    let rendered = try makeOutputBuffer()
-                    let finalImage = hasAdjust
-                        ? OfflineZoomRenderer.applyingAdjust(composed, adjust: adjustValue)
-                        : composed
-                    context.render(finalImage, to: rendered)
-                    outputBuffer = rendered
-                }
-            }
-
-            // 写入本 reader 帧前先冲刷早于它的合成帧（Task 7：定格/倒放帧按输出时刻穿插，
-            // 保证成品 PTS 单调递增；无合成计划时为空操作）
-            try await flushSynthFrames(before: outSeconds)
-            try await waitForReady(videoInput, mediaType: "视频")
-            guard adaptor.append(outputBuffer, withPresentationTime: outPTS) else {
-                throw RenderError.appendFailedVideo(underlying: writer.error)
-            }
-            appendedVideoFrames += 1
-            pushFrameProgress(outSeconds)
-        }
-
-        func appendAudio(_ sample: CMSampleBuffer) async throws {
-            let t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
-            // 裁掉区间的样本直接跳过（音轨跟随片段流同缝剪除）
-            guard let outSeconds = editDocument.outputTime(forSourceTime: t) else { return }
-            let outPTS = CMTime(seconds: outSeconds, preferredTimescale: 60000)
-            guard CMTimeCompare(outPTS, sessionAnchor) >= 0 else { return } // 同 appendVideo 兜底
-            guard let input = audioInput else { throw RenderError.cannotAddAudioInput }
-            try await waitForReady(input, mediaType: "音频")
-            // 速度 ≠ 1 → 线性重采样（最近邻抽帧/复制——变调 v1，声调保持归 4c）；
-            // 速度 = 1 → PTS 平移原样透传。重写失败转类型化错误（正常源不可达）。
-            let speed = editDocument.speed(atSourceTime: t) ?? 1
-            // 关键帧插值优先，回退自动淡入淡出（包中点粒度 ≈23ms 不可感知）
-            var sourceVolume = Float(editDocument.sourceVolume)
-            sourceVolume *= Float(editDocument.sourceGain(
-                atOutputTime: outSeconds + CMTimeGetSeconds(CMSampleBufferGetDuration(sample)) / 2,
-                fadeSeconds: fadeSeconds))
-            sourceVolume *= Float(editDocument.blackTransitionGain(atOutputTime: outSeconds))
-            var outgoing = sample
-            if abs(speed - 1) > 1e-6,
-               let resampled = OfflineZoomRenderer.resampledAudioSample(
-                sample, speed: speed, outputPTS: outPTS) {
-                outgoing = resampled
-            }
-            if abs(sourceVolume - 1) > 1e-4,
-               let scaled = OfflineZoomRenderer.scaledAudioSample(outgoing, volume: sourceVolume) {
-                outgoing = scaled
-            }
-            guard let remapped = OfflineZoomRenderer.sampleBuffer(outgoing, withPresentationTime: outPTS) else {
-                throw RenderError.appendFailedAudio(underlying: writer.error)
-            }
-            guard input.append(remapped) else {
-                throw RenderError.appendFailedAudio(underlying: writer.error)
-            }
-        }
-
-        /// 进度按**成品时间**推进（速度/裁切折算后；nil = 裁掉区间帧不计）。
-        func pushFrameProgress(_ outputSecond: Double?) {
-            guard let second = outputSecond else { return }
-            push(max(0, min(0.95, 0.95 * second / max(outDuration, 0.001))))
-        }
-
     }
 }

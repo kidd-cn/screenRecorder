@@ -697,7 +697,8 @@ final class OfflineZoomRendererTests: XCTestCase {
     ///     空档结构化进容器（AAC 档转写为 elst 空编辑——结构在容器里，解码层从 0
     ///     静音填充），音轨 timeRange 仍自容器起点起算（空档含在内）。
     private func makeFixtureVideo(at url: URL, audioStartOffset: TimeInterval = 0,
-                                  toneAmplitude: Float = 0) async throws {
+                                  toneAmplitude: Float = 0,
+                                  fill: (Double, Double, Double) = (0.10, 0.10, 0.10)) async throws {
         let width = 320
         let height = 180
         let fps = 30
@@ -774,7 +775,8 @@ final class OfflineZoomRendererTests: XCTestCase {
             for frame in (chunk * 3)..<(chunk * 3 + 3) {
                 let buffer = try XCTUnwrap(makePixelBuffer(width: width, height: height),
                                            "夹具像素缓冲创建失败")
-                try drawFixtureFrame(index: frame, into: buffer, width: CGFloat(width), height: CGFloat(height))
+                try drawFixtureFrame(index: frame, into: buffer,
+                                     width: CGFloat(width), height: CGFloat(height), fill: fill)
                 let pts = CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps))
                 try waitForReady(videoInput, what: "夹具帧 \(frame)")
                 XCTAssertTrue(
@@ -827,7 +829,8 @@ final class OfflineZoomRendererTests: XCTestCase {
     /// 单帧绘制：背景铺满 + 标记矩形（几何口径见 makeFixtureVideo 注释）。
     /// BGRA 缓冲配 little-endian premultipliedFirst 位图（与 PiPCompositorTests 取色口径同族）。
     private func drawFixtureFrame(index: Int, into buffer: CVPixelBuffer,
-                                  width: CGFloat, height: CGFloat) throws {
+                                  width: CGFloat, height: CGFloat,
+                                  fill: (Double, Double, Double) = (0.10, 0.10, 0.10)) throws {
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         let context = try XCTUnwrap(
@@ -841,7 +844,7 @@ final class OfflineZoomRendererTests: XCTestCase {
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                     | CGBitmapInfo.byteOrder32Little.rawValue),
             "夹具 CGContext 创建失败")
-        context.setFillColor(CGColor(red: background.0, green: background.1, blue: background.2, alpha: 1))
+        context.setFillColor(CGColor(red: fill.0, green: fill.1, blue: fill.2, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let phase = Double(index) / 60.0 * 2 * Double.pi
         let markerCenterX = (0.25 + 0.04 * sin(phase)) * width
@@ -1344,6 +1347,207 @@ final class OfflineZoomRendererTests: XCTestCase {
             XCTAssertEqual(next - previous, 1.0 / 15.0, accuracy: 1e-6,
                            "定格窗相邻帧差 1/15（变异恒 nominal → 1/30 → 红）")
         }
+    }
+
+    // MARK: - 多源拼接（Phase A-2：逐片段 reader / 跨源转场 / 池源合成帧）
+
+    /// 多源像素夹具：主源暗（0.10）、池源亮（0.85），各 2s@30fps 含静音音轨。
+    /// 探针取标记外的纯背景位（x = 300，标记中心在 x ≈ 80–93px）。
+    private let poolBrightFill = (0.85, 0.85, 0.85)
+
+    private func makeDualSourceFixtures() async throws -> (main: URL, pool: URL) {
+        let mainURL = directory.appendingPathComponent("多源主源.mp4")
+        let poolURL = directory.appendingPathComponent("多源池源.mp4")
+        try await makeFixtureVideo(at: mainURL)
+        try await makeFixtureVideo(at: poolURL, fill: poolBrightFill)
+        return (mainURL, poolURL)
+    }
+
+    /// 多源渲染入口（参数顺序按 render 声明；软件上下文保证 headless 确定性）。
+    private func renderMultiSource(
+        mainURL: URL, clips: [EditClip], mediaSources: [EditMediaSource],
+        poolURLs: [String: URL], transitions: [Int: EditTransition] = [:],
+        destinationName: String
+    ) async throws -> URL {
+        try await OfflineZoomRenderer.render(
+            sourceURL: mainURL, segments: [], clips: clips,
+            keyframes: [], transitions: transitions,
+            transform: .identity, adjust: .identity, blendMode: .normal,
+            sourceVolume: 1,
+            destinationURL: directory.appendingPathComponent(destinationName),
+            mediaSources: mediaSources, poolSourceURLs: poolURLs,
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+    }
+
+    private func exactFrame(
+        assetURL: URL, seconds: Double
+    ) async throws -> CGImage {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: assetURL))
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        return try await generator.image(
+            at: CMTime(seconds: seconds, preferredTimescale: 600)).image
+    }
+
+    /// 测试 1：双源拼接端到端——主源 1s + 池源 1s → 成片 2s，0.5s 是主源（暗）、
+    /// 1.5s 是池源（亮）。变异（池来源被当主源读）→ 1.5s 像素红。
+    func testRenderConcatenatesTwoSourcesEndToEnd() async throws {
+        let (mainURL, poolURL) = try await makeDualSourceFixtures()
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "池源.mp4")
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")]
+        let outputURL = try await renderMultiSource(
+            mainURL: mainURL, clips: clips, mediaSources: [pool],
+            poolURLs: ["pool-b": poolURL], destinationName: "双源拼接.mp4")
+
+        let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
+        XCTAssertEqual(duration, 2.0, accuracy: 0.05, "双源拼接时长 = 两段显示时长之和")
+        let first = try await exactFrame(assetURL: outputURL, seconds: 0.5)
+        let second = try await exactFrame(assetURL: outputURL, seconds: 1.5)
+        try assertPixel(first, x: 300, y: 90, near: background, "0.5s 为主源内容（暗背景）")
+        try assertPixel(second, x: 300, y: 90, near: poolBrightFill,
+                        "1.5s 为池源内容（亮背景）——跨源读取生效")
+    }
+
+    /// 测试 2a：跨源接缝黑场——窗口中点压到近黑、窗口外两侧正常。
+    func testRenderCrossSourceBlackTransitionDarkensMidpoint() async throws {
+        let (mainURL, poolURL) = try await makeDualSourceFixtures()
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "池源.mp4")
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")]
+        let outputURL = try await renderMultiSource(
+            mainURL: mainURL, clips: clips, mediaSources: [pool],
+            poolURLs: ["pool-b": poolURL],
+            transitions: [1: EditTransition(kind: .black, duration: 0.4)],
+            destinationName: "跨源黑场.mp4")
+
+        let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
+        XCTAssertEqual(duration, 2.0, accuracy: 0.05, "转场不改变总时长")
+        let midpoint = try await exactFrame(assetURL: outputURL, seconds: 1.0)
+        let pixel = try pixelComponents(of: midpoint, x: 300, y: 90)
+        XCTAssertLessThan(pixel.0, 0.06, "跨源黑场中点：红通道近黑")
+        XCTAssertLessThan(pixel.1, 0.06, "跨源黑场中点：绿通道近黑")
+        XCTAssertLessThan(pixel.2, 0.06, "跨源黑场中点：蓝通道近黑")
+        let outside = try await exactFrame(assetURL: outputURL, seconds: 0.2)
+        try assertPixel(outside, x: 300, y: 90, near: background, "窗口外主源画面正常")
+    }
+
+    /// 测试 2b：跨源溶解——前半对侧帧取自**池源**（亮），后半取自主源（暗）；窗口中点
+    /// 两侧均处于中间亮度。变异（对侧 generator 恒用主源）→ 0.9s 仍为纯暗 → 红。
+    func testRenderCrossSourceCrossfadeMixesOtherSourceFrames() async throws {
+        let (mainURL, poolURL) = try await makeDualSourceFixtures()
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "池源.mp4")
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")]
+        let outputURL = try await renderMultiSource(
+            mainURL: mainURL, clips: clips, mediaSources: [pool],
+            poolURLs: ["pool-b": poolURL],
+            transitions: [1: EditTransition(kind: .crossfade, duration: 0.4)],
+            destinationName: "跨源溶解.mp4")
+
+        let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
+        XCTAssertEqual(duration, 2.0, accuracy: 0.05, "转场不改变总时长")
+        // 窗口 [0.8,1.2)；前半 base=主源暗、对侧=池源亮；后半 base=池源亮、对侧=主源暗。
+        let firstHalf = try await exactFrame(assetURL: outputURL, seconds: 0.9)
+        let firstPixel = try pixelComponents(of: firstHalf, x: 300, y: 90)
+        XCTAssertGreaterThan(firstPixel.0, 0.3,
+                             "前半溶解已混入池源亮帧（错取主源会停在暗背景 ~0.16/编码后）")
+        XCTAssertLessThan(firstPixel.0, 0.6, "前半仍未到池源纯亮（确在混合）")
+        let secondHalf = try await exactFrame(assetURL: outputURL, seconds: 1.1)
+        let secondPixel = try pixelComponents(of: secondHalf, x: 300, y: 90)
+        XCTAssertGreaterThan(secondPixel.0, 0.5, "后半 base 已切到池源亮帧")
+        XCTAssertLessThan(secondPixel.0, 0.9, "后半仍处于溶解窗内（未到窗尾纯亮）")
+    }
+
+    /// 测试 3：池来源上的定格/倒放——generator 必须取**该片段来源**的 asset。
+    /// 全池源文档（主源不参与画面）：定格帧与倒放中点均应显示池源亮背景；
+    /// 变异（generator 恒用主源）→ 两处都变暗背景 → 红。
+    func testRenderSynthesizedClipsOnPoolSourceUsePoolGenerator() async throws {
+        let (mainURL, poolURL) = try await makeDualSourceFixtures()
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "池源.mp4")
+        let clips = [
+            EditClip(sourceStart: 0, sourceEnd: 0, frozenDuration: 1.0, sourceID: "pool-b"),
+            EditClip(sourceStart: 0.5, sourceEnd: 1.5, reversed: true, sourceID: "pool-b"),
+        ]
+        let outputURL = try await renderMultiSource(
+            mainURL: mainURL, clips: clips, mediaSources: [pool],
+            poolURLs: ["pool-b": poolURL], destinationName: "池源合成段.mp4")
+
+        let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
+        XCTAssertEqual(duration, 2.0, accuracy: 0.05, "定格 1s + 倒放 1s = 2s")
+        let frozen = try await exactFrame(assetURL: outputURL, seconds: 0.25)
+        try assertPixel(frozen, x: 300, y: 90, near: poolBrightFill,
+                        "定格帧取池源 asset（亮背景）")
+        let reversed = try await exactFrame(assetURL: outputURL, seconds: 1.5)
+        try assertPixel(reversed, x: 300, y: 90, near: poolBrightFill,
+                        "倒放中点取池源 asset（亮背景）")
+    }
+
+    /// 测试 4 补充：多源音轨两条路径都按片段来源读取。
+    /// - PCM 路径（无变速）：两段各 1s → 2s，两半都有 440Hz 声（不是只读主源音轨）；
+    /// - 变调离线路径（两段 2×）：两段各 0.5s → 1s，两半都有声（逐来源 AVAudioFile）。
+    func testRenderMultiSourceAudioPCMAndPitchPaths() async throws {
+        let mainURL = directory.appendingPathComponent("多源音主.mp4")
+        let poolURL = directory.appendingPathComponent("多源音池.mp4")
+        try await makeFixtureVideo(at: mainURL, toneAmplitude: 0.5)
+        try await makeFixtureVideo(at: poolURL, toneAmplitude: 0.5, fill: poolBrightFill)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "池源.mp4")
+        let poolURLs = ["pool-b": poolURL]
+
+        // PCM 路径
+        let pcmOutput = try await renderMultiSource(
+            mainURL: mainURL,
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")],
+            mediaSources: [pool], poolURLs: poolURLs, destinationName: "多源音PCM.mp4")
+        let pcmDuration = try await AVURLAsset(url: pcmOutput).load(.duration).seconds
+        XCTAssertEqual(pcmDuration, 2.0, accuracy: 0.05, "PCM 路径时长不变")
+        let pcmWave = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: pcmOutput, bucketSeconds: 0.05)
+        XCTAssertGreaterThan(peak(at: 0.75, in: pcmWave), 0.1, "主源段有声")
+        XCTAssertGreaterThan(peak(at: 1.75, in: pcmWave), 0.1, "池源段有声（逐片段来源读取）")
+
+        // 变调离线路径（2× → 每段 0.5s，总 1s）
+        let pitchOutput = try await renderMultiSource(
+            mainURL: mainURL,
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1, speed: 2),
+                    EditClip(sourceStart: 0, sourceEnd: 1, speed: 2, sourceID: "pool-b")],
+            mediaSources: [pool], poolURLs: poolURLs, destinationName: "多源音变调.mp4")
+        let pitchDuration = try await AVURLAsset(url: pitchOutput).load(.duration).seconds
+        XCTAssertEqual(pitchDuration, 1.0, accuracy: 0.05, "变调路径时长按速度折算")
+        let pitchWave = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: pitchOutput, bucketSeconds: 0.05)
+        XCTAssertGreaterThan(peak(at: 0.25, in: pitchWave), 0.05, "变调主源段有声")
+        XCTAssertGreaterThan(peak(at: 0.75, in: pitchWave), 0.05, "变调池源段有声")
+    }
+
+    /// 测试 5：来源解析失败——池 URL 缺失的片段跳过、其余正常导出，时长 = 剩余之和
+    /// （输出时间线前移，不留空洞）。像素同时证明第三段（池源亮）落到 0.5–1.0s。
+    func testRenderSkipsClipsWithUnresolvablePoolSource() async throws {
+        let (mainURL, poolURL) = try await makeDualSourceFixtures()
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "池源.mp4")
+        let missing = EditMediaSource(id: "pool-missing", bookmark: Data([0x02]), name: "缺失.mp4")
+        let clips = [
+            EditClip(sourceStart: 0, sourceEnd: 1),
+            EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-missing"),
+            EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+        ]
+        let outputURL = try await renderMultiSource(
+            mainURL: mainURL, clips: clips, mediaSources: [pool, missing],
+            poolURLs: ["pool-b": poolURL], // pool-missing 故意缺失
+            destinationName: "来源缺失跳过.mp4")
+
+        let duration = try await AVURLAsset(url: outputURL).load(.duration).seconds
+        XCTAssertEqual(duration, 2.0, accuracy: 0.05,
+                       "跳过缺失来源片段后时长 = 剩余两段之和（无空洞）")
+        let mainFrame = try await exactFrame(assetURL: outputURL, seconds: 0.5)
+        try assertPixel(mainFrame, x: 300, y: 90, near: background, "0.5s 仍是主源（暗）")
+        let poolFrame = try await exactFrame(assetURL: outputURL, seconds: 1.5)
+        try assertPixel(poolFrame, x: 300, y: 90, near: poolBrightFill,
+                        "缺失片段跳过后池源段前移到 1.0–2.0s")
     }
 
     /// Q1（快赢批）：合成帧叠加 zoom 段（自动缩放）——zoom 段锚在**源时间轴**、内容锚定，
