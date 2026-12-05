@@ -191,3 +191,20 @@ GREEN；快照变异「贴上缘半带高」1 红 → 还原绿。全量 **827/8
 **待确认**：若用户真机仍见贴上缘，请提供截图与构建版本（疑旧构建）；若用户实指
 「按槽宽缩放、带内居中留空」的 letterbox 形态（与剪映满铺观感不同），需裁定后
 改 `aspectFillRect` 调用方（一行）。
+
+## 再追记：letterbox 裁定落地（控制者裁定·用户确认，提交 `4c571f3`）
+
+用户确认要 **letterbox 样式**：filmstrip 槽位帧按槽宽等比缩放、视频带 [16, h−20]
+内垂直居中、上下留空——不再满铺裁切。
+
+- `AspectScaleMode`（.fill/.fit）+ `aspectScaledRect` 单一真源；fill 保留给定格块
+  叠帧（caption/暗罩铺块面），fit 为槽位帧新语义（tall 帧由 fit 钳到带高）。
+- 钉测：`AspectFitLetterboxTests` 3 条（宽图 letterbox 居中留空 / tall 钳带高居中 /
+  退化居中）；fill 3 条保留（钉定格叠帧路径）。
+- 快照：`2026-12-05-filmstrip-letterbox.png`（探针列内容段 136…183 ≈ 理论帧高
+  47px、居中于带中点 160、带顶/带底留空）；变异（改回 fill）3 断言红 → 还原绿。
+- TDD：fill 语义桩 RED 6 断言红 → GREEN → 变异 RED → 还原。全量 **830/830 绿**。
+
+**遗记**：定格块（caption + 时长角标 + 暗罩）仍满铺——是否随 letterbox 同步改，
+待控制者裁定。`2026-12-05-filmstrip-center.png` 为满铺时期产物（b2711db），保留
+作对照。
