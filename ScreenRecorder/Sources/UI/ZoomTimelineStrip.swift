@@ -282,11 +282,13 @@ enum ZoomTimelineGeometry {
         tickXs.map { CGRect(x: $0 - 0.5, y: 0, width: 1, height: max(rulerTop, 0)) }
     }
 
-    /// 轨道格线密度地板（Minor 1，超长素材全览防灰洗）：rulerInterval 回退 120s 档时
-    /// minor = 24s 的像素间距无下界——3 小时素材全览 ≈2.2pt（≈450 条全高线）在整条
-    /// 轨道带叠成近似实底的灰洗。细分间距 < 4pt → 跳过**穿透轨道区**的格线；标尺本身
-    /// 的短刻度（7pt 高）保留不变（仅占标尺带、呈梳齿而非满带灰洗）。
-    static let gridlineMinSpacingPx: CGFloat = 4
+    /// 轨道格线密度地板（Minor 1，超长素材全览防灰洗；控制者裁定 6pt——用户实际参照
+    /// 场景 70 分钟素材在 4pt 地板下 ≈5.71pt 仍会画 ≈175 条全高线，灰洗未消除）：
+    /// rulerInterval 回退 120s 档时 minor = 24s 的像素间距无下界——3 小时全览 ≈2.2pt
+    /// （≈450 条）、70 分钟 ≈5.7pt（≈175 条）在整条轨道带叠成近似实底的灰洗。
+    /// 细分间距 < 6pt → 跳过**穿透轨道区**的格线；标尺本身的短刻度（7pt 高）保留
+    /// 不变（仅占标尺带、呈梳齿而非满带灰洗）。帧级 pxPerFrame ≥ 6 恒不受影响。
+    static let gridlineMinSpacingPx: CGFloat = 6
 
     /// 是否绘制轨道区格线（纯函数）：细分像素间距 ≥ 地板才画。
     static func shouldDrawGridlines(minorSpacingPx: CGFloat) -> Bool {
