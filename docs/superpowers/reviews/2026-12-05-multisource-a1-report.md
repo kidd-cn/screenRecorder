@@ -137,3 +137,46 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild test \
 - 工作树中 `ZoomTimelineStrip.swift` / `ZoomTimelineGeometryTests.swift` 的既有未提交改动
   与本次无关，未 add、未提交。
 - 根目录 `build/` 未入库。
+
+---
+
+## 修复 round 1（评审 Needs fixes）
+
+修复提交：`cdef0e4`
+
+### Critical：三处「重写片段」漏携带 `sourceID`
+
+`EditClip.sourceID` 默认 nil，漏携带 = 池来源片段被**静默重绑到主源**，重绑后还可能被
+validate 当作与主源同源重叠而丢弃。均已修复：
+
+1. **`trimmedClip`**：重建片段补 `sourceID: old.sourceID`；
+2. **`removingOutputRange`**：四个残段构造全部补 `sourceID: clip.sourceID`——定格前/后段、
+   普通前/后段（含倒放镜像分支）；
+3. **`freezing` / `insertingFrozen`**：`insertingFrozen` 新增 `sourceID` 参数；
+   四个插入点（成片末尾、片段首、片段尾、片段中 split 路径）均传入宿主片段 `sourceID`。
+
+钉测：
+
+- `testTrimmedClipKeepsSourceID`
+- `testRippleDeleteResidualClipsKeepSourceID`（普通 / 倒放 / 定格三类残段）
+- `testFreezingPreservesSourceIDOfHostingClip`（四个插入点逐一断言）
+
+### Important：`movingSeam` 跨源内接缝守卫
+
+内接缝两侧 `sourceID` 不同（含主源 ↔ 池源）→ 返回 `nil`——共享源切点假设不成立，
+写进两条互不相干的源时间轴会同时损坏两段。钉测：`testMovingSeamRejectsCrossSourceSeam`
+（跨源拒绝 + 同源对照仍可移动）。
+
+### Minor
+
+- `appendingClip` 增加 `speed > 0` 守卫（零/负速度 → 原文档，而非被 validate 静默钳到 0.25）；
+  已并入 `testAppendingClipRejectsInvalidInputs`。
+- **A-2 已知隐患（记录，不在本段修复）**：`OfflineZoomRenderer.render` 与
+  `RecordingListViewModel` 会用**不带 mediaSources** 的文档 re-validate，带 sourceID 的
+  片段会被当悬空丢弃——由 A-2 派单处理。
+
+### 验证
+
+- 定向：`MultiSourceDocumentTests` 17 项 + `EditDocumentTests` 44 项，共 61 项全绿；
+- 全量：`Executed 853 tests, with 0 failures`（849 + 新增 4 项），`** TEST SUCCEEDED **`；
+- 改动文件（`EditDocument.swift` / `MultiSourceDocumentTests.swift`）零编译警告。
