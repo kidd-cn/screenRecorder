@@ -104,6 +104,10 @@ final class MultiSourceDocumentTests: XCTestCase {
                        "sourceID 悬空 → 原文档（防悬空）")
         XCTAssertEqual(base.appendingClip(sourceID: nil, sourceStart: 3, sourceEnd: 2), base,
                        "倒序源区间 → 原文档")
+        XCTAssertEqual(base.appendingClip(sourceID: nil, sourceStart: 2, sourceEnd: 3, speed: 0),
+                       base, "零速度 → 原文档（不静默钳到 0.25）")
+        XCTAssertEqual(base.appendingClip(sourceID: nil, sourceStart: 2, sourceEnd: 3, speed: -1),
+                       base, "负速度 → 原文档")
     }
 
     /// 末尾追加不移动既有帧与接缝：keyframes / transitions 原样保留。
@@ -293,5 +297,111 @@ final class MultiSourceDocumentTests: XCTestCase {
         let reloaded = vm.loadDraft(for: item, sourceDuration: 1.0)
         XCTAssertEqual(reloaded.mediaSources, [pool], "currentDocument → 草稿携带媒体池")
         XCTAssertEqual(reloaded.clips.first?.sourceID, "pool-b", "currentDocument → 草稿携带来源引用")
+    }
+
+    // MARK: 7. 评审修复：池来源片段在裁剪 / 波纹删除 / 定格后保持 sourceID
+
+    /// 裁剪（trimmedClip 重建片段）必须继承来源引用——漏带默认值 nil 会把池源片段
+    /// 静默重绑到主源（并可能与主源片段同源重叠而被 validate 丢弃）。
+    func testTrimmedClipKeepsSourceID() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "b.mp4")
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 4, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool])
+        let trimmed = document.trimmedClip(at: 0, sourceStart: 1, sourceEnd: 3)
+        XCTAssertEqual(trimmed.clips.count, 1)
+        XCTAssertEqual(trimmed.clips[0].sourceID, "pool-b", "裁剪保留池来源引用")
+        XCTAssertEqual(trimmed.clips[0].sourceStart, 1, accuracy: 1e-9)
+        XCTAssertEqual(trimmed.clips[0].sourceEnd, 3, accuracy: 1e-9)
+    }
+
+    /// 波纹删除的每个残段（普通前/后段 + 倒放前/后段 + 定格前/后段）都必须继承 sourceID。
+    func testRippleDeleteResidualClipsKeepSourceID() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "b.mp4")
+
+        // 普通池源 [0,4) 删 [1,2) → 前 [0,1) + 后 [2,4)
+        let normal = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 4, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool])
+        let normalEdit = normal.removingOutputRange(lower: 1, upper: 2)
+        XCTAssertEqual(normalEdit.clips.count, 2, "普通片段切成前后两残段")
+        XCTAssertTrue(normalEdit.clips.allSatisfy { $0.sourceID == "pool-b" },
+                      "普通前/后残段保留 pool-b")
+        XCTAssertEqual(normalEdit.clips.map(\.sourceStart), [0, 2], "源区间正确")
+
+        // 倒放池源 [0,4) 删 [1,2) → 镜像前后残段
+        let reversed = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 4, reversed: true, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool])
+        let reversedEdit = reversed.removingOutputRange(lower: 1, upper: 2)
+        XCTAssertEqual(reversedEdit.clips.count, 2, "倒放片段切成两残段")
+        XCTAssertTrue(reversedEdit.clips.allSatisfy { $0.sourceID == "pool-b" && $0.reversed },
+                      "倒放前/后残段保留 pool-b")
+
+        // 定格池源（源 3、时长 2）删输出 [0.5,1.0) → 前 0.5s + 后 1.0s 两残段
+        let frozen = EditDocument(
+            clips: [EditClip(sourceStart: 3, sourceEnd: 3, frozenDuration: 2, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool])
+        let frozenEdit = frozen.removingOutputRange(lower: 0.5, upper: 1.0)
+        XCTAssertEqual(frozenEdit.clips.count, 2, "定格段切成前后两残段")
+        XCTAssertTrue(frozenEdit.clips.allSatisfy { $0.sourceID == "pool-b" && $0.frozenDuration != nil },
+                      "定格前/后残段保留 pool-b")
+        XCTAssertEqual(frozenEdit.clips.map { $0.frozenDuration ?? 0 }, [0.5, 1.0],
+                       "定格残段时长正确")
+    }
+
+    /// 定格（freezing / insertingFrozen）四个插入点都必须把宿主片段的 sourceID 传给
+    /// 新定格片段：片段中间（split）、片段首、片段尾、成片末尾。
+    func testFreezingPreservesSourceIDOfHostingClip() throws {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "b.mp4")
+        // 主源 [0,2) + 池源 [0,4) → 总 6s；冻结点全部落在池源片段上。
+        let document = EditDocument.validate(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 0, sourceEnd: 4, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool]))
+        XCTAssertEqual(document.clips.count, 2)
+
+        // 片段中间（split 路径）
+        let middle = try XCTUnwrap(document.freezing(atOutputTime: 4, duration: 1))
+        XCTAssertEqual(middle.document.clips[middle.frozenIndex].sourceID, "pool-b",
+                       "中间定格继承池来源")
+        XCTAssertEqual(middle.document.clips.filter { $0.sourceID == "pool-b" }.count, 3,
+                       "拆分两半 + 定格共三段均属池源")
+
+        // 片段首（t == 池源片段输出起点）
+        let start = try XCTUnwrap(document.freezing(atOutputTime: 2, duration: 1))
+        XCTAssertEqual(start.document.clips[start.frozenIndex].sourceID, "pool-b",
+                       "片段首定格继承池来源")
+
+        // 片段尾（t 距输出终点 < 0.05s）
+        let end = try XCTUnwrap(document.freezing(atOutputTime: 5.99, duration: 1))
+        XCTAssertEqual(end.document.clips[end.frozenIndex].sourceID, "pool-b",
+                       "片段尾定格继承池来源")
+
+        // 成片末尾（t == outputDuration → 追加到末片段之后）
+        let tail = try XCTUnwrap(document.freezing(atOutputTime: 6, duration: 1))
+        XCTAssertEqual(tail.document.clips[tail.frozenIndex].sourceID, "pool-b",
+                       "成片末尾定格继承末片段池来源")
+    }
+
+    // MARK: 8. 评审修复：跨源内接缝移动拒绝
+
+    /// 内接缝两侧来源不同 → movingSeam 返回 nil（共享源切点假设不成立，写两边会双坏）；
+    /// 同源内缝仍可正常移动（对照）。
+    func testMovingSeamRejectsCrossSourceSeam() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data([0x01]), name: "b.mp4")
+        let crossSource = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 0, sourceEnd: 2, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool])
+        XCTAssertNil(crossSource.movingSeam(at: 1, toSourceTime: 1),
+                     "主源 ↔ 池源的跨源内缝拒绝移动")
+
+        let sameSource = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2),
+                    EditClip(sourceStart: 2, sourceEnd: 4)],
+            zoomSegments: [])
+        XCTAssertNotNil(sameSource.movingSeam(at: 1, toSourceTime: 3),
+                        "同源内缝仍可移动（不误伤既有行为）")
     }
 }

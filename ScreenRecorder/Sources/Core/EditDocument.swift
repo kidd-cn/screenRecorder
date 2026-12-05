@@ -628,11 +628,12 @@ struct EditDocument: Codable, Equatable {
 
     /// 时间线末尾追加一个普通片段（设计决定 3：**只追加末尾**，不移动既有帧与接缝）。
     /// 源入出点钳 ≥ 0；源长 < `minimumClipSourceDuration` → 原文档；非 nil `sourceID`
-    /// 须已在媒体池中（防悬空）→ 否则原文档。新片段过 `validate` 收口；末尾追加不触碰
-    /// 既有关键帧与转场，原样透传。纯函数（返回新文档，不改入参）。
+    /// 须已在媒体池中（防悬空）→ 否则原文档；`speed` 非有限或 ≤ 0 → 原文档（不做
+    /// 静默钳制）。新片段过 `validate` 收口；末尾追加不触碰既有关键帧与转场，原样透传。
+    /// 纯函数（返回新文档，不改入参）。
     func appendingClip(sourceID: String?, sourceStart: TimeInterval, sourceEnd: TimeInterval,
                        speed: Double = 1) -> EditDocument {
-        guard sourceStart.isFinite, sourceEnd.isFinite, speed.isFinite else { return self }
+        guard sourceStart.isFinite, sourceEnd.isFinite, speed.isFinite, speed > 0 else { return self }
         if let sourceID, !mediaSources.contains(where: { $0.id == sourceID }) { return self }
         let start = max(0, sourceStart)
         let end = max(0, sourceEnd)
@@ -847,13 +848,15 @@ struct EditDocument: Codable, Equatable {
                 let back = clipEnd - b
                 if front > Self.minimumClipSourceDuration {
                     result.append(EditClip(sourceStart: clip.sourceStart, sourceEnd: clip.sourceStart,
-                                           speed: 1, frozenDuration: front, reversed: clip.reversed))
+                                           speed: 1, frozenDuration: front, reversed: clip.reversed,
+                                           sourceID: clip.sourceID))
                 } else if front > 1e-9 {
                     droppedFrozenRanges.append((clipStart, a))
                 }
                 if back > Self.minimumClipSourceDuration {
                     result.append(EditClip(sourceStart: clip.sourceStart, sourceEnd: clip.sourceStart,
-                                           speed: 1, frozenDuration: back, reversed: clip.reversed))
+                                           speed: 1, frozenDuration: back, reversed: clip.reversed,
+                                           sourceID: clip.sourceID))
                 } else if back > 1e-9 {
                     droppedFrozenRanges.append((b, clipEnd))
                 }
@@ -864,19 +867,21 @@ struct EditDocument: Codable, Equatable {
             if a - clipStart > Self.minimumClipSourceDuration {
                 let kept = clip.reversed
                     ? EditClip(sourceStart: clip.sourceEnd - (a - clipStart) * clip.speed,
-                               sourceEnd: clip.sourceEnd, speed: clip.speed, reversed: true)
+                               sourceEnd: clip.sourceEnd, speed: clip.speed, reversed: true,
+                               sourceID: clip.sourceID)
                     : EditClip(sourceStart: clip.sourceStart,
                                sourceEnd: clip.sourceStart + (a - clipStart) * clip.speed,
-                               speed: clip.speed)
+                               speed: clip.speed, sourceID: clip.sourceID)
                 result.append(kept)
             }
             if clipEnd - b > Self.minimumClipSourceDuration {
                 let kept = clip.reversed
                     ? EditClip(sourceStart: clip.sourceStart,
                                sourceEnd: clip.sourceEnd - (b - clipStart) * clip.speed,
-                               speed: clip.speed, reversed: true)
+                               speed: clip.speed, reversed: true, sourceID: clip.sourceID)
                     : EditClip(sourceStart: clip.sourceStart + (b - clipStart) * clip.speed,
-                               sourceEnd: clip.sourceEnd, speed: clip.speed)
+                               sourceEnd: clip.sourceEnd, speed: clip.speed,
+                               sourceID: clip.sourceID)
                 result.append(kept)
             }
         }
@@ -1088,7 +1093,8 @@ struct EditDocument: Codable, Equatable {
                 : (outStart + oldDuration - tailCut, outStart + oldDuration))
         }
         newClips[index] = EditClip(sourceStart: newStart, sourceEnd: newEnd, speed: old.speed,
-                                   frozenDuration: old.frozenDuration, reversed: old.reversed)
+                                   frozenDuration: old.frozenDuration, reversed: old.reversed,
+                                   sourceID: old.sourceID)
         var document = EditDocument.validate(EditDocument(
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
@@ -1174,7 +1180,7 @@ struct EditDocument: Codable, Equatable {
         // 成片末尾边界：追加到末尾，冻结点 = 末片段输出终点对应的源时间（定格段恒 sourceStart）
         if t == outputDuration, let last = clips.last {
             return insertingFrozen(last.reversed ? last.sourceStart : last.sourceEnd,
-                                   duration: frozen, at: clips.count)
+                                   duration: frozen, sourceID: last.sourceID, at: clips.count)
         }
         var outputCursor: TimeInterval = 0
         for (index, clip) in clips.enumerated() {
@@ -1185,29 +1191,32 @@ struct EditDocument: Codable, Equatable {
             guard clip.frozenDuration == nil else { return nil } // 该处已是定格
             if t - start < 0.05 { // 含 t == start：插在片段前，冻结点 = 输出起点对应的源时间
                 return insertingFrozen(clip.reversed ? clip.sourceEnd : clip.sourceStart,
-                                       duration: frozen, at: index)
+                                       duration: frozen, sourceID: clip.sourceID, at: index)
             }
             if end - t < 0.05 { // 插在片段后，冻结点 = 输出终点对应的源时间
                 return insertingFrozen(clip.reversed ? clip.sourceStart : clip.sourceEnd,
-                                       duration: frozen, at: index + 1)
+                                       duration: frozen, sourceID: clip.sourceID, at: index + 1)
             }
             // 中间：刀口 = 播放头处源时间（倒放镜像），拆分步走 splittingClip（转场下标已在其中重排）
             let sourceCut = clip.reversed
                 ? clip.sourceEnd - (t - start) * clip.speed
                 : clip.sourceStart + (t - start) * clip.speed
             guard let split = splittingClip(at: index, sourceTime: sourceCut) else { return nil }
-            return split.insertingFrozen(sourceCut, duration: frozen, at: index + 1)
+            return split.insertingFrozen(sourceCut, duration: frozen, sourceID: clip.sourceID,
+                                         at: index + 1)
         }
         return nil
     }
 
-    /// 定格段插入（`freezing` 内部）：冻结点 s、时长 d，挂下标 index，经 `insertingClip` 波纹。
-    /// 返回前确认定格段存活在预期下标（构造上不会落进其它片段内部；防御性兜底——被 validate
-    /// 丢弃时返回 nil 而非错位下标）。纯函数。
-    private func insertingFrozen(_ s: TimeInterval, duration: TimeInterval,
+    /// 定格段插入（`freezing` 内部）：冻结点 s、时长 d、来源 sourceID（nil = 主源；
+    /// 定格段必须继承其所在片段的来源，否则会被静默重绑到主源），挂下标 index，经
+    /// `insertingClip` 波纹。返回前确认定格段存活在预期下标（构造上不会落进其它片段内部；
+    /// 防御性兜底——被 validate 丢弃时返回 nil 而非错位下标）。纯函数。
+    private func insertingFrozen(_ s: TimeInterval, duration: TimeInterval, sourceID: String?,
                                  at index: Int) -> (document: EditDocument, frozenIndex: Int)? {
         let document = insertingClip(
-            EditClip(sourceStart: s, sourceEnd: s, frozenDuration: duration), at: index)
+            EditClip(sourceStart: s, sourceEnd: s, frozenDuration: duration,
+                     sourceID: sourceID), at: index)
         guard document.clips.indices.contains(index), document.clips[index].frozenDuration != nil else { return nil }
         return (document, index)
     }
@@ -1314,6 +1323,7 @@ struct EditDocument: Codable, Equatable {
     /// 右半段改成负长遭丢弃并波纹掉输出与窗内关键帧；头/尾缝直接改 sourceStart/sourceEnd
     /// 不镜像，裁掉的是画面上相反的一头。倒放接缝的镜像拖拽延后，倒放片段首尾改用
     /// 工具栏向左/向右裁剪；UI 侧经 `?? $0` + 写入口去重成为无操作）。
+    /// **内接缝两侧来源不同（sourceID 不等）→ nil**（Phase A-1 多源：共享源切点同样不成立）。
     /// 关键帧按**内容锚定**重映射（评审 C2）：共享切点的移动若只是把同一段连续源内容在
     /// 左右片段间重新分配（⌘B 分割后的常态：画面逐帧不变、总时长不变），关键帧**不动**；
     /// 真正裁掉/找回源内容时，帧落到同一源画面的新成品位置；源内容消失 → 丢弃。
@@ -1347,6 +1357,10 @@ struct EditDocument: Codable, Equatable {
             guard clips[seamIndex - 1].frozenDuration == nil,
                   clips[seamIndex].frozenDuration == nil else { return nil }
             guard !clips[seamIndex - 1].reversed, !clips[seamIndex].reversed else { return nil }
+            // 跨源接缝：两侧来自不同来源（含主源 ↔ 池源）时，内缝的「共享源切点」
+            // 假设不成立——把 s 写进两条互不相干的源时间轴会同时损坏两段。拒绝
+            //（Phase A-1 模型 API 先行正确守卫；Phase B 接缝把手到不了此路径）。
+            guard clips[seamIndex - 1].sourceID == clips[seamIndex].sourceID else { return nil }
             let left = clips[seamIndex - 1]
             let right = clips[seamIndex]
             let lowerBound = max(left.sourceStart, 0) + Self.minimumClipSourceDuration
