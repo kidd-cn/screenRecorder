@@ -512,6 +512,113 @@ final class MultiSourceCompositionTests: XCTestCase {
         model.prepareForClose()
     }
 
+    /// 真机黑屏修复 round 2（诊断报告 2026-12-05：AVPlayerView 换 player 实例后视频层
+    /// 不重挂 → 音频照响画面黑）：重建必须**复用同一 AVPlayer 实例**、只
+    /// `replaceCurrentItem`。实例不变 + item 被替换，两条都要钉。
+    @MainActor
+    func testPreviewRebuildKeepsSamePlayerInstanceAndReplacesCurrentItem() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-b": poolURL]), {})
+        }
+        await model.awaitPreviewBuildForTesting()
+
+        let firstPlayer = try XCTUnwrap(model.previewCompositionPlayer, "首次构建创建播放器")
+        let firstItem = try XCTUnwrap(firstPlayer.currentItem)
+
+        model.resetPreviewBuildCountForTesting()
+        model.setClipSpeed(at: 0, speed: 1.5) // 触发防抖重建
+        await model.awaitPreviewBuildForTesting()
+
+        XCTAssertEqual(model.previewBuildCountForTesting, 1, "重建已执行")
+        let rebuiltPlayer = try XCTUnwrap(model.previewCompositionPlayer)
+        XCTAssertTrue(rebuiltPlayer === firstPlayer,
+                      "重建复用同一 AVPlayer 实例（换实例 = AVPlayerView 视频层不跟随 = 黑屏根因）")
+        let rebuiltItem = try XCTUnwrap(rebuiltPlayer.currentItem)
+        XCTAssertFalse(rebuiltItem === firstItem, "重建替换了 currentItem（合成内容已更新）")
+        model.prepareForClose()
+    }
+
+    /// 真机黑屏修复 round 2：播放中触发重建 → 同实例替换 item 后**保持播放态**、
+    /// 播放头落位且时钟继续推进（installCompositionPlayer 的 wasPlaying 分支）。
+    @MainActor
+    func testRebuildDuringPlaybackKeepsSameInstancePlayingAndAdvancing() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 4)
+        try await makePlainMovie(at: poolURL, seconds: 4)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 2),
+                EditClip(sourceStart: 0, sourceEnd: 2, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.05
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-b": poolURL]), {})
+        }
+        await model.awaitPreviewBuildForTesting()
+        let player = try XCTUnwrap(model.previewCompositionPlayer)
+
+        model.togglePlay() // 合成路径：beginPlayback → compositionPlayer.play()
+        let playDeadline = Date().addingTimeInterval(5)
+        while Date() < playDeadline, player.timeControlStatus != .playing {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(player.timeControlStatus, .playing, "起播后合成播放器在播")
+
+        model.setClipSpeed(at: 0, speed: 1.5) // 播放中触发重建
+        await model.awaitPreviewBuildForTesting()
+
+        XCTAssertTrue(model.previewCompositionPlayer === player, "播放中重建仍是同一实例")
+        XCTAssertTrue(model.isPlaying, "重建后模型保持播放态")
+        let resumeDeadline = Date().addingTimeInterval(5)
+        while Date() < resumeDeadline, player.timeControlStatus != .playing {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(player.timeControlStatus, .playing,
+                       "重建替换 item 后恢复播放（wasPlaying 分支）")
+        let playheadAtRebuild = model.playhead
+        XCTAssertTrue(playheadAtRebuild >= 0 && playheadAtRebuild <= model.outputDuration,
+                      "播放头落在成品轴内（重建按播放头落位）")
+        // 时钟继续推进：替换后播放头单调前进（不再等待固定时长，推进性轮询）。
+        let advanceDeadline = Date().addingTimeInterval(5)
+        var advanced = false
+        while Date() < advanceDeadline {
+            if model.playhead > playheadAtRebuild + 0.05 { advanced = true; break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(advanced, "重建后播放时钟继续推进（画面与声音连续）")
+        model.togglePlay() // 停播收尾
+        model.prepareForClose()
+    }
+
     // MARK: - 5. 失败回退（辅助生成抛错 → 黑场占位、可播、不崩）
 
     @MainActor
