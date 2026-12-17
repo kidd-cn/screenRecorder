@@ -1466,6 +1466,17 @@ final class ZoomEditorModel: ObservableObject {
         applyClipEdit { $0.transitions[seam] = nil }
     }
 
+    /// 设置指定接缝的转场种类（nil = 移除；已有时**替换**不叠加）。左栏转场面板
+    /// 与后续 C 批批处理共用入口；kind 非 nil 走 addTransition、nil 走 removeTransition，
+    /// 越界缝（如单片段文档）由 validate 统一丢弃。
+    func setTransitionKind(at seam: Int, _ kind: EditTransition.Kind?) {
+        if let kind {
+            addTransition(at: seam, kind: kind)
+        } else {
+            removeTransition(at: seam)
+        }
+    }
+
     /// 改转场时长（EditTransition init 内钳 0.2…2s）。
     func setTransitionDuration(at seam: Int, duration: TimeInterval) {
         applyClipEdit { $0.transitions[seam]?.duration = duration }
@@ -3394,7 +3405,7 @@ struct ZoomEditorView: View {
             case .digitalHuman: return "person.crop.circle"
             }
         }
-        var isImplemented: Bool { self == .media || self == .audio }
+        var isImplemented: Bool { self == .media || self == .audio || self == .transition }
     }
 
     @State private var sideTab: SideTab = .media
@@ -3428,6 +3439,8 @@ struct ZoomEditorView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if sideTab == .audio {
                         audioMaterialContent
+                    } else if sideTab == .transition {
+                        transitionMaterialContent
                     } else {
                         materialContent
                     }
@@ -3637,6 +3650,62 @@ struct ZoomEditorView: View {
                 }
             }
         }
+    }
+
+    /// 转场页（E 批 Task 2）：作用于播放头所在接缝（与 ⇧⌘T `cycleTransitionNearPlayhead`
+    /// 同寻址语义）——单片段文档无接缝 → 按钮置灰 + help「需要两个相邻片段」；
+    /// 种类三选（无/黑场/溶解）走 `setTransitionKind`；时长行 Stepper 0.2…2.0
+    /// 走 `setTransitionDuration`（无转场时显示默认 0.5）。
+    private var transitionMaterialContent: some View {
+        let seam = model.nearestSeam(toOutputTime: model.playhead)
+        let currentKind = seam.flatMap { model.transitions[$0]?.kind }
+        let duration = (seam.flatMap { model.transitions[$0]?.duration }) ?? 0.5
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("作用于播放头所在接缝")
+                .font(.caption2).foregroundStyle(.tertiary)
+            HStack(spacing: 6) {
+                transitionKindButton(
+                    NSLocalizedString("无", comment: "No transition"), kind: nil,
+                    seam: seam, isSelected: currentKind == nil)
+                transitionKindButton(
+                    NSLocalizedString("黑场", comment: "Transition kind"), kind: .black,
+                    seam: seam, isSelected: currentKind == .black)
+                transitionKindButton(
+                    NSLocalizedString("溶解", comment: "Transition kind"), kind: .crossfade,
+                    seam: seam, isSelected: currentKind == .crossfade)
+            }
+            Stepper(value: Binding(
+                get: { (seam.flatMap { model.transitions[$0]?.duration }) ?? 0.5 },
+                set: { if let seam { model.setTransitionDuration(at: seam, duration: $0) } }
+            ), in: EditTransition.durationRange, step: 0.1) {
+                Text(String(
+                    format: NSLocalizedString("时长 %.1f 秒", comment: "Transition panel duration"),
+                    duration))
+                    .font(.caption)
+            }
+            .disabled(seam == nil)
+        }
+    }
+
+    /// 转场种类按钮：无接缝 → 置灰 + help「需要两个相邻片段」；选中态 accent 底。
+    private func transitionKindButton(_ title: String, kind: EditTransition.Kind?,
+                                      seam: Int?, isSelected: Bool) -> some View {
+        Button {
+            model.setTransitionKind(at: seam!, kind)
+        } label: {
+            Text(title)
+                .font(.caption)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6)
+                    .fill(isSelected ? OmiStyle.accent.opacity(0.18) : Color.secondary.opacity(0.08)))
+                .foregroundStyle(isSelected ? OmiStyle.accent : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .disabled(seam == nil)
+        .help(seam == nil
+              ? NSLocalizedString("需要两个相邻片段", comment: "Transition panel no seam")
+              : title)
     }
 
     /// 多源预览准备状态覆盖层（单源且无会话恒空）：准备中「正在准备预览…」；失败显示

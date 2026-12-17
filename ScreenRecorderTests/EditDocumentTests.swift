@@ -1658,6 +1658,58 @@ final class TransitionCycleTests: XCTestCase {
         XCTAssertNil(model.transitions[1], "合成邻接缝不落转场")
         XCTAssertNil(model.transitions[2])
     }
+
+    /// E 批 Task 2：setTransitionKind——种类设置/替换（不叠加）与 nil 移除；
+    /// 左栏转场面板与后续 C 批共用入口。
+    func testSetTransitionKindReplacesAndRemoves() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SetTransitionKind-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("设转场夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        // 两片段文档（唯一内部缝 1 @0.1）
+        model.cutOutputRange(lower: 0.1, upper: 0.6)
+        XCTAssertEqual(model.clips.count, 2)
+
+        model.setTransitionKind(at: 1, .black)
+        XCTAssertEqual(model.transitions[1]?.kind, .black)
+        // 替换不叠加：同缝再设 → 种类变更，仍只有一个转场
+        model.setTransitionKind(at: 1, .crossfade)
+        XCTAssertEqual(model.transitions[1]?.kind, .crossfade)
+        // nil = 移除
+        model.setTransitionKind(at: 1, nil)
+        XCTAssertNil(model.transitions[1])
+    }
+
+    /// E 批 Task 2：单片段文档无内部接缝——nearestSeam 返回 nil（面板据此置灰），
+    /// 直接调用 setTransitionKind 也不崩溃、transitions 保持空（validate 丢弃越界缝）。
+    func testTransitionPanelSingleClipHasNoSeam() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SingleClipSeam-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("单片段转场夹具.mp4")
+        try await EditorMovieFixture.makeMovie(at: url)
+        let item = RecordingFileMetadata(
+            id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+
+        XCTAssertEqual(model.clips.count, 1, "夹具：未剪切的初始文档为单片段")
+        XCTAssertNil(model.nearestSeam(toOutputTime: model.playhead))
+        model.setTransitionKind(at: 1, .black)
+        XCTAssertTrue(model.transitions.isEmpty, "越界缝转场被 validate 丢弃")
+    }
 }
 
 /// 多转场共存钉测（2026-11-22「无法同时在多个删除点上做转场」回归）：

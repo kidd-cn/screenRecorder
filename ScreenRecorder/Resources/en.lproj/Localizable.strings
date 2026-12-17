@@ -514,3 +514,10 @@
 "麦克风权限未授权——请在系统设置 › 隐私与安全性 › 麦克风 中允许「蜂鸟录屏」" = "Microphone access denied — allow \"Hummingbird\" in System Settings › Privacy & Security › Microphone";
 "_剪辑" = "_edited";
 "_片段" = "_clip";
+
+/* Left sidebar transition tab panel (E-batch Task 2, 2026-12-17) */
+"黑场" = "Fade to Black";
+"溶解" = "Cross Dissolve";
+"作用于播放头所在接缝" = "Applies to the seam at the playhead";
+"需要两个相邻片段" = "Requires two adjacent clips";
+"时长 %.1f 秒" = "Duration %.1f s";
