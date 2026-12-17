@@ -4392,7 +4392,6 @@ struct ZoomEditorView: View {
             // 其余未实现占位（保持置灰 + 悬停说明）。
             disabledTool("pencil", "编辑：未实现")
             disabledTool("rectangle.dashed", "选中工具：未实现")
-            disabledTool("square.split.2x1", "分割删除：未实现")
             // 02.png 尾部收紧（Task 16）：特效 / 复制片段紧邻智能裁剪，剪刀收在
             // 麦克风之前（02.png 的顺序是智能裁剪靠尾）。
             disabledTool("sparkles", "特效：未实现")
