@@ -1223,6 +1223,105 @@ final class MultiSourceCompositionTests: XCTestCase {
         XCTAssertEqual(composition.duration.seconds, 2, accuracy: 1e-3)
     }
 
+    // MARK: - 播放器画质（E 批 Task 4：原画/流畅）
+
+    /// 画质档 didSet 应用到两条路径的 currentItem：合成播放器（多源路径）与源片播放器
+    ///（单源路径）都要生效。`.smooth` = 解码分辨率上限 1080p（解码减负档）；`.full` = .zero
+    ///（不设限，源分辨率）。注：brief 原文指定的 `preferredForwardVideoFrameDuration`
+    /// 在 macOS SDK 不存在（iOS/tvOS 专属），以 `preferredMaximumResolution` 替代。
+    @MainActor
+    func testPlaybackQualityAppliesToItems() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-q", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-q"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-q": poolURL]), {})
+        }
+        await model.awaitPreviewBuildForTesting()
+        let compositionPlayer = try XCTUnwrap(model.previewCompositionPlayer)
+
+        model.playbackQuality = .smooth
+        XCTAssertEqual(
+            compositionPlayer.currentItem?.preferredMaximumResolution,
+            CGSize(width: 1920, height: 1080),
+            "流畅档：合成 currentItem 解码分辨率上限 1080p（解码减负档）")
+        XCTAssertEqual(
+            model.player.currentItem?.preferredMaximumResolution,
+            CGSize(width: 1920, height: 1080),
+            "流畅档：源片 currentItem 同步生效（单源路径同口径）")
+
+        model.playbackQuality = .full
+        XCTAssertEqual(
+            compositionPlayer.currentItem?.preferredMaximumResolution, .zero,
+            "原画档：合成 currentItem 分辨率清零（不设限）")
+        XCTAssertEqual(
+            model.player.currentItem?.preferredMaximumResolution, .zero,
+            "原画档：源片 currentItem 分辨率清零（不设限）")
+        model.prepareForClose()
+    }
+
+    /// 画质跨重建存活（Review Focus）：先选 `.smooth` 再首建（应用点①），编辑触发
+    /// 重建 `replaceCurrentItem` 换新 item（应用点②）——新 item 仍带 1080p 上限。
+    @MainActor
+    func testPlaybackQualitySurvivesRebuild() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-q2", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-q2"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.playbackQuality = .smooth // 首建前选档：应用点①首建支必须带上
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-q2": poolURL]), {})
+        }
+        await model.awaitPreviewBuildForTesting()
+        let compositionPlayer = try XCTUnwrap(model.previewCompositionPlayer, "多源首建合成播放器")
+        XCTAssertEqual(
+            compositionPlayer.currentItem?.preferredMaximumResolution,
+            CGSize(width: 1920, height: 1080), "首建 item 即带流畅档（应用点①）")
+
+        model.previewRebuildDebounceForTesting = 0.05
+        model.resetPreviewBuildCountForTesting()
+        model.setClipSpeed(at: 0, speed: 1.2)
+        model.setClipSpeed(at: 0, speed: 1.5)
+        await model.awaitPreviewBuildForTesting()
+        XCTAssertGreaterThanOrEqual(model.previewBuildCountForTesting, 1, "编辑已触发重建")
+        XCTAssertTrue(model.previewCompositionPlayer === compositionPlayer, "重建复用同一实例")
+        XCTAssertEqual(
+            compositionPlayer.currentItem?.preferredMaximumResolution,
+            CGSize(width: 1920, height: 1080), "重建后的新 item 仍带流畅档（应用点②）")
+        model.prepareForClose()
+    }
+
     /// 任意尺寸夹具（灰度纯色 + 无音轨；分辨率分歧探针用）。
     private static func makeMovieWithSize(at url: URL, width: Int, height: Int,
                                           seconds: TimeInterval, grayLevel: UInt8) async throws {

@@ -293,6 +293,31 @@ enum PreviewPreparationState: Equatable {
     case failed(String)
 }
 
+/// 播放器画质档（E 批 Task 4）：原画 = 不设限（源分辨率解码）；流畅 = 解码分辨率
+/// 上限 1080p（解码减负档）。注：brief 原文指定 `AVPlayerItem.preferredForwardVideoFrameDuration`
+/// （iOS/tvOS 专属 API），macOS SDK 无此成员——以 macOS 10.13+ 的
+/// `preferredMaximumResolution` 等价承接「解码减负」语义。
+enum PlaybackQuality: String, CaseIterable {
+    case full
+    case smooth
+
+    /// 下拉显示文案（中英双语经本地化表；字符串插值不查表，逐串包装——MenuBar 先例）。
+    var displayName: String {
+        switch self {
+        case .full: return NSLocalizedString("原画", comment: "播放器画质档：原画")
+        case .smooth: return NSLocalizedString("流畅", comment: "播放器画质档：流畅")
+        }
+    }
+
+    /// 应用到 item 的解码分辨率上限：`.full` = .zero（不设限）；`.smooth` = 1080p。
+    var preferredMaximumResolution: CGSize {
+        switch self {
+        case .full: return .zero
+        case .smooth: return CGSize(width: 1920, height: 1080)
+        }
+    }
+}
+
 // MARK: - 编辑器模型（时间线窗状态真源）
 
 /// 时间线窗状态（P9/T18）：源片 AVPlayer 预览 + 播放头 + 分段表（全部修改经
@@ -471,6 +496,19 @@ final class ZoomEditorModel: ObservableObject {
             player.volume = Float(sourceVolume)
             previewCompositionPlayer?.volume = Float(sourceVolume)
         }
+    }
+    /// 播放器画质档（E 批 Task 4：原画/流畅）。一切写路径（下拉/装载）经 didSet 统一
+    /// 应用到两条播放路径的 currentItem——合成播放器（多源）与源片播放器（单源）同口径。
+    @Published var playbackQuality: PlaybackQuality = .full {
+        didSet {
+            applyPlaybackQuality()
+        }
+    }
+    /// 画质档落到当前两个 currentItem 上（解码分辨率上限：原画不设限 / 流畅 1080p）。
+    private func applyPlaybackQuality() {
+        let resolution = playbackQuality.preferredMaximumResolution
+        player.currentItem?.preferredMaximumResolution = resolution
+        previewCompositionPlayer?.currentItem?.preferredMaximumResolution = resolution
     }
     /// 配乐轨（nil = 未导入）。
     @Published var backgroundMusic: EditMusicTrack?
@@ -681,6 +719,9 @@ final class ZoomEditorModel: ObservableObject {
         mediaSources = document.mediaSources
         // init 直赋不触发 didSet：草稿装载的播放器音量在此显式同步（Task 18b）。
         player.volume = Float(sourceVolume)
+        // init 直赋不触发 didSet：源片播放器画质档显式同步（E 批 Task 4 应用点③——
+        // 单源路径：player 的 item 只在此创建，此后从不替换）。
+        player.currentItem?.preferredMaximumResolution = playbackQuality.preferredMaximumResolution
         mountTimeObserver()
         // 多源草稿（重开编辑器）：异步准备合成预览（单源不触发，行为不变）。
         schedulePreviewRebuild()
@@ -3020,7 +3061,10 @@ final class ZoomEditorModel: ObservableObject {
         let wasPlaying = isPlaying
         if let existing = previewCompositionPlayer {
             // 重建：同一实例换 currentItem（pendingCompositionSeek 语义不变，作用于同一实例）。
-            existing.replaceCurrentItem(with: AVPlayerItem(asset: composition))
+            let newItem = AVPlayerItem(asset: composition)
+            existing.replaceCurrentItem(with: newItem)
+            // 画质档跨重建存活（E 批 Task 4 应用点②）：新 item 必须重带当前档。
+            newItem.preferredMaximumResolution = playbackQuality.preferredMaximumResolution
             existing.volume = Float(sourceVolume)
             previewPreparation = .ready
             seekCompositionPlayer(existing, to: target)
@@ -3033,9 +3077,12 @@ final class ZoomEditorModel: ObservableObject {
             return
         }
         // 首次构建：创建播放器实例（会话内此后不再新建）。
-        let newPlayer = AVPlayer(playerItem: AVPlayerItem(asset: composition))
+        let newItem = AVPlayerItem(asset: composition)
+        let newPlayer = AVPlayer(playerItem: newItem)
         removeCompositionTimeObserver()
         newPlayer.volume = Float(sourceVolume)
+        // 画质档首建即生效（E 批 Task 4 应用点①）：选档先于首建也必须带上。
+        newItem.preferredMaximumResolution = playbackQuality.preferredMaximumResolution
         previewCompositionPlayer = newPlayer
         previewPreparation = .ready
         installCompositionTimeObserver(on: newPlayer)
@@ -3802,6 +3849,18 @@ struct ZoomEditorView: View {
             Spacer()
             Button("画面") { inspectorTab = .video }
             Button("缩放") { inspectorTab = .video }
+            // 播放器画质下拉（E 批 Task 4）：原画/流畅，作用预览播放两条路径。
+            Picker("画质", selection: Binding(
+                get: { model.playbackQuality },
+                set: { model.playbackQuality = $0 })) {
+                ForEach(PlaybackQuality.allCases, id: \.self) { quality in
+                    Text(quality.displayName).tag(quality)
+                }
+            }
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .fixedSize()
+            .help("画质：流畅降低预览解码分辨率以减负；原画不设限")
             Text("比例 \(aspectText)").foregroundStyle(.secondary)
         }
         .buttonStyle(.plain)

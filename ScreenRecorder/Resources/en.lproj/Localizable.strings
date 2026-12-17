@@ -521,3 +521,9 @@
 "作用于播放头所在接缝" = "Applies to the seam at the playhead";
 "需要两个相邻片段" = "Requires two adjacent clips";
 "时长 %.1f 秒" = "Duration %.1f s";
+
+/* Player quality picker (E-batch Task 4, 2026-12-18) */
+"原画" = "Full Quality";
+"流畅" = "Smooth";
+"画质" = "Quality";
+"画质：流畅降低预览解码分辨率以减负；原画不设限" = "Quality: Smooth caps preview decode resolution to reduce load; Full Quality is uncapped";
