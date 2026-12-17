@@ -2520,6 +2520,16 @@ final class ZoomEditorModel: ObservableObject {
     /// 用户暂停」竞态的概率可忽略。
     static let synthExitResumeExemptionLimit: TimeInterval = 0.5
 
+    /// 合成窗内原生拖动的漂移判定阈值（快赢批 Task 5）：窗内播放器被钉在窗锚点源时间
+    ///（enterSynthWindow 的 seek），实测位置偏离锚点源时间超过该值 = AVPlayerView 原生
+    /// 控件拖动（不经模型 `seek(to:)`）。0.25s ≫ seek 落定噪声（零容差本地 seek 实测
+    /// 毫秒级落定），≪ 用户可感知的拖动幅度。
+    static let synthWindowDragDriftThreshold: TimeInterval = 0.25
+
+    /// 合成路径暂停态原生拖动的同步阈值（快赢批 Task 5）：观察器回调的播放器时间与
+    /// 播放头偏差超过该值才回写（±0.05s 钉测口径；正常落位两者相等，不触发回写）。
+    static let compositionPausedDragSyncThreshold: TimeInterval = 0.05
+
     /// 合成窗退出恢复闸的**暂停豁免**判定（纯函数；快赢批 round 2 引入豁免、round 5 加
     /// 有限上界并裁定只看墙上界）。豁免成立 = 闸持有中（锚点非 nil）且持有墙钟 < 上限。
     /// 无上界时闸持有期释放检查不可达（ticker 的 `.paused` 分支早退、观察器不回写），
@@ -2552,6 +2562,22 @@ final class ZoomEditorModel: ObservableObject {
 
         // 合成窗：播放器已暂停，播放头由墙钟虚拟推进（定格静帧 / 倒放逐帧投覆盖层）。
         if let clock = synthClock, let window = synthWindow {
+            // 合成窗内原生拖动生效（快赢批 Task 5）：窗内播放器期望钉在窗锚点源时间
+            //（enterSynthWindow 的 seek，经 pendingSeekSource 跟踪落定）——pending 空
+            // 且实测位置偏离锚点源时间超过阈值 = AVPlayerView 原生控件拖动（不经模型
+            // `seek(to:)`）。复用既有 seek 分支落位：源 → `outputTime(forSourceTime:)`
+            // → `seek(to:)`（进/出窗语义全在 seek 内，零新逻辑）；拖进剪除区映射 nil →
+            // 保持现位（该落点不可寻址，沿袭既有「忽略」口径）。
+            if pendingSeekSource == nil,
+               let expectedSource = synthSourceTime(at: clock.anchorOutput) {
+                let draggedSource = player.currentTime().seconds
+                if draggedSource.isFinite,
+                   abs(draggedSource - expectedSource) > Self.synthWindowDragDriftThreshold,
+                   let mappedOutput = clipsDocument.outputTime(forSourceTime: draggedSource) {
+                    seek(to: mappedOutput)
+                    return
+                }
+            }
             let advanced = clock.advanced(nowWall: now)
             if advanced >= window.end - 1e-9 {
                 exitSynthWindow(window)
@@ -2751,15 +2777,19 @@ final class ZoomEditorModel: ObservableObject {
         lastOverlayBucket = nil
         if window.reversed {
             // 播放器先钉到当前镜像源帧作兜底底图；覆盖层帧到达后覆盖其上。
+            // 快赢批 Task 5：经 seekPlayer 跟踪落定（pendingSeekSource）——在飞期间
+            // ticker 的窗内拖动漂移检测不得拿旧位置误判原生拖动（相邻合成窗切换时源
+            // 锚点跨窗跳变，旧位置与新房锚点源时间差必然超阈值）。
             if let source = synthSourceTime(at: playhead) {
-                player.seek(to: CMTime(seconds: source, preferredTimescale: 600))
+                seekPlayer(toSource: source)
             }
             requestReversedOverlayFrame(at: playhead)
         } else {
             // 定格：播放器暂停在冻结源时刻 → 本身就是静帧，无需覆盖层。
+            // 快赢批 Task 5：同上，seek 跟踪落定（漂移检测的在飞闸）。
             previewOverlayHandler?(nil)
             if let source = firstSourceTime(atOutputBoundary: window.start) {
-                player.seek(to: CMTime(seconds: source, preferredTimescale: 600))
+                seekPlayer(toSource: source)
             }
         }
     }
@@ -3127,12 +3157,14 @@ final class ZoomEditorModel: ObservableObject {
         repositionVoiceoverMusic()
     }
 
-    /// 合成播放器 periodic 观察器：只负责「原生传输控件起播」补挂 ticker/配乐
-    ///（播放中播放头单一写者仍是 30Hz ticker）。
+    /// 合成播放器 periodic 观察器：①「原生传输控件起播」补挂 ticker/配乐；②暂停态
+    /// 原生拖动同步播放头（快赢批 Task 5：暂停时 30Hz ticker 已停，观察器是唯一同步点
+    /// ——seek 触发的时间跳变会触发一次观察器回调；只回写播放头，不触发播放）。
+    /// 播放中播放头单一写者仍是 30Hz ticker。
     private func installCompositionTimeObserver(on player: AVPlayer) {
         compositionTimeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main
-        ) { [weak self, weak player] _ in
+        ) { [weak self, weak player] time in
             Task { @MainActor in
                 guard let self, let player, self.previewCompositionPlayer === player,
                       self.pendingCompositionSeek == nil else { return }
@@ -3141,6 +3173,12 @@ final class ZoomEditorModel: ObservableObject {
                     self.ensurePreviewMusicPlayer()
                     self.resumeVoiceoverMusic()
                     if self.playbackTicker == nil { self.startPlaybackTicker() }
+                } else if player.timeControlStatus != .playing,
+                          time.seconds.isFinite,
+                          abs(time.seconds - self.playhead) > Self.compositionPausedDragSyncThreshold {
+                    // 暂停态原生拖动（AVPlayerView 拖动条不经模型 `seek(to:)`）：播放头
+                    // 对齐到播放器时间（钳进成片时长）。不写 isPlaying / 不起播传输。
+                    self.playhead = min(max(time.seconds, 0), max(self.outputDuration, 0))
                 }
             }
         }

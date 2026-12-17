@@ -928,6 +928,173 @@ final class InspectorPanelModelTests: XCTestCase {
         XCTAssertGreaterThan(model.playhead, 1.6, "不落在合成窗窗首")
     }
 
+    // MARK: 合成窗内与暂停态的原生拖动生效（快赢批 Task 5）
+
+    /// Step 1：反向映射穿过定格占位轴。文档 [0,1) + 定格[1,1.5) + [1,4)：
+    /// 源 2.5 → 输出 3.0（定格占 0.5 的既有口径——`outputCursor` 累加
+    /// `displayDuration`，定格段本身不认领源时间）；源超出全部片段 → nil；
+    /// 与 `sourceTime(forOutputTime:)` 互逆。
+    func testOutputTimeForSourceTimeWithFreeze() {
+        let document = EditDocument(clips: [
+            EditClip(sourceStart: 0, sourceEnd: 1),
+            EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5),
+            EditClip(sourceStart: 1, sourceEnd: 4),
+        ], zoomSegments: [])
+        XCTAssertEqual(try XCTUnwrap(document.outputTime(forSourceTime: 2.5)), 3.0,
+                       accuracy: 1e-9, "源 2.5 落定格占位后的第三段 → 输出 3.0")
+        XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 3.0)), 2.5,
+                       accuracy: 1e-9, "逆映射互逆：成品 3.0 → 源 2.5")
+        XCTAssertNil(document.outputTime(forSourceTime: 11), "源超出全部片段 → nil")
+    }
+
+    /// Step 2：合成窗**内**的原生拖动生效（此前被静默忽略——窗内 ticker 只按墙钟推进，
+    /// 不读播放器位置）。窗内直接 seek 播放器到源 2.5（映射成品 3.0，避开窗口边界
+    /// 1.5 ±0.1s），推进性轮询断言播放头在拖动落定后**短时间内**同步到映射值 ±0.05
+    ///（时间上界区分新旧路径：旧路径窗照常走完 0.5s + 播 1.5s 才自然路过 3.0——
+    /// 也会「路过」映射值，必须用时间界把它排除），且窗照常退出后继续播。
+    @MainActor
+    func testNativeDragInsideSynthWindowSeeksToMappedOutput() async throws {
+        let model = try await makeAdjacentSynthPlaybackModel()
+        let document = model.clipsDocument
+        model.seek(to: 0.5)
+        var seekLanded = false
+        for _ in 0..<200 {
+            if abs(model.player.currentTime().seconds - 0.5) < 0.1 { seekLanded = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(seekLanded, "起播前 seek 已落定")
+        model.togglePlay()
+        defer { if model.isPlaying { model.togglePlay() } }
+        var started = false
+        for _ in 0..<200 {
+            if model.player.timeControlStatus != .paused || model.player.rate > 0 {
+                started = true; break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(started, "播放器真正开播")
+        // 轮询 tick 至进入定格窗 [1,1.5)（窗内：播放器暂停、墙钟虚拟推进）。
+        var entered = false
+        for _ in 0..<250 {
+            model.playbackTick()
+            if let window = SynthPlaybackClock.window(containing: model.playhead, document: document),
+               !window.reversed {
+                entered = true; break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(entered, "连续播放应进入定格合成窗")
+        XCTAssertTrue(model.isPlaying, "合成窗内播放继续")
+
+        // 原生拖动：窗内直接 seek 播放器到源 2.5（定格窗被钉在源 1.0——跳变即拖动）。
+        model.player.seek(to: CMTime(seconds: 2.5, preferredTimescale: 600),
+                          toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        var landed = false
+        for _ in 0..<100 {
+            if abs(model.player.currentTime().seconds - 2.5) < 0.1 { landed = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(landed, "原生拖动已生效（模型未跟踪）")
+        // 推进性轮询（每拍手动 tick 驱动漂移检测）：拖动落定后 0.6s 内同步到映射值。
+        // 手动拍与 30Hz 生产 ticker 并行——落定后一到两拍内必须落位。
+        var synced = false
+        let syncDeadline = Date().addingTimeInterval(0.6)
+        while Date() < syncDeadline {
+            if abs(model.playhead - 3.0) <= 0.05 { synced = true; break }
+            model.playbackTick()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(synced, "窗内原生拖动应按映射立即 seek 到成品 3.0（不是等窗自然走完后路过）")
+        XCTAssertNil(SynthPlaybackClock.window(containing: model.playhead, document: document),
+                     "播放头已离开定格窗（拖出窗语义）")
+        // 拖动落位后继续播放：seek → play 的起播瞬态（pending seek 落定触发的观察器
+        // 回调读到的还是 `.paused`）会写一拍 isPlaying=false——与「播放中拖出合成窗」
+        // 既有路径同款瞬态，0.25s 观察器在传输真正起播后自愈。推进性轮询到播放头
+        // 越过 3.0 且 isPlaying 已恢复（不落固定断言在瞬态上）。
+        var advancing = false
+        for _ in 0..<300 {
+            if model.playhead > 3.05, model.isPlaying { advancing = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(advancing, "拖动落位后继续播放（起播瞬态自愈）")
+        XCTAssertTrue(model.isPlaying, "拖动不是暂停（终态仍在播）")
+    }
+
+    /// Step 3：合成路径**暂停态**的原生拖动同步播放头（暂停时 30Hz ticker 已停，
+    /// 0.25s periodic 观察器是唯一同步点；seek 触发的时间跳变会触发一次观察器回调）。
+    /// 暂停态直接改合成播放器时间（±0.5s 处），轮询 playhead 同步到该值 ±0.05；
+    /// isPlaying 保持 false（不触发播放）。
+    @MainActor
+    func testCompositionPausedNativeDragSyncsPlayhead() async throws {
+        // 多源首建（两源各 1s → 成品 2s；主源 [0,1) + 池源 [1,2)）。
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("InspectorPanel-暂停拖动-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("暂停拖动主源.mp4")
+        let poolURL = directory.appendingPathComponent("暂停拖动池源.mp4")
+        try await EditorMovieFixture.makeMovie(at: mainURL, seconds: 2)
+        try await EditorMovieFixture.makeMovie(at: poolURL, seconds: 2)
+        let item = RecordingFileMetadata(
+            id: mainURL, url: mainURL, name: mainURL.lastPathComponent,
+            sizeBytes: 1, createdAt: nil, duration: nil)
+        let vm = RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
+        let pool = EditMediaSource(id: "pool-paused-drag", bookmark: Data(), name: "暂停拖动池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-paused-drag"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-paused-drag": poolURL]), {})
+        }
+        await model.awaitPreviewBuildForTesting()
+        let compositionPlayer = try XCTUnwrap(model.previewCompositionPlayer, "多源文档构建合成播放器")
+        defer { model.prepareForClose() }
+
+        // 暂停态落位（不起播）：模型 seek 到 0.5，等播放器落定 + seek 完成回调清掉
+        // pendingCompositionSeek（否则拖动的观察器回调会被在飞 pending 闸吞掉）。
+        model.seek(to: 0.5)
+        var seekLanded = false
+        for _ in 0..<200 {
+            if abs(compositionPlayer.currentTime().seconds - 0.5) < 0.05 {
+                seekLanded = true; break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(seekLanded, "模型 seek 已落定到合成播放器")
+        try await Task.sleep(for: .milliseconds(200)) // 完成回调清 pending 的落定余量
+        XCTAssertEqual(model.playhead, 0.5, accuracy: 1e-6)
+        XCTAssertFalse(model.isPlaying, "夹具：全程暂停态")
+
+        // 原生拖动：暂停态直接改合成播放器时间（0.5 + 0.5 → 1.0；不经模型 seek(to:)）。
+        let dragTarget = 1.0
+        var lastDragIssue = Date()
+        func issueDrag() {
+            lastDragIssue = Date()
+            compositionPlayer.seek(
+                to: CMTime(seconds: dragTarget, preferredTimescale: 600),
+                toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        }
+        issueDrag()
+        // 0.25s 观察器周期内推进性轮询；若回调被在飞 pending 吞掉（无后续回调可触发），
+        // 每隔 0.4s 重发一次同点拖动（等价用户反复拖到同一处——每次 seek 都触发新回调）。
+        var synced = false
+        let syncDeadline = Date().addingTimeInterval(2)
+        while Date() < syncDeadline {
+            if abs(model.playhead - dragTarget) <= 0.05 { synced = true; break }
+            if Date().timeIntervalSince(lastDragIssue) > 0.4 { issueDrag() }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(synced, "暂停态原生拖动应由观察器把播放头同步到拖动落点 ±0.05")
+        XCTAssertFalse(model.isPlaying, "暂停态拖动不得触发播放")
+    }
+
     // MARK: 配音录制配乐（规格 B8 / 评审 I5）
 
     /// 配乐循环入点按播放头对配乐时长取模（可测纯函数缝；播放本体留真机）。
