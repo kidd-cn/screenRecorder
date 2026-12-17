@@ -506,6 +506,8 @@ final class ZoomTimelineCanvas: NSView {
     /// 经 `EditDocument.mappedOutputRanges(start:end:)` 铺到**成品轴**（倒放镜像/跨剪切
     /// 拆分）；一个源段可产出多块，块**下标保留源段下标**——命中/选中/右键删除/拖拽
     /// 仍按段下标寻址（拖拽端点的既有源坐标提交路径不变，见 currentRanges 残余注记）。
+    /// 定格窗（快赢批 Task 3）：冻结帧 s 落在 zoom 段内时映射认领定格输出窗——
+    /// 块与画面实际缩放形态一致（映射侧见 `EditDocument.mappedOutputRanges`）。
     nonisolated static func zoomBlockRanges(
         displayed: [(index: Int, start: TimeInterval, end: TimeInterval)],
         document: EditDocument
@@ -525,7 +527,7 @@ final class ZoomTimelineCanvas: NSView {
     /// `beginZoomDrag`）与提交（`commitDrag`）仍走源坐标、拖拽位移按输出轴像素差 1:1
     /// 叠加到源坐标——速度 ≠ 1 的片段内块跟手速度 = 光标 ÷ speed；跨剪切拖拽时各块
     /// 按所在 clip 速度折算，松手提交的是源坐标提案（钳制语义不变）。磁吸候选也仍是
-    /// 源坐标（既有行为）。定格窗内不铺块（源区间退化不认领）。
+    /// 源坐标（既有行为）。定格窗内块由映射认领输出窗（Task 3，见 zoomBlockRanges 注）。
     private func currentRanges() -> [(index: Int, start: TimeInterval, end: TimeInterval)] {
         guard let model else { return [] }
         let displayed = model.segments.indices.map { index -> (index: Int, start: TimeInterval, end: TimeInterval) in

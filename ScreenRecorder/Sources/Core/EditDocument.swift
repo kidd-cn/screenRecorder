@@ -1382,31 +1382,39 @@ struct EditDocument: Codable, Equatable {
         return document
     }
 
-    /// 源区间 → 成品区间铺排（纯函数，快赢批 Q4）：与每 clip 源区间求交 → 截断 →
-    /// 平移到输出起点 ÷ 速度（拆成多段）；**倒放段镜像**——源 a 落输出末端、源 b 落
-    /// 输出起点，与 `outputTime(forSourceTime:)` 的镜像口径同一公式（源区间端点的
-    /// 输出位置 == 映射区间端点）。定格段源区间退化（[s, s)）不认领任何交集。
+    /// 源区间 → 成品区间铺排（纯函数，快赢批 Q4）：逐落位（`compositionPlacements`）
+    /// 与 clip 源区间求交 → 截断 → 平移到输出起点 ÷ 速度（拆成多段）；**倒放段镜像**——
+    /// 源 a 落输出末端、源 b 落输出起点，与 `outputTime(forSourceTime:)` 的镜像口径
+    /// 同一公式（源区间端点的输出位置 == 映射区间端点）。
+    /// **定格窗认领**（快赢批 Task 3）：定格段源区间退化（[s, s)）无交集可言，但窗内
+    /// 画面恒为冻结帧 s——zoom 段源区间（半开 [start, end)）覆盖 s 时整窗按该缩放绘制，
+    /// 认领其**输出窗**整段铺块（与画面实际缩放形态一致）；s == 段出点不认领（该帧
+    /// 已出缩放，铺块会谎报形态）。纯定格无 zoom 段覆盖自然不产出。
     /// `mappedZoomSegments()`（段级映射）与时间线缩放块铺排共用——块画在成品轴
     /// 不再另算一套坐标。
     func mappedOutputRanges(start sourceStart: TimeInterval, end sourceEnd: TimeInterval)
         -> [(start: TimeInterval, end: TimeInterval)] {
         var ranges: [(start: TimeInterval, end: TimeInterval)] = []
-        var outputCursor: TimeInterval = 0
-        for clip in clips {
-            let a = max(sourceStart, clip.sourceStart)
-            let b = min(sourceEnd, clip.sourceEnd)
+        for placement in Self.compositionPlacements(self) {
+            let a = max(sourceStart, placement.sourceStart)
+            let b = min(sourceEnd, placement.sourceEnd)
             if b > a {
-                if clip.reversed {
+                if placement.isReversed {
                     ranges.append((
-                        start: outputCursor + (clip.sourceEnd - b) / clip.speed,
-                        end: outputCursor + (clip.sourceEnd - a) / clip.speed))
+                        start: placement.outputStart + (placement.sourceEnd - b) / placement.speed,
+                        end: placement.outputStart + (placement.sourceEnd - a) / placement.speed))
                 } else {
                     ranges.append((
-                        start: outputCursor + (a - clip.sourceStart) / clip.speed,
-                        end: outputCursor + (b - clip.sourceStart) / clip.speed))
+                        start: placement.outputStart + (a - placement.sourceStart) / placement.speed,
+                        end: placement.outputStart + (b - placement.sourceStart) / placement.speed))
                 }
+            } else if placement.isFrozen,
+                      sourceStart <= placement.sourceStart,
+                      placement.sourceStart < sourceEnd {
+                ranges.append((
+                    start: placement.outputStart,
+                    end: placement.outputStart + placement.outputDuration))
             }
-            outputCursor += clip.displayDuration
         }
         return ranges
     }

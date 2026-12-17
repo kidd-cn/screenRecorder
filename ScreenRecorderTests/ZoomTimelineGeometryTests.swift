@@ -232,6 +232,65 @@ final class ZoomTimelineGeometryTests: XCTestCase {
         XCTAssertEqual(blocks[1].rect, CGRect(x: 20, y: 4, width: 10, height: 56))
     }
 
+    /// Task 3（快赢批 E）：定格窗内铺缩放块（与画面实际缩放形态一致）。定格窗画面恒为
+    /// 冻结帧 s——该帧落在 zoom 段（源轴半开 [start, end)）内时整窗按该缩放绘制，
+    /// 块须铺满定格**输出窗**，与相邻普通段块连续无缺口（此前源区间退化 [s, s) 无交集
+    /// → 定格窗漏块，画面在缩放、块却断档）。
+    func testZoomBlockRangesCoversFreezeWindow() {
+        // clips：正向 [0,2) + 定格 @2 占输出 1s + 正向 [2,4)；zoom 段 [1,3) 覆盖冻结点 2
+        let document = EditDocument(clips: [
+            EditClip(sourceStart: 0, sourceEnd: 2),
+            EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 1),
+            EditClip(sourceStart: 2, sourceEnd: 4),
+        ], zoomSegments: [])
+        let displayed: [(index: Int, start: TimeInterval, end: TimeInterval)] = [(3, 1.0, 3.0)]
+        let ranges = ZoomTimelineCanvas.zoomBlockRanges(displayed: displayed, document: document)
+        XCTAssertEqual(ranges.count, 3, "普通段交集 [1,2) + 定格窗 [2,3) + 普通段交集 [3,4)")
+        XCTAssertEqual(ranges[0].start, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(ranges[0].end, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(ranges[1].start, 2.0, accuracy: 1e-9, "定格输出窗 [2,3) 认领")
+        XCTAssertEqual(ranges[1].end, 3.0, accuracy: 1e-9)
+        XCTAssertEqual(ranges[2].start, 3.0, accuracy: 1e-9)
+        XCTAssertEqual(ranges[2].end, 4.0, accuracy: 1e-9)
+        // 块下标保留源段下标（命中/选中/删除仍按段下标寻址）
+        XCTAssertTrue(ranges.allSatisfy { $0.index == 3 })
+        // 与相邻普通段块连续无缺口
+        XCTAssertEqual(ranges[0].end, ranges[1].start, accuracy: 1e-9)
+        XCTAssertEqual(ranges[1].end, ranges[2].start, accuracy: 1e-9)
+        // 认领的块 == compositionPlacements 里定格段的输出区间（同一真源）
+        guard let frozen = EditDocument.compositionPlacements(document).first(where: \.isFrozen) else {
+            XCTFail("测试文档应含定格落位")
+            return
+        }
+        XCTAssertTrue(ranges.contains {
+            $0.start == frozen.outputStart && $0.end == frozen.outputStart + frozen.outputDuration
+        }, "定格窗块 == 落位输出区间")
+    }
+
+    /// Task 3 反向闸：无缩放就无块——纯定格文档（无 zoom 段）不产出任何块；
+    /// zoom 段**不覆盖**冻结点（半开口径：段出点 == s 不算覆盖）时定格窗同样不铺
+    ///（窗内画面未被缩放，铺块会谎报形态）。
+    func testZoomBlockRangesFreezeOnlyDocument() {
+        // 纯定格、无 zoom 段 → displayed 空 → 无块
+        let document = EditDocument(clips: [
+            EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 1),
+        ], zoomSegments: [])
+        XCTAssertTrue(
+            ZoomTimelineCanvas.zoomBlockRanges(displayed: [], document: document).isEmpty,
+            "无 zoom 段 → 无块（避免误铺）")
+        // zoom 段 [0.5,2) 恰止于冻结点 2（半开不含）→ 只铺普通段块，定格窗留空
+        let straddling = EditDocument(clips: [
+            EditClip(sourceStart: 0, sourceEnd: 2),
+            EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 1),
+            EditClip(sourceStart: 2, sourceEnd: 4),
+        ], zoomSegments: [])
+        let displayed: [(index: Int, start: TimeInterval, end: TimeInterval)] = [(0, 0.5, 2.0)]
+        let ranges = ZoomTimelineCanvas.zoomBlockRanges(displayed: displayed, document: straddling)
+        XCTAssertEqual(ranges.count, 1, "段出点 == 冻结点 → 不认领定格窗")
+        XCTAssertEqual(ranges[0].start, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(ranges[0].end, 2.0, accuracy: 1e-9)
+    }
+
     /// 时间码钉测（剪映同款 HH:MM:SS:FF @30）。
     func testTimecodeFormat() {
         XCTAssertEqual(ZoomTimelineGeometry.timecode(0), "00:00:00:00")
