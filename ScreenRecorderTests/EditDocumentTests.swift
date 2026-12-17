@@ -782,10 +782,10 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(document.sourceTime(forOutputTime: 2.0)), 1.5, accuracy: 1e-9)
         // 反演：源 1.75（reversed 段中点）→ 输出 1.75
         XCTAssertEqual(try XCTUnwrap(document.outputTime(forSourceTime: 1.75)), 1.75, accuracy: 1e-9)
-        // 静音窗口 = [1, 1.5) ∪ [1.5, 2.5)
-        XCTAssertEqual(document.mutedOutputWindows().count, 2)
+        // 静音窗口 = [1, 1.5)（仅定格；倒放段音频反转出声——E 批 Task 6 有意变更）
+        XCTAssertEqual(document.mutedOutputWindows().count, 1)
         XCTAssertEqual(document.mutedOutputWindows().first?.start ?? 0, 1, accuracy: 1e-9)
-        XCTAssertEqual(document.mutedOutputWindows().last?.end ?? 0, 2.5, accuracy: 1e-9)
+        XCTAssertEqual(document.mutedOutputWindows().last?.end ?? 0, 1.5, accuracy: 1e-9)
         // validate：定格时长过小丢弃；frozen 段速度强制 1
         let dropped = EditDocument.validate(EditDocument(
             clips: [EditClip(sourceStart: 3, sourceEnd: 3, frozenDuration: 0.01)], zoomSegments: []))

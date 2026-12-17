@@ -722,7 +722,7 @@ final class ZoomTimelineCanvas: NSView {
         // 音频波形带（剪映对齐·批次 2）：可见范围逐像素列聚合桶 min/max，中线对称
         // 画在 [0.25h, 0.75h] 带（蓝色半透明；在红块之下——剪除区音频被红罩压暗可见）。
         // 波形数据未就绪/无音轨 → 空过（条带保持背景）。
-        // 合成段（定格/倒放）音频静音（Task 16）：不映射波形桶，改画 alpha 0.3 平直线。
+        // 定格段音频静音（Task 16；倒放段 E 批 Task 6 起反转出声、按镜像源时间正常映射波形桶）。
         let mutedWindows = model.clipsDocument.mutedOutputWindows()
         let waveform = model.waveform
         if !waveform.isEmpty, scale > 0 {
@@ -736,7 +736,7 @@ final class ZoomTimelineCanvas: NSView {
                 let outputT0 = offset + Double(column) / scale
                 let outputT1 = outputT0 + 1 / scale
                 if mutedWindows.contains(where: { outputT0 >= $0.start && outputT0 < $0.end }) {
-                    continue // 合成段不画波形桶（音频静音）
+                    continue // 定格段不画波形桶（音频静音）
                 }
                 guard let sourceT0 = model.clipsDocument.sourceTime(forOutputTime: outputT0),
                       let sourceT1 = model.clipsDocument.sourceTime(forOutputTime: min(outputT1, model.outputDuration)) else { continue }

@@ -207,8 +207,9 @@ enum OfflineZoomRenderer {
     /// AVAudioUnitTimePitch——各 clip 段按其速度经 timePitch 播放（音高保持），
     /// 顺序渲染拼接成整条成片音轨。返回交错 float32（L R L R…）@ targetRate 双声道。
     /// 失败抛错（调用方回退线性重采样路径）。
-    /// 静音窗口（02png Task 8）：定格/倒放段追加 `displayDuration × targetRate` 帧**零**
-    ///（音频倒放静音为设计既定；与 `EditDocument.mutedOutputWindows` 同口径）——逐段
+    /// 静音窗口（02png Task 8）：定格段追加 `displayDuration × targetRate` 帧**零**
+    ///（静音窗语义收窄为仅定格——倒放段自 E 批 Task 6 起消费离线反转音频出声，与
+    /// `EditDocument.mutedOutputWindows` 同口径）——逐段
     /// 向上取整与正常段 `expectedOutputFrames` 一致，总帧数 == outputDuration × targetRate。
     struct PitchPreservedAudio {
         let sampleRate: Double
@@ -225,7 +226,8 @@ enum OfflineZoomRenderer {
         fadeIn: TimeInterval, fadeOut: TimeInterval,
         keyframes: [EditKeyframe] = [],
         blackGain: @escaping (TimeInterval) -> Double = { _ in 1 },
-        poolSourceURLs: [String: URL] = [:]
+        poolSourceURLs: [String: URL] = [:],
+        reversedAudioCacheDirectory: URL? = nil
     ) async throws -> PitchPreservedAudio {
         guard !clips.isEmpty else { throw RenderError.noRenderableSamples }
         let resolution = EditSourceResolution(mainURL: sourceURL, poolURLs: poolSourceURLs)
@@ -287,39 +289,79 @@ enum OfflineZoomRenderer {
                     }
                 }
             }
-            // 定格/倒放段：音频静音（Task 8）——追加 displayDuration × targetRate 帧零，
-            // 不排任何源段。**须先于下方 `clipSourceFrames > 0.05` 早退**：frozen 段源长
-            // 为 0，若落到该 guard 会被整段跳过 → 不产出样本 → 音轨塌缩（成片短于视频）。
-            // 逐段 `.rounded(.up)` 与正常段 expectedOutputFrames 同口径（勿改全局一次取整）。
-            if clip.frozenDuration != nil || clip.reversed {
+            // 定格段：音频静音（Task 8 静音窗语义收窄为仅定格）——追加
+            // displayDuration × targetRate 帧零，不排任何源段。**须先于下方
+            // `clipSourceFrames > 0.05` 早退**：frozen 段源长为 0，若落到该 guard 会被
+            // 整段跳过 → 不产出样本 → 音轨塌缩（成片短于视频）。逐段 `.rounded(.up)`
+            // 与正常段 expectedOutputFrames 同口径（勿改全局一次取整）。
+            func appendSegmentSilence() {
+                let silenceFrames = Int((clip.displayDuration * targetRate).rounded(.up))
+                output.append(contentsOf: [Float](repeating: 0, count: silenceFrames * 2))
+            }
+            if clip.frozenDuration != nil {
                 guard clip.displayDuration.isFinite, clip.displayDuration > 0 else { continue }
-                let silenceFrames = Int((clip.displayDuration * targetRate).rounded(.up))
-                output.append(contentsOf: [Float](repeating: 0, count: silenceFrames * 2))
+                appendSegmentSilence()
                 continue
             }
-            let clipSourceFrames = clip.sourceEnd - clip.sourceStart
-            guard clipSourceFrames > 0.05 else { continue }
-            // 来源不可用（解析失败 / 视频纯文件无音轨）：按片段显示时长补静音，保持
-            // 整条音轨与成片等长（不因一个来源塌缩整轨）。
-            guard let file = audioFile(for: clip.sourceID) else {
-                let silenceFrames = Int((clip.displayDuration * targetRate).rounded(.up))
-                output.append(contentsOf: [Float](repeating: 0, count: silenceFrames * 2))
+            // 本段播放来源解析：普通段 = 原声文件片段；倒放段 = 离线反转音频文件全量
+            // （E 批 Task 6——反转音频与普通段走同一 scheduleSegment + timePitch 通路，
+            // 按 clip.speed 变调播放，时长即 displayDuration；生成失败回退静音占位，
+            // 黑场逻辑同级，不阻塞导出）。
+            var sourceFile: AVAudioFile?
+            var startFrame: AVAudioFramePosition = 0
+            var frameCount: AVAudioFrameCount = 0
+            if clip.reversed {
+                guard clip.displayDuration.isFinite, clip.displayDuration > 0 else { continue }
+                if let url = resolution.url(for: clip.sourceID),
+                   let reversedURL = try? await ReversedAudioGenerator.reversedAudioFile(
+                       for: url,
+                       range: CMTimeRange(
+                           start: CMTime(seconds: max(clip.sourceStart, 0),
+                                         preferredTimescale: 600),
+                           duration: CMTime(seconds: max(clip.sourceEnd - max(clip.sourceStart, 0), 0),
+                                            preferredTimescale: 600)),
+                       cacheDirectory: reversedAudioCacheDirectory
+                           ?? ReversedAudioGenerator.defaultCacheDirectory),
+                   let file = try? AVAudioFile(forReading: reversedURL) {
+                    let fileFrames = AVAudioFramePosition(file.length)
+                    let fileRate = file.processingFormat.sampleRate
+                    let rangeFrames = AVAudioFramePosition(
+                        (max(clip.sourceEnd - max(clip.sourceStart, 0), 0) * fileRate).rounded(.up))
+                    frameCount = AVAudioFrameCount(min(rangeFrames, fileFrames))
+                    if frameCount > 0 { sourceFile = file }
+                }
+                if sourceFile == nil {
+                    NSLog("OfflineZoomRenderer: 倒放段反转音频不可用，片段按静音处理（%@）",
+                          clip.sourceID ?? "主源")
+                }
+            } else {
+                let clipSourceFrames = clip.sourceEnd - clip.sourceStart
+                guard clipSourceFrames > 0.05 else { continue }
+                // 来源不可用（解析失败 / 视频纯文件无音轨）：按片段显示时长补静音，保持
+                // 整条音轨与成片等长（不因一个来源塌缩整轨）。
+                guard let file = audioFile(for: clip.sourceID) else {
+                    appendSegmentSilence()
+                    continue
+                }
+                let fileFrames = AVAudioFrameCount(file.length)
+                let fileRate = file.processingFormat.sampleRate
+                startFrame = AVAudioFramePosition(max(clip.sourceStart, 0) * fileRate)
+                guard startFrame < AVAudioFramePosition(fileFrames) else {
+                    appendSegmentSilence()
+                    continue
+                }
+                frameCount = AVAudioFrameCount(min(clipSourceFrames * fileRate, Double(fileFrames) - Double(startFrame)))
+                guard frameCount > 0 else {
+                    appendSegmentSilence()
+                    continue
+                }
+                sourceFile = file
+            }
+            guard let file = sourceFile else {
+                appendSegmentSilence()
                 continue
             }
-            let fileFrames = AVAudioFrameCount(file.length)
             let fileRate = file.processingFormat.sampleRate
-            let startFrame = AVAudioFramePosition(max(clip.sourceStart, 0) * fileRate)
-            guard startFrame < AVAudioFramePosition(fileFrames) else {
-                let silenceFrames = Int((clip.displayDuration * targetRate).rounded(.up))
-                output.append(contentsOf: [Float](repeating: 0, count: silenceFrames * 2))
-                continue
-            }
-            let frameCount = AVAudioFrameCount(min(clipSourceFrames * fileRate, Double(fileFrames) - Double(startFrame)))
-            guard frameCount > 0 else {
-                let silenceFrames = Int((clip.displayDuration * targetRate).rounded(.up))
-                output.append(contentsOf: [Float](repeating: 0, count: silenceFrames * 2))
-                continue
-            }
             timePitch.rate = Float(clip.speed)
             let expectedOutputFrames = AVAudioFrameCount((Double(frameCount) / fileRate / clip.speed * targetRate).rounded(.up))
             player.scheduleSegment(
@@ -1104,7 +1146,7 @@ enum OfflineZoomRenderer {
     /// 定格/倒放（02.png Task 7）：经 `synthesizedFramePlan` 铺成合成帧计划，渲染循环按
     /// 输出时刻穿插写入；generator **按片段来源**取帧（跨源合成段取对应来源 asset）。
     /// 含定格/倒放的文档音轨整条走离线渲染器（`renderPitchPreservedAudio` 逐来源打开
-    /// AVAudioFile；定格/倒放段静音窗口同函数内落地，Task 8）。
+    /// AVAudioFile；定格段静音窗 + 倒放段反转音频消费同函数内落地——Task 8 / E 批 Task 6）。
     /// `destinationURL`（02.png Task 10c 导出片段）：nil → 既有命名分流逐位不变（含剪辑痕迹
     /// `_剪辑.mp4` / 纯缩放段 `_缩放.mp4`）；非 nil → 直接用该地址（调用方负责保证不冲突，
     /// 片段导出经 `clipDestinationURL` 取无冲突地址）——只换落盘位置，渲染语义不变。
@@ -1257,7 +1299,8 @@ enum OfflineZoomRenderer {
 
         // 音轨路径裁决（既有语义 + 多源）：任一非合成片段速度 ≠ 1 → 整条走变调不变声
         // 离线渲染器；含定格/倒放同样走离线渲染器（reader PCM 包路径表达不了合成段，
-        // 定格/倒放段静音窗口在离线渲染器内落地）。无任何来源含音轨 → 纯视频。
+        // 定格静音窗与倒放反转音频在离线渲染器内落地——E 批 Task 6）。无任何来源含音轨
+        // → 纯视频。
         let anySourceHasAudio = kept.contains { !$0.context.audioTracks.isEmpty }
         let needsPitchPreservedAudio = anySourceHasAudio && placements.contains {
             abs($0.speed - 1) > 1e-6 || $0.isFrozen || $0.isReversed

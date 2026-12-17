@@ -362,8 +362,8 @@ final class HelperSegmentStore {
 
 /// 多源拼接 Phase B-1：用 A-1 的 `compositionPlacements` 构造**可播放的合成**。
 /// 普通片段按源区间插入并 `scaleTimeRange`（speed ≠ 1）；定格/倒放插入离线辅助片段；
-/// 音轨只插普通片段（定格/倒放静音窗用空区间占位）。辅助生成失败 → 该段黑场占位，
-/// **不阻塞整条预览**。
+/// 音轨插普通片段与倒放段（反转音频，E 批 Task 6；定格静音窗用空区间占位）。辅助生成
+/// 失败 → 该段黑场占位，**不阻塞整条预览**。
 enum MultiSourcePreviewComposition {
     /// 合成构造（异步：需加载来源轨道与离线辅助片段）。
     /// - 时间轴单一真源：`EditDocument.compositionPlacements`；播放头 = 合成时间 = 成品时间。
@@ -382,6 +382,11 @@ enum MultiSourcePreviewComposition {
             withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
         else { throw MultiSourceCompositionError.videoTrackAllocationFailed }
         var audioTrack: AVMutableCompositionTrack?
+        /// 音轨预期末端游标（空区间也计入）。**自维护**：`AVMutableCompositionTrack
+        /// .timeRange` 不含尾部空区间——读它会令合成窗（空区间占位）后的下一段音频
+        /// 插到合成窗起点而非窗尾（E 批 Task 6 倒放反转音频钉测暴露）。插入位置一律
+        /// 取本游标，不读 track.timeRange。
+        var audioCursor: TimeInterval = 0
         var sourceCache: [String?: SourceInfo] = [:]
         var expectedStart: TimeInterval = 0
         var videoSize: CGSize?
@@ -464,15 +469,15 @@ enum MultiSourcePreviewComposition {
             return true
         }
 
-        /// 音轨追加一段（无音频来源/合成段用空区间占位，保证与视频轨对齐）。
+        /// 音轨补齐到 `cursor`：正缺口以空区间补齐（起点取 audioCursor——见其注释）。
         func appendAudioGap(until cursor: TimeInterval) {
             guard let audioTrack else { return }
-            let current = audioTrack.timeRange.duration.seconds
-            let gap = cursor - current
+            let gap = cursor - audioCursor
             if gap > 1e-9 {
                 audioTrack.insertEmptyTimeRange(
-                    CMTimeRange(start: audioTrack.timeRange.duration,
+                    CMTimeRange(start: CMTime(seconds: audioCursor, preferredTimescale: 600),
                                 duration: CMTime(seconds: gap, preferredTimescale: 600)))
+                audioCursor = cursor
             }
         }
 
@@ -496,13 +501,73 @@ enum MultiSourcePreviewComposition {
             let info = await sourceInfo(for: placement.sourceID)
 
             if placement.isFrozen || placement.isReversed {
-                // 合成段：辅助视频整段插入；音轨空区间（静音窗）。
-                if let track = audioTrack {
+                // 音轨：倒放段插入离线反转音频（E 批 Task 6）——反转文件全量插入后
+                // `scaleTimeRange` 到窗时长（变速倒放段同缩，普通片段同口径）；生成失败 →
+                // 回退空区间占位（黑场逻辑同级，不阻塞预览）。定格段保持空区间（静音窗
+                // 语义收窄为仅定格——有意行为变更，见 EditDocument.mutedOutputWindows）。
+                var reversedAudioHandled = false
+                if placement.isReversed, let info {
+                    let rangeStart = max(0, placement.sourceStart)
+                    let range = CMTimeRange(
+                        start: CMTime(seconds: rangeStart, preferredTimescale: 600),
+                        duration: CMTime(seconds: max(0, placement.sourceEnd - rangeStart),
+                                         preferredTimescale: 600))
+                    if range.duration.seconds > 0 {
+                        do {
+                            let reversedURL = try await ReversedAudioGenerator.reversedAudioFile(
+                                for: info.asset.url, range: range)
+                            let reversedAsset = AVURLAsset(url: reversedURL)
+                            let reversedTrack = try await reversedAsset
+                                .loadTracks(withMediaType: .audio).first
+                            let reversedDuration = try? await reversedAsset
+                                .load(.duration).seconds
+                            if let reversedTrack, let reversedDuration,
+                               reversedDuration.isFinite, reversedDuration > 0,
+                               let audio = ensureAudioTrack() {
+                                appendAudioGap(until: cursor)
+                                let insertionTime = audioCursor
+                                do {
+                                    try audio.insertTimeRange(
+                                        CMTimeRange(
+                                            start: .zero,
+                                            duration: CMTime(seconds: reversedDuration,
+                                                             preferredTimescale: 600)),
+                                        of: reversedTrack,
+                                        at: CMTime(seconds: insertionTime,
+                                                   preferredTimescale: 600))
+                                    Self.scaleLastInsertion(
+                                        of: audio, sourceStart: insertionTime,
+                                        sourceDuration: reversedDuration,
+                                        targetDuration: targetDuration)
+                                    reversedAudioHandled = true
+                                    audioCursor = insertionTime + targetDuration
+                                } catch {
+                                    // 防御：插入失败可能留下部分内容——按普通片段同款回退
+                                    // 空区间占位，不阻断预览。
+                                    audio.insertEmptyTimeRange(
+                                        CMTimeRange(
+                                            start: CMTime(seconds: insertionTime,
+                                                          preferredTimescale: 600),
+                                            duration: CMTime(seconds: targetDuration,
+                                                             preferredTimescale: 600)))
+                                    audioCursor = insertionTime + targetDuration
+                                    NSLog("多源预览：反转音频插入失败，回退静音占位（%@）",
+                                          String(describing: error))
+                                }
+                            }
+                        } catch {
+                            NSLog("多源预览：反转音频生成失败，倒放段回退静音占位（源 %@，%@）",
+                                  info.asset.url.lastPathComponent, String(describing: error))
+                        }
+                    }
+                }
+                if !reversedAudioHandled, let track = audioTrack {
                     appendAudioGap(until: cursor)
                     track.insertEmptyTimeRange(
-                        CMTimeRange(start: track.timeRange.duration,
+                        CMTimeRange(start: CMTime(seconds: audioCursor, preferredTimescale: 600),
                                     duration: CMTime(seconds: targetDuration,
                                                      preferredTimescale: 600)))
+                    audioCursor = cursor + targetDuration
                 }
                 var inserted = false
                 if let info {
@@ -557,9 +622,11 @@ enum MultiSourcePreviewComposition {
                     if let track = audioTrack {
                         appendAudioGap(until: cursor)
                         track.insertEmptyTimeRange(
-                            CMTimeRange(start: track.timeRange.duration,
+                            CMTimeRange(start: CMTime(seconds: audioCursor,
+                                                      preferredTimescale: 600),
                                         duration: CMTime(seconds: targetDuration,
                                                          preferredTimescale: 600)))
+                        audioCursor = cursor + targetDuration
                     }
                     expectedStart = cursor + targetDuration
                     continue
@@ -615,7 +682,7 @@ enum MultiSourcePreviewComposition {
                 }
             }
 
-            // 音轨（定格/倒放静音；无音轨来源以空区间占位对齐）。
+            // 音轨（倒放段反转音频已在前置分支处理；此处定格静音 + 无音轨来源以空区间占位对齐）。
             if let sourceAudio = info.audioTrack {
                 if let track = ensureAudioTrack() {
                     appendAudioGap(until: cursor)
@@ -627,7 +694,8 @@ enum MultiSourcePreviewComposition {
                         let range = CMTimeRange(
                             start: CMTime(seconds: start, preferredTimescale: 600),
                             duration: CMTime(seconds: duration, preferredTimescale: 600))
-                        let insertionTime = track.timeRange.duration.seconds
+                        // 插入位置取 audioCursor（合成窗空区间不体现在 track.timeRange）。
+                        let insertionTime = audioCursor
                         do {
                             try track.insertTimeRange(
                                 range, of: sourceAudio,
@@ -638,23 +706,28 @@ enum MultiSourcePreviewComposition {
                         } catch {
                             // 音轨短于片段源区间（防御）：该段补静音占位，不阻断视频预览。
                             track.insertEmptyTimeRange(
-                                CMTimeRange(start: track.timeRange.duration,
+                                CMTimeRange(start: CMTime(seconds: insertionTime,
+                                                          preferredTimescale: 600),
                                             duration: CMTime(seconds: targetDuration,
                                                              preferredTimescale: 600)))
                         }
+                        audioCursor = insertionTime + targetDuration
                     } else {
                         track.insertEmptyTimeRange(
-                            CMTimeRange(start: track.timeRange.duration,
+                            CMTimeRange(start: CMTime(seconds: audioCursor,
+                                                      preferredTimescale: 600),
                                         duration: CMTime(seconds: targetDuration,
                                                          preferredTimescale: 600)))
+                        audioCursor = cursor + targetDuration
                     }
                 }
             } else if let track = ensureAudioTrack() {
                 appendAudioGap(until: cursor)
                 track.insertEmptyTimeRange(
-                    CMTimeRange(start: track.timeRange.duration,
+                    CMTimeRange(start: CMTime(seconds: audioCursor, preferredTimescale: 600),
                                 duration: CMTime(seconds: targetDuration,
                                                  preferredTimescale: 600)))
+                audioCursor = cursor + targetDuration
             }
             expectedStart = cursor + targetDuration
         }

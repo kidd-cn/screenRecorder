@@ -4535,7 +4535,7 @@ struct ZoomEditorView: View {
             // 倒放 / 变速 / 定格（Task 10b 模型接线）
             Button { model.toggleReversedAtPlayhead() } label: {
                 Image(systemName: "gobackward")
-            }.help("倒放播放头所在片段（音频静音）")
+            }.help("倒放播放头所在片段（音频反转播放）")
             Button {
                 // 选中片段是进入速度面板的前提；播放头处无片段时不改选择，只切页签。
                 if let index = model.clipIndex(atOutputTime: model.playhead) {

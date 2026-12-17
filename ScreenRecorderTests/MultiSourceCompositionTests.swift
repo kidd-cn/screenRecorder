@@ -146,7 +146,8 @@ final class MultiSourceCompositionTests: XCTestCase {
     // MARK: - 1. 合成时序 / 段数 / 合成段静音
 
     /// 双源 + 变速 + 定格 + 倒放：合成时长 == outputDuration、视频段数 == placements 数、
-    /// 定格/倒放段音轨为空（静音窗），普通片段音轨存在。
+    /// 定格段音轨为空（静音窗）、倒放段反转音轨存在（E 批 Task 6 有意变更：此前倒放静音），
+    /// 普通片段音轨存在。
     func testBuildPreviewCompositionTimingTracksAndSilentSynthesizedSegments() async throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -197,7 +198,8 @@ final class MultiSourceCompositionTests: XCTestCase {
         let audioTracks = composition.tracks(withMediaType: .audio)
         XCTAssertEqual(audioTracks.count, 1, "普通片段来源含音轨 → 合成音轨存在")
         // 空区间不会出现在 segments 列表里：按**非空音频段覆盖**校验时间轴——
-        // 普通片段窗有声，定格/倒放窗（3.0–4.0s）无任何音频段覆盖（静音窗语义）。
+        // 普通片段窗有声，倒放窗（3.4–4.0s）有反转音轨，定格窗（3.0–3.4s）无音频段
+        // 覆盖（静音窗语义收窄为仅定格——E 批 Task 6 有意变更）。
         let audioSegments = audioTracks[0].segments.filter { !$0.isEmpty }
         func audioCoverage(_ start: TimeInterval, _ end: TimeInterval) -> TimeInterval {
             audioSegments.reduce(0) { sum, segment in
@@ -209,8 +211,50 @@ final class MultiSourceCompositionTests: XCTestCase {
         }
         XCTAssertGreaterThan(audioCoverage(0, 1), 0.9, "普通片段 1（主源 0–1s）有声")
         XCTAssertGreaterThan(audioCoverage(1, 3), 1.9, "普通片段 2（池源变速 1–3s）有声")
-        XCTAssertEqual(audioCoverage(3, 4), 0, accuracy: 0.01,
-                       "定格/倒放段音频缺失（3–4s 静音窗）")
+        XCTAssertGreaterThan(audioCoverage(3.4, 4.0), 0.5,
+                             "倒放窗 [3.4,4.0) 有反转音轨（有意变更：此前静音占位）")
+        XCTAssertEqual(audioCoverage(3.0, 3.4), 0, accuracy: 0.01,
+                       "定格窗 [3.0,3.4) 音频缺失（仅定格静音窗）")
+    }
+
+    /// 倒放 placement 音轨出声（E 批 Task 6）：倒放窗输出区间存在音轨 insert（此前空区间
+    /// 占位），覆盖时长 == 窗时长 ±0.05；定格窗仍空区间占位（静音窗语义收窄为仅定格）。
+    func testCompositionReversedPlacementHasAudioTrack() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("倒放音轨夹具源.mp4")
+        try await makeMovieWithAudio(at: mainURL, seconds: 3)
+        let document = EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),                            // 普通 1s
+                EditClip(sourceStart: 1, sourceEnd: 2, reversed: true),            // 倒放 1s [1,2)
+                EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 0.4),       // 定格 [2,2.4)
+            ],
+            zoomSegments: [])
+        let resolution = OfflineZoomRenderer.EditSourceResolution(
+            mainURL: mainURL, poolURLs: [:])
+        let store = HelperSegmentStore(
+            cacheDirectory: directory.appendingPathComponent("helpers", isDirectory: true))
+
+        let composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+            document: document, resolution: resolution, helpers: store)
+
+        let audioTracks = composition.tracks(withMediaType: .audio)
+        XCTAssertEqual(audioTracks.count, 1, "普通片段来源含音轨 → 合成音轨存在")
+        let audioSegments = audioTracks[0].segments.filter { !$0.isEmpty }
+        func audioCoverage(_ start: TimeInterval, _ end: TimeInterval) -> TimeInterval {
+            audioSegments.reduce(0) { sum, segment in
+                let target = segment.timeMapping.target
+                let lower = max(target.start.seconds, start)
+                let upper = min((target.start + target.duration).seconds, end)
+                return sum + max(0, upper - lower)
+            }
+        }
+        XCTAssertGreaterThan(audioCoverage(0, 1), 0.9, "普通片段窗有声")
+        XCTAssertGreaterThan(audioCoverage(1, 2), 0.95,
+                             "倒放窗 [1,2) 有反转音轨（此前空区间占位——E 批 Task 6）")
+        XCTAssertEqual(audioCoverage(2, 2.4), 0, accuracy: 0.01,
+                       "定格窗 [2,2.4) 仍空区间占位（静音窗语义收窄为仅定格）")
     }
 
     // MARK: - 2. 辅助片段生成（定格 / 逆序 / 缓存）

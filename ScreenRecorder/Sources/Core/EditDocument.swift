@@ -12,7 +12,7 @@ struct EditClip: Codable, Equatable {
     var speed: Double
     /// 定格时长（秒；非 nil = 定格段——冻结 sourceStart 处的源画面，音频静音）。
     var frozenDuration: TimeInterval?
-    /// 倒放（源区间镜像播放：输出起点 ↔ sourceEnd；音频静音）。
+    /// 倒放（源区间镜像播放：输出起点 ↔ sourceEnd；音频反转播放——E 批 Task 6 起出声）。
     var reversed: Bool
     /// 来源引用（多源拼接 Phase A-1）：nil = **隐式主源**（打开编辑器的那条录屏），
     /// 非 nil = `EditDocument.mediaSources` 池中条目 id。旧草稿无此键 → nil（零迁移）。
@@ -737,14 +737,15 @@ struct EditDocument: Codable, Equatable {
         return nil
     }
 
-    /// 需静音的成品区间（02.png 复刻）：定格 ∪ 倒放各段的输出区间（升序、相邻不合并；
-    /// 音频渲染按窗口置零）。纯函数。
+    /// 需静音的成品区间（02.png 复刻）：定格段的输出区间（升序、相邻不合并；
+    /// 音频渲染按窗口置零）。倒放段自 E 批 Task 6 起音频反转出声——**不再静音**，
+    /// 故不在窗口集合内（时间线波形绘制同口径消费）。纯函数。
     func mutedOutputWindows() -> [(start: TimeInterval, end: TimeInterval)] {
         var windows: [(start: TimeInterval, end: TimeInterval)] = []
         var outputCursor: TimeInterval = 0
         for clip in clips {
             let span = clip.displayDuration
-            if clip.frozenDuration != nil || clip.reversed {
+            if clip.frozenDuration != nil {
                 windows.append((start: outputCursor, end: outputCursor + span))
             }
             outputCursor += span

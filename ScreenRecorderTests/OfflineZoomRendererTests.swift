@@ -1849,11 +1849,12 @@ final class OfflineZoomRendererTests: XCTestCase {
         return audio.samples[lower..<upper]
     }
 
-    /// 定格/倒放段音频静音钉测：frozen 段（源长 0）不得被 `clipSourceFrames > 0.05` 早退
-    /// 整段跳过（否则音轨塌缩——帧数少于成片时长），reversed 段同样置零（音频倒放静音，
-    /// 设计既定）。夹具 2s 含 440Hz 音轨：`[normal [0,1), frozen@1 (0.5s), reversed [1,2)]`
-    /// → 成片 2.5s；逐段向上取整口径：48000 + 24000 + 48000 = 120000 帧。
-    func testPitchAudioSilenceWindowsPreserveOutputDuration() async throws {
+    /// 定格静音 + 倒放出声钉测（E 批 Task 6 有意变更：此前 reversed 段置零）：frozen 段
+    ///（源长 0）不得被 `clipSourceFrames > 0.05` 早退整段跳过（否则音轨塌缩——帧数少于
+    /// 成片时长），reversed 段消费离线反转音频出声。夹具 2s 含 440Hz 音轨：
+    /// `[normal [0,1), frozen@1 (0.5s), reversed [1,2)]` → 成片 2.5s；逐段向上取整口径：
+    /// 48000 + 24000 + 48000 = 120000 帧。
+    func testPitchAudioFreezeSilentReversedAudiblePreservesOutputDuration() async throws {
         let sourceURL = directory.appendingPathComponent("静音窗夹具源.mp4")
         try await makeFixtureVideo(at: sourceURL, toneAmplitude: 0.5)
         let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
@@ -1872,15 +1873,39 @@ final class OfflineZoomRendererTests: XCTestCase {
         let frozenWindow = samples(near: 1.25, of: result)
         XCTAssertFalse(frozenWindow.isEmpty, "定格窗探针非空（帧数不足）")
         XCTAssertTrue(frozenWindow.allSatisfy { abs($0) < 1e-4 }, "定格窗 [1.0,1.5) 静音")
-        // reversed 窗中点（输出 2.0s）±0.05s 全零
+        // reversed 窗中点（输出 2.0s）±0.05s 出声（反转音频——有意变更）
         let reversedWindow = samples(near: 2.0, of: result)
         XCTAssertFalse(reversedWindow.isEmpty, "倒放窗探针非空（帧数不足）")
-        XCTAssertTrue(reversedWindow.allSatisfy { abs($0) < 1e-4 }, "倒放窗 [1.5,2.5) 静音")
+        XCTAssertGreaterThan(reversedWindow.map { abs($0) }.max() ?? 0, 0.1,
+                             "倒放窗 [1.5,2.5) 出声（反转音频，E 批 Task 6）")
         // normal 窗中点（输出 0.5s）±0.05s 非全零（证明不是整轨静音）
         let normalWindow = samples(near: 0.5, of: result)
         XCTAssertFalse(normalWindow.isEmpty, "普通窗探针非空")
         XCTAssertGreaterThan(normalWindow.map { abs($0) }.max() ?? 0, 0.1,
                              "普通窗 [0,1.0) 有声（夹具 440Hz × 0.5）——非整轨静音")
+    }
+
+    /// 端到端导出探针（E 批 Task 6）：文档 普通段 + 倒放段 + 定格段 → `render` →
+    /// 倒放窗出声（峰值 > 阈值——RMS 同族探针取桶最大值，强于 RMS 阈值）、定格窗静音
+    ///（≈0）、普通段正常。倒放段此前置零（Task 8 静音窗），本钉测为有意行为变更。
+    func testExportReversedSegmentAudibleFreezeSilent() async throws {
+        let sourceURL = directory.appendingPathComponent("倒放出声夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL, toneAmplitude: 0.5)
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 1, sourceEnd: 2, reversed: true),
+                     EditClip(sourceStart: 2, sourceEnd: 2, frozenDuration: 0.5)]
+        let output = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [], clips: clips,
+            sourceVolume: 1.0,
+            destinationURL: directory.appendingPathComponent("倒放出声成片.mp4"),
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in }, context: CIContext(options: [.useSoftwareRenderer: true]))
+        let waveform = await OfflineZoomRenderer.sampleWaveform(
+            sourceURL: output, bucketSeconds: 0.05)
+        XCTAssertGreaterThan(peak(at: 0.5, in: waveform), 0.1, "普通窗 [0,1) 有声")
+        XCTAssertGreaterThan(peak(at: 1.5, in: waveform), 0.1,
+                             "倒放窗 [1,2) 出声（反转音频——E 批 Task 6）")
+        XCTAssertLessThan(peak(at: 2.25, in: waveform), 0.02, "定格窗 [2,2.5) 静音（仅定格）")
     }
 
     /// 音频夹具（Task 8 混音钉测）：`duration` 秒 440Hz 单声道正弦 → AAC .m4a（配音/配乐替身；

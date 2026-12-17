@@ -767,7 +767,8 @@ final class EditorSnapshotTests: XCTestCase {
         model.seek(to: 6) // 末段 [5,7) 内
         model.toggleReversedAtPlayhead()
         XCTAssertTrue(model.clips[2].reversed, "末段倒放")
-        XCTAssertEqual(model.clipsDocument.mutedOutputWindows().count, 2, "定格 + 倒放两个静音窗")
+        XCTAssertEqual(model.clipsDocument.mutedOutputWindows().count, 1,
+                       "仅定格静音窗（倒放段音频反转出声——E 批 Task 6 有意变更）")
 
         // 回到定格窗并把选中复位到定格段 → 右侧变速面板显示「定格时长」。
         model.seek(to: 3)
