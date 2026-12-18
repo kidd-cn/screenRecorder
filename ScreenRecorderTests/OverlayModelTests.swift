@@ -1,0 +1,212 @@
+import CoreGraphics
+import Foundation
+import XCTest
+
+@testable import Hummingbird
+
+/// EditOverlay 覆盖轨基建钉测（C-1 Task 1）：模型 validate 收口（时间/rect/opacity 钳制、
+/// 短元素/退化/非有限丢弃、重复 id 保留先者）、草稿格式兼容（旧稿无 overlays 键整文档
+/// 可解码、未知 kind / 坏元素逐项跳过不弃稿）、编辑器模型统一闸（setOverlayTimeRange /
+/// removeOverlay / addOverlayForTesting 走 applyOverlayEdit——validate + 撤销栈 + 草稿落盘）。
+@MainActor
+final class OverlayModelTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OverlayModelTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+        directory = nil
+    }
+
+    private func makeViewModel() -> RecordingListViewModel {
+        RecordingListViewModel(
+            store: RecordingFileStore(baseDirectory: directory),
+            durationProvider: { _ in 42.0 })
+    }
+
+    private func makeItem(named name: String) -> RecordingFileMetadata {
+        RecordingFileMetadata(
+            id: directory.appendingPathComponent(name),
+            url: directory.appendingPathComponent(name),
+            name: name, sizeBytes: 0, createdAt: nil, duration: nil)
+    }
+
+    private static func draftURL(for item: RecordingFileMetadata) -> URL {
+        RecordingListViewModel.draftURL(for: item.url)
+    }
+
+    /// 常用归一化 rect（左上原点）。
+    private static let box = CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4)
+
+    /// 20s 成片（两片段各 10s）+ 可选预置叠层：经草稿落盘 → 编辑器装载（装载面 +
+    /// `clipsDocument` 携带面一并钉测——漏带则首个闸编辑必然失配）。
+    private func makeLoadedModel(
+        overlay: EditOverlay? = nil, named name: String = "录屏_2026-12-18_10-00-00.mp4"
+    ) throws -> (vm: RecordingListViewModel, item: RecordingFileMetadata, model: ZoomEditorModel) {
+        let vm = makeViewModel()
+        let item = makeItem(named: name)
+        let document = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 10), EditClip(sourceStart: 10, sourceEnd: 20)],
+            zoomSegments: [],
+            overlays: overlay.map { [$0] } ?? [])
+        try vm.saveDraft(document, for: item)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        return (vm, item, model)
+    }
+
+    // MARK: - EditOverlay.validate（模型收口）
+
+    /// 时间钳 [0, duration]（[8,20) @ duration=10 → [8,10)）；rect 分量越界钳 0…1；
+    /// width/height ≤ 0 丢弃；opacity 越界钳 0…1；非有限值整元素丢弃。
+    func testValidateClampsTimesAndRect() {
+        // 时间钳制：成品轴半开 [start, end)，越界端点钳进 [0, duration]
+        let time = EditOverlay.validate(
+            [EditOverlay(start: 8, end: 20, rect: Self.box)], duration: 10)
+        XCTAssertEqual(time.count, 1, "合法元素存活")
+        XCTAssertEqual(time[0].start, 8)
+        XCTAssertEqual(time[0].end, 10, "end 越界钳 duration")
+
+        let startClamped = EditOverlay.validate(
+            [EditOverlay(start: -2, end: 5, rect: Self.box)], duration: 10)
+        XCTAssertEqual(startClamped.map(\.start), [0], "start 负值钳 0")
+
+        // rect 分量越界钳 0…1（左上原点归一化）
+        let rect = EditOverlay.validate(
+            [EditOverlay(start: 0, end: 5, rect: CGRect(x: -0.2, y: 1.5, width: 2.0, height: 0.4))],
+            duration: 10)
+        XCTAssertEqual(rect.count, 1)
+        XCTAssertEqual(rect[0].rect, CGRect(x: 0, y: 1, width: 1, height: 0.4))
+
+        // width/height ≤ 0 → 丢弃
+        XCTAssertEqual(
+            EditOverlay.validate(
+                [EditOverlay(start: 0, end: 5, rect: CGRect(x: 0.1, y: 0.1, width: 0, height: 0.3)),
+                 EditOverlay(start: 0, end: 5, rect: CGRect(x: 0.1, y: 0.1, width: 0.3, height: -0.2))],
+                duration: 10),
+            [], "零宽 / 负高元素丢弃")
+
+        // opacity 越界钳 0…1
+        let opacity = EditOverlay.validate(
+            [EditOverlay(start: 0, end: 5, rect: Self.box, opacity: 1.7),
+             EditOverlay(start: 0, end: 5, rect: Self.box, opacity: -0.5)],
+            duration: 10)
+        XCTAssertEqual(opacity.map(\.opacity), [1, 0])
+
+        // 非有限值（时间/rect/opacity 任一）整元素丢弃（延续关键帧口径——钳制救不了 NaN）
+        XCTAssertEqual(
+            EditOverlay.validate(
+                [EditOverlay(start: .nan, end: 5, rect: Self.box),
+                 EditOverlay(start: 0, end: .infinity, rect: Self.box),
+                 EditOverlay(start: 0, end: 5, rect: CGRect(x: .nan, y: 0, width: 0.3, height: 0.3)),
+                 EditOverlay(start: 0, end: 5, rect: Self.box, opacity: .nan)],
+                duration: 10),
+            [])
+    }
+
+    /// 时长 < 0.05 丢弃（含钳到 duration 后跨度退化的元素）；重复 id 保留先者；id 不改写。
+    func testValidateDropsTooShortAndDedupesIDs() {
+        // 锚 0 的区间避开「大数减法」浮点噪声（2.05 − 2 ≈ 0.0499 < 0.05，锚定数据曾误判）
+        XCTAssertEqual(
+            EditOverlay.validate([EditOverlay(start: 0, end: 0.0499, rect: Self.box)], duration: 10),
+            [], "时长 < 0.05 丢弃")
+        XCTAssertEqual(
+            EditOverlay.validate([EditOverlay(start: 0, end: 0.05, rect: Self.box)], duration: 10).count,
+            1, "时长 == 0.05 存活")
+
+        // start 越界钳到 duration → 跨度退化 → 丢弃
+        XCTAssertEqual(
+            EditOverlay.validate([EditOverlay(start: 11, end: 12, rect: Self.box)], duration: 10),
+            [], "钳后退化丢弃")
+
+        // 重复 id 保留先者；id 不改写（UUID 字符串 = 元素身份）
+        let first = EditOverlay(id: "dup", start: 0, end: 2, rect: Self.box)
+        let second = EditOverlay(id: "dup", start: 4, end: 6, rect: Self.box)
+        XCTAssertEqual(EditOverlay.validate([first, second], duration: 10), [first], "重复 id 保留先者")
+        XCTAssertEqual(EditOverlay.validate([first], duration: 10)[0].id, "dup", "id 不改写")
+    }
+
+    // MARK: - 草稿格式兼容
+
+    /// 旧文档 JSON 无 overlays 键 → 整文档可解码、overlays == []（零迁移）。
+    func testDecodeOldDraftWithoutOverlaysKey() throws {
+        let json = """
+        {"clips":[{"sourceStart":0,"sourceEnd":10}],"zoomSegments":[]}
+        """
+        let document = try JSONDecoder().decode(EditDocument.self, from: Data(json.utf8))
+        XCTAssertEqual(document.overlays, [], "缺键兜默认空数组")
+        XCTAssertEqual(document.clips.map(\.sourceEnd), [10], "整文档解码不受影响")
+    }
+
+    /// 未知 kind（新版写入、旧版读取）与坏元素 → 逐项跳过、其余保留、文档不抛错（前向兼容）。
+    func testDecodeSkipsUnknownKindKeepsRest() throws {
+        let json = """
+        {"clips":[{"sourceStart":0,"sourceEnd":10}],"zoomSegments":[],
+         "overlays":[
+           {"id":"future","kind":"text","start":1,"end":2,
+            "rect":[[0.1,0.2],[0.3,0.4]],"fillHex":"#000000","opacity":0.5},
+           {"id":"box1","kind":"box","start":1,"end":2,
+            "rect":[[0.1,0.2],[0.3,0.4]],"fillHex":"#FF3B30","opacity":0.5},
+           {"id":"broken","kind":"box","start":"oops",
+            "rect":[[0.1,0.2],[0.3,0.4]],"opacity":0.5}
+         ]}
+        """
+        let document = try JSONDecoder().decode(EditDocument.self, from: Data(json.utf8))
+        XCTAssertEqual(document.overlays.map(\.id), ["box1"], "未知 kind 与坏元素跳过、合法元素保留")
+        XCTAssertEqual(document.overlays[0].rect, CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4))
+        XCTAssertEqual(document.overlays[0].kind, .box)
+    }
+
+    // MARK: - 模型统一闸（applyOverlayEdit：validate + 撤销栈 + 草稿落盘）
+
+    /// setOverlayTimeRange 闸内 validate + 钳制：越界端点钳到输出时长内；钳后退化
+    ///（< 最短时长）的元素被 validate 丢弃；撤销栈 / 草稿落盘随闸生效。
+    func testSetOverlayTimeRangeClampsAndValidate() throws {
+        let overlay = EditOverlay(id: "o1", start: 2, end: 5, rect: Self.box)
+        let (vm, item, model) = try makeLoadedModel(overlay: overlay)
+        XCTAssertEqual(model.overlays.map(\.id), ["o1"], "草稿装载面（clipsDocument 携带面钉测）")
+
+        // 越界端点钳到输出时长内（两片段各 10s → 输出时长 20）
+        model.setOverlayTimeRange(id: "o1", start: 15, end: 1005)
+        XCTAssertEqual(model.overlays.count, 1)
+        XCTAssertEqual(model.overlays[0].start, 15)
+        XCTAssertEqual(model.overlays[0].end, 20, "end 越界经 validate 钳到输出时长")
+
+        // 整体越界：钳到 [20, 20] 跨度退化 → 元素被 validate 丢弃
+        model.setOverlayTimeRange(id: "o1", start: 999, end: 1005)
+        XCTAssertEqual(model.overlays, [], "钳后退化元素丢弃")
+
+        // 统一闸纪律：撤销栈 + 草稿落盘
+        XCTAssertTrue(model.canUndo, "闸压撤销栈")
+        model.undo()
+        XCTAssertEqual(model.overlays.map { [$0.start, $0.end] }, [[15, 20]], "撤销回到上一闸态")
+        XCTAssertEqual(
+            vm.loadDraft(for: item, sourceDuration: 42).overlays.map { [$0.start, $0.end] },
+            [[15, 20]], "草稿随闸落盘（loadDraft 再验）")
+    }
+
+    /// removeOverlay 顺带清除指向被删元素的选中态；指向未删元素的选中态保留。
+    func testRemoveOverlayClearsSelection() throws {
+        let (vm, item, model) = try makeLoadedModel()
+        let first = EditOverlay(id: "a", start: 1, end: 3, rect: Self.box)
+        let second = EditOverlay(id: "b", start: 4, end: 6, rect: Self.box)
+        model.addOverlayForTesting(first)
+        model.addOverlayForTesting(second)
+        XCTAssertEqual(model.overlays.map(\.id), ["a", "b"], "测试缝入口经统一闸落库")
+
+        model.selectedOverlayID = "b"
+        model.removeOverlay(id: "a")
+        XCTAssertEqual(model.selectedOverlayID, "b", "指向未删元素的选中态保留")
+        XCTAssertEqual(model.overlays.map(\.id), ["b"])
+        XCTAssertEqual(
+            vm.loadDraft(for: item, sourceDuration: 42).overlays.map(\.id), ["b"], "草稿随闸落盘")
+
+        model.removeOverlay(id: "b")
+        XCTAssertNil(model.selectedOverlayID, "选中态指向被删元素 → 置 nil")
+        XCTAssertEqual(model.overlays, [])
+    }
+}

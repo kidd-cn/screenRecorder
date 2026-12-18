@@ -557,6 +557,11 @@ final class ZoomEditorModel: ObservableObject {
     @Published private(set) var transform: EditTransform = .identity
     /// 画面调整（亮度/对比度/饱和度；剪映 02.png 调整面板）。
     @Published private(set) var adjust: EditAdjust = .identity
+    /// 覆盖轨叠层元素（C-1 基建；成品时间轴区间 + 归一化 rect）——唯一写入口是
+    /// `applyOverlayEdit` 统一闸。八处携带面之一（见 `clipsDocument` 警示）：漏带 = 叠层编辑互相抹除。
+    @Published private(set) var overlays: [EditOverlay] = []
+    /// 选中叠层 id（C-2 起 UI 消费；删除元素时顺带清除指向它的选中态）。
+    @Published var selectedOverlayID: String?
     /// 视频自然尺寸（比例显示/预览变换基准；loadMediaInfo 补齐）。
     @Published private(set) var videoSize: CGSize = .zero
     /// 选中的 clip 下标（⌘+点击选中 → 速度面板；validate 重排后按值回找）。
@@ -717,6 +722,7 @@ final class ZoomEditorModel: ObservableObject {
         blendMode = document.blendMode
         voiceover = document.voiceover
         mediaSources = document.mediaSources
+        overlays = document.overlays
         // init 直赋不触发 didSet：草稿装载的播放器音量在此显式同步（Task 18b）。
         player.volume = Float(sourceVolume)
         // init 直赋不触发 didSet：源片播放器画质档显式同步（E 批 Task 4 应用点③——
@@ -756,6 +762,7 @@ final class ZoomEditorModel: ObservableObject {
             blendMode = document.blendMode
             voiceover = document.voiceover
             mediaSources = document.mediaSources
+            overlays = document.overlays
             clampTimelineOffset()
             saveDocument()
         }
@@ -890,7 +897,7 @@ final class ZoomEditorModel: ObservableObject {
                      keyframes: keyframes, transitions: transitions,
                      transform: transform, adjust: adjust,
                      blendMode: blendMode, voiceover: Self.clampedVoiceover(voiceover),
-                     mediaSources: mediaSources)
+                     overlays: overlays, mediaSources: mediaSources)
     }
 
     // MARK: 分段编辑（唯一写入口：全部经 ZoomEditorLogic.applyEdit 统一闸）
@@ -2215,6 +2222,7 @@ final class ZoomEditorModel: ObservableObject {
         blendMode = validated.blendMode
         voiceover = validated.voiceover
         mediaSources = validated.mediaSources
+        overlays = validated.overlays
         commitDraftSave()
         schedulePreviewRebuild() // 多源：防抖重建合成（单源 guard 直接返回）
     }
@@ -2243,7 +2251,7 @@ final class ZoomEditorModel: ObservableObject {
                      sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
                      keyframes: keyframes, transitions: transitions, transform: transform,
                      adjust: adjust, blendMode: blendMode, voiceover: voiceover,
-                     mediaSources: mediaSources)
+                     overlays: overlays, mediaSources: mediaSources)
     }
 
     private func applyDocument(_ document: EditDocument) {
@@ -2258,6 +2266,7 @@ final class ZoomEditorModel: ObservableObject {
         blendMode = document.blendMode
         voiceover = document.voiceover
         mediaSources = document.mediaSources
+        overlays = document.overlays
         clampTimelineOffset()
         selectedClipIndex = nil
         selectedIndex = nil
@@ -2370,6 +2379,7 @@ final class ZoomEditorModel: ObservableObject {
         blendMode = validated.blendMode
         voiceover = validated.voiceover
         mediaSources = validated.mediaSources
+        overlays = validated.overlays
         clampTimelineOffset() // 时长可能变短（波纹删除）——平移不得越界
         clampSelections() // 过期选中下标置 nil（防 SwiftUI Binding 越界）
         commitDraftSave()
@@ -2379,6 +2389,60 @@ final class ZoomEditorModel: ObservableObject {
     /// 草稿落盘（两段表合一文档；尽力而为）。
     private func saveDocument() {
         try? listViewModel.saveDraft(currentDocument(), for: item)
+    }
+
+    // MARK: 覆盖轨叠层（C-1 基建：唯一写入口 applyOverlayEdit 统一闸；UI 接线归 C-2 起各批）
+
+    /// 覆盖轨统一闸（完整复刻 applyEdit 纪律）：快照 → 修改 → validate → 无变化去重闸
+    /// → 落库 → 草稿存盘。validate 尾部把叠层钳到成品时长内（越界端点收口，钳后退化
+    /// 的元素丢弃）；叠层不改轨道结构，全字段镜像仅为纪律统一（validate 不会在此改动
+    /// 其余字段——入闸前文档已是 validate 形态）。
+    private func applyOverlayEdit(_ edit: (inout [EditOverlay]) -> Void) {
+        let before = clipsDocument
+        var document = before
+        edit(&document.overlays)
+        let validated = EditDocument.validate(document)
+        guard validated != before else { return }
+        commitUndoSnapshot()
+        overlays = validated.overlays
+        clips = validated.clips
+        segments = validated.zoomSegments
+        sourceVolume = validated.sourceVolume
+        backgroundMusic = validated.backgroundMusic
+        keyframes = validated.keyframes
+        transitions = validated.transitions
+        transform = validated.transform
+        adjust = validated.adjust
+        blendMode = validated.blendMode
+        voiceover = validated.voiceover
+        mediaSources = validated.mediaSources
+        commitDraftSave()
+        schedulePreviewRebuild() // 多源：防抖重建合成（单源 guard 直接返回；签名不变则不重建）
+    }
+
+    /// 改叠层成品时间区间（C-2 拖拽接线）：闸内 validate + 钳制——越界端点钳到成品时长
+    /// 内，钳后跨度 < 最短时长的元素被 validate 丢弃（整体拖出成片 = 删除，与模型口径一致）。
+    func setOverlayTimeRange(id: String, start: TimeInterval, end: TimeInterval) {
+        applyOverlayEdit { overlays in
+            guard let index = overlays.firstIndex(where: { $0.id == id }) else { return }
+            overlays[index].start = start
+            overlays[index].end = end
+        }
+    }
+
+    /// 删除叠层（顺带清除指向它的选中态；未指向被删元素的选中态保留）。
+    func removeOverlay(id: String) {
+        applyOverlayEdit { overlays in
+            overlays.removeAll { $0.id == id }
+        }
+        if selectedOverlayID == id { selectedOverlayID = nil }
+    }
+
+    /// 测试缝：经统一闸加入叠层（C-2 换真创建 API 时删除——勿在 UI 代码调用）。
+    func addOverlayForTesting(_ overlay: EditOverlay) {
+        applyOverlayEdit { overlays in
+            overlays.append(overlay)
+        }
     }
 
     /// 定点修改：对旧段拷贝先算出**编辑后期望值**，validate 后按期望值回找选中下标

@@ -262,6 +262,133 @@ struct EditTransition: Codable, Equatable {
     static let durationRange: ClosedRange<TimeInterval> = 0.2...2.0
 }
 
+/// 覆盖轨叠层元素（C-1 基建，剪映「贴纸/文本」同构）：画布上的叠加元素，自带
+/// **成品时间轴**区间 [start, end)（半开）与画布归一化 rect（左上原点 0…1）。
+/// kind 从 box 起步（C-2 起增文本/字幕/贴纸/马赛克等 case）；样式字段取各 kind 共用
+/// 最小集（fillHex/opacity），后续 kind 扩字段的解码兜默认沿用同款 decodeIfPresent 纪律。
+/// 已知限制（本批有意）：波纹编辑（删除/插入/裁剪/接缝移动）暂不**平移**叠层时间轴
+/// ——validate 钳到新成品时长兜底；内容级重映射（关键帧走 reanchoredKeyframes 的同款
+/// 口径）归后续任务。
+struct EditOverlay: Codable, Equatable, Identifiable {
+    /// 元素种类（未知字符串解码即抛错——元素级跳过由 `EditDocument` 解码侧负责，不弃整稿）。
+    enum Kind: String, Codable {
+        case box
+    }
+
+    /// 稳定标识（UUID 字符串；validate 不改写——元素身份）。
+    var id: String
+    /// 元素种类。
+    var kind: Kind
+    /// 成品时间轴起点（秒；validate 钳 [0, duration]）。
+    var start: TimeInterval
+    /// 成品时间轴终点（半开 [start, end)；validate 钳 [0, duration]）。
+    var end: TimeInterval
+    /// 画布归一化 rect（左上原点，0…1；validate 逐分量钳 0…1）。
+    var rect: CGRect
+    /// 填充色（#RRGGBB）。
+    var fillHex: String
+    /// 不透明度（0…1；validate 钳制）。
+    var opacity: Double
+
+    init(id: String = UUID().uuidString, kind: Kind = .box,
+         start: TimeInterval, end: TimeInterval, rect: CGRect,
+         fillHex: String = "#FF3B30", opacity: Double = 0.5) {
+        self.id = id
+        self.kind = kind
+        self.start = start
+        self.end = end
+        self.rect = rect
+        self.fillHex = fillHex
+        self.opacity = opacity
+    }
+
+    /// 最短显示时长（秒；validate 硬约束——钳后跨度不足的元素丢弃，
+    /// 与 `EditDocument.minimumClipSourceDuration` 同量级口径）。
+    static let minimumDuration: TimeInterval = 0.05
+
+    /// 校验 + 规整（纯函数；`EditDocument.validate` 尾部收口）：非有限值（时间/rect/
+    /// opacity 任一）整元素丢弃（延续关键帧口径——钳制救不了 NaN）；时间钳 [0, duration]
+    ///（duration 非有限/非正按 0 处理）、rect 分量逐个钳 0…1、opacity 钳 0…1；钳后
+    /// width/height ≤ 0 或跨度 < 最短时长 → 丢弃；**重复 id 保留先者**；id 不改写。
+    /// ⚠️ width/height 判定必须走 `rect.size`（**原值**）——`rect.width/height` 是
+    /// 标准化访问器（负尺寸取绝对值），负宽/高会被误判成合法正值。
+    static func validate(_ overlays: [EditOverlay], duration: TimeInterval) -> [EditOverlay] {
+        let clampedDuration = duration.isFinite && duration > 0 ? duration : 0
+        var result: [EditOverlay] = []
+        var seenIDs: Set<String> = []
+        for var overlay in overlays {
+            guard overlay.start.isFinite, overlay.end.isFinite, overlay.opacity.isFinite,
+                  overlay.rect.origin.x.isFinite, overlay.rect.origin.y.isFinite,
+                  overlay.rect.size.width.isFinite, overlay.rect.size.height.isFinite else { continue }
+            overlay.start = min(max(overlay.start, 0), clampedDuration)
+            overlay.end = min(max(overlay.end, 0), clampedDuration)
+            guard overlay.end - overlay.start >= Self.minimumDuration else { continue }
+            overlay.rect = CGRect(
+                x: min(max(overlay.rect.origin.x, 0), 1),
+                y: min(max(overlay.rect.origin.y, 0), 1),
+                width: min(max(overlay.rect.size.width, 0), 1),
+                height: min(max(overlay.rect.size.height, 0), 1))
+            guard overlay.rect.size.width > 0, overlay.rect.size.height > 0 else { continue }
+            overlay.opacity = min(max(overlay.opacity, 0), 1)
+            guard seenIDs.insert(overlay.id).inserted else { continue } // 重复 id 保留先者
+            result.append(overlay)
+        }
+        return result
+    }
+}
+
+/// EditOverlay 手写 Codable（兜默认同 EditClip 纪律）：id/kind/fillHex/opacity 缺键兜
+/// init 缺省值；start/end/rect 缺键或类型不符抛错——元素级失败由 `EditDocument` 解码侧
+/// 逐项跳过（未知 kind 同理让 init(from:) 抛错， synthesized 对非可选遇缺键直接抛 keyNotFound）。
+extension EditOverlay {
+    enum CodingKeys: String, CodingKey {
+        case id, kind, start, end, rect, fillHex, opacity
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        kind = try container.decodeIfPresent(Kind.self, forKey: .kind) ?? .box
+        start = try container.decode(TimeInterval.self, forKey: .start)
+        end = try container.decode(TimeInterval.self, forKey: .end)
+        rect = try container.decode(CGRect.self, forKey: .rect)
+        fillHex = try container.decodeIfPresent(String.self, forKey: .fillHex) ?? "#FF3B30"
+        opacity = try container.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.5
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(kind, forKey: .kind)
+        try container.encode(start, forKey: .start)
+        try container.encode(end, forKey: .end)
+        try container.encode(rect, forKey: .rect)
+        try container.encode(fillHex, forKey: .fillHex)
+        try container.encode(opacity, forKey: .opacity)
+    }
+}
+
+/// 通用 JSON 值消费面（fileprivate；仅 `EditDocument.init(from:)` 丢弃坏叠层元素时推进
+/// unkeyed 容器下标用）：任何 JSON 形态（null/布尔/数/字符串/数组/对象）都解码成功。
+/// 本 toolchain 的 unkeyed 容器在 decode 失败时**不推进**下标（经验实证），跳元素必须
+/// 显式消费，否则死循环。
+private struct OverlaySkipValue: Decodable {
+    private enum ObjectKeys: String, CodingKey { case ignored }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer() {
+            if single.decodeNil() { return } // null（decodeNil 对非空返回 false，不抛）
+            if (try? single.decode(Bool.self)) != nil { return }
+            if (try? single.decode(Double.self)) != nil { return }
+            if (try? single.decode(String.self)) != nil { return }
+        }
+        if (try? decoder.unkeyedContainer()) != nil { return }
+        if (try? decoder.container(keyedBy: ObjectKeys.self)) != nil { return }
+        throw DecodingError.dataCorrupted(DecodingError.Context(
+            codingPath: decoder.codingPath, debugDescription: "无法消费的 JSON 元素"))
+    }
+}
+
 /// 关键帧（02.png 复刻批次 A 泛化；剪辑 v2 批次 4c-2 起点）：**成品时间轴**上锚定的
 /// 多属性点。各属性独立插值：相邻设值帧线性、首帧前取首帧值、末帧后取末帧值；某属性
 /// 无任何帧 → nil（volume nil 时回退自动首尾 0.5s 淡入淡出，4c-1）。nil = 该帧不含
@@ -451,13 +578,17 @@ struct EditDocument: Codable, Equatable {
     var blendMode: EditBlendMode = .normal
     /// 配音槽（nil = 未配音；渲染混音后续任务；音量钳制归模型层闸）。
     var voiceover: EditVoiceover?
+    /// 覆盖轨叠层元素（C-1 基建；画布叠加 box 起步，C-2 起增 kind——详见 `EditOverlay`）。
+    /// validate 收口在 `EditDocument.validate` 尾部（钳到成品时长内；init 不验——装载/
+    /// 统一闸路径各过一道）。
+    var overlays: [EditOverlay] = []
 
     static let empty = EditDocument(clips: [], zoomSegments: [])
 
     /// 手写 Codable（旧版草稿缺字段 → 默认值 decodeIfPresent）。
     enum CodingKeys: String, CodingKey {
         case clips, zoomSegments, sourceVolume, backgroundMusic, keyframes, transitions,
-             transform, adjust, blendMode, voiceover, mediaSources
+             transform, adjust, blendMode, voiceover, mediaSources, overlays
     }
 
     init(clips: [EditClip], zoomSegments: [ZoomSegment],
@@ -465,7 +596,7 @@ struct EditDocument: Codable, Equatable {
          keyframes: [EditKeyframe] = [], transitions: [Int: EditTransition] = [:],
          transform: EditTransform = .identity, adjust: EditAdjust = .identity,
          blendMode: EditBlendMode = .normal, voiceover: EditVoiceover? = nil,
-         mediaSources: [EditMediaSource] = []) {
+         overlays: [EditOverlay] = [], mediaSources: [EditMediaSource] = []) {
         self.clips = clips
         self.zoomSegments = zoomSegments
         self.sourceVolume = sourceVolume
@@ -476,6 +607,7 @@ struct EditDocument: Codable, Equatable {
         self.adjust = adjust.validated
         self.blendMode = blendMode
         self.voiceover = voiceover
+        self.overlays = overlays
         self.mediaSources = mediaSources
     }
 
@@ -503,6 +635,24 @@ struct EditDocument: Codable, Equatable {
                   ?? .identity).validated
         blendMode = try container.decodeIfPresent(EditBlendMode.self, forKey: .blendMode) ?? .normal
         voiceover = try container.decodeIfPresent(EditVoiceover.self, forKey: .voiceover)
+        // 覆盖轨：未知 kind / 坏元素逐项跳过（前向兼容——新版草稿在旧版 App 打开不弃稿、
+        // 不整文档拒读）。unkeyed 容器在 decode 失败时不推进下标（经验实证），失败元素
+        // 以通用 JSON 值显式消费推进；非推进兜底 break 防死循环。缺键/载荷非数组 → 空。
+        if var array = try? container.nestedUnkeyedContainer(forKey: .overlays) {
+            var decodedOverlays: [EditOverlay] = []
+            while !array.isAtEnd {
+                let before = array.currentIndex
+                if let overlay = try? array.decode(EditOverlay.self) {
+                    decodedOverlays.append(overlay)
+                } else if (try? array.decode(OverlaySkipValue.self)) == nil {
+                    break // 连通用 JSON 值都消费失败（容器损坏）→ 终止，保留已解码部分
+                }
+                if array.currentIndex == before { break } // 双保险：未推进即终止
+            }
+            overlays = decodedOverlays
+        } else {
+            overlays = []
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -519,6 +669,7 @@ struct EditDocument: Codable, Equatable {
         try container.encode(adjust, forKey: .adjust)
         try container.encode(blendMode, forKey: .blendMode)
         try container.encodeIfPresent(voiceover, forKey: .voiceover)
+        try container.encode(overlays, forKey: .overlays)
     }
 
     /// 最短片段源长（秒；validate 硬约束——交互闸另设更宽裕的手感下限）。
@@ -581,12 +732,17 @@ struct EditDocument: Codable, Equatable {
         where seam >= 1 && seam < clips.count && !Self.isSeamAdjacentToSynthesized(seam, clips: clips) {
             transitions[seam] = EditTransition(kind: transition.kind, duration: transition.duration)
         }
-        return EditDocument(clips: clips, zoomSegments: ZoomSegment.validate(document.zoomSegments),
-                            sourceVolume: document.sourceVolume, backgroundMusic: document.backgroundMusic,
-                            keyframes: document.keyframes, transitions: transitions,
-                            transform: document.transform.validated, adjust: document.adjust.validated,
-                            blendMode: document.blendMode, voiceover: document.voiceover,
-                            mediaSources: document.mediaSources)
+        var validated = EditDocument(clips: clips, zoomSegments: ZoomSegment.validate(document.zoomSegments),
+                                     sourceVolume: document.sourceVolume, backgroundMusic: document.backgroundMusic,
+                                     keyframes: document.keyframes, transitions: transitions,
+                                     transform: document.transform.validated, adjust: document.adjust.validated,
+                                     blendMode: document.blendMode, voiceover: document.voiceover,
+                                     mediaSources: document.mediaSources)
+        // 覆盖轨收口（C-1）：钳到**验证后**成品时长内——clips 过闸后可能缩短（无效段
+        // 丢弃），以 document.outputDuration（验证前）钳制会让越界叠层悬在成片之外；
+        // 退化 / 重复 id 元素一并丢弃。波纹不平移叠层（已知限制，见 EditOverlay 注）。
+        validated.overlays = EditOverlay.validate(document.overlays, duration: validated.outputDuration)
+        return validated
     }
 
     /// 接缝 seam 是否与定格/倒放段相邻（seam 左侧 clips[seam−1] 或右侧 clips[seam] 任一为
@@ -645,7 +801,7 @@ struct EditDocument: Codable, Equatable {
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: keyframes, transitions: transitions, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+            blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
     }
 
     /// 媒体池追加条目（同 id 已存在 → 原文档；不覆盖既有条目的 bookmark/name）。
@@ -893,7 +1049,7 @@ struct EditDocument: Codable, Equatable {
             clips: result, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+            blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
         // 定格段帧的成品时间波纹：窗内删除、右侧按**实际**缩短量左移（C）；被丢弃的定格
         // 残段窗内帧一并丢弃（round 4）。删除窗半开 [lo, hi)：恰在 hi 的帧保留并平移
         //（曾 `t > hi` 误丢——hi 是删除后仍可见的第一帧）。
@@ -1058,7 +1214,7 @@ struct EditDocument: Codable, Equatable {
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transitions: reindexed, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+            blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
         // 定格段帧：插入点右侧按实际新增时长右移（插入被 validate 丢弃时实际增量为 0）。
         let actualGrowth = document.outputDuration - outputDuration
         document.keyframes = Self.reanchoredKeyframes(
@@ -1100,7 +1256,7 @@ struct EditDocument: Codable, Equatable {
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: [], transitions: transitions, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+            blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
         let sortedWindows = windows.sorted { $0.lower > $1.lower }
         // clip 右侧（含右侧定格帧）按**实际**时长变化平移（round 4）：加长片段（负裁剪被
         // 钳 0 → 无窗）与整段被 validate 丢弃（残段 < 最短约束）两种边界下窗总长 ≠ 实际
@@ -1159,7 +1315,7 @@ struct EditDocument: Codable, Equatable {
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: keyframes, transitions: reindexed, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+            blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
     }
 
     /// 播放头处定格（剪映「定格」）：在成品时间 t 冻结该处源画面 `duration` 秒，波纹插入成品轴
@@ -1247,7 +1403,7 @@ struct EditDocument: Codable, Equatable {
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: Self.shiftedKeyframes(clamped, after: oldEnd, by: new - old),
             transitions: transitions, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+            blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
     }
 
     /// 倒放开关（剪映「倒放」）：翻转第 index 个片段的 reversed；下标越界 / 定格段 → 原文档。
@@ -1260,14 +1416,15 @@ struct EditDocument: Codable, Equatable {
             clips: newClips, zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: keyframes, transitions: transitions, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+            blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
     }
 
     /// 导出片段子文档（Task 10c 消费）：clips = [该片段]（**源区间不变**）；关键帧取该片段输出
     /// 窗口 [start, end) 内的帧并重锚为 outputTime − start（窗口终点上的帧不取）；zoomSegments
     /// **原样保留、不平移**（zoom 段恒定义在源时间轴，渲染逐源帧查找——不相交的段不会触发；
     /// 平移 −sourceStart 反而让导出片段里的缩放段错位）；transitions 清空；其余文档级字段
-    ///（sourceVolume / backgroundMusic / voiceover / transform / adjust / blendMode）原样带过去。
+    ///（sourceVolume / backgroundMusic / voiceover / overlays / transform / adjust / blendMode）
+    /// 原样带过去（overlays 锚在全文档成品轴，片段导出的叠层重映射归后续任务）。
     /// 下标越界 → `EditDocument.empty`。纯函数。
     func subDocument(forClipAt index: Int) -> EditDocument {
         guard clips.indices.contains(index) else { return .empty }
@@ -1283,7 +1440,7 @@ struct EditDocument: Codable, Equatable {
             clips: [clips[index]], zoomSegments: zoomSegments,
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: reanchored, transform: transform, adjust: adjust,
-            blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+            blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
     }
 
     /// 成品时间的转场状态（纯函数）：命中窗口 → (kind, progress 0…1)；否则 nil。
@@ -1375,7 +1532,7 @@ struct EditDocument: Codable, Equatable {
                                                           sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
                                                           keyframes: [], transitions: transitions,
                                                           transform: transform, adjust: adjust,
-                                                          blendMode: blendMode, voiceover: voiceover, mediaSources: mediaSources))
+                                                          blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
         let delta = document.outputDuration - outputDuration
         document.keyframes = Self.reanchoredKeyframes(
             keyframes, from: self, to: document,
@@ -1436,6 +1593,8 @@ struct EditDocument: Codable, Equatable {
     /// 是否含剪辑痕迹（命名分流：有 → `_剪辑.mp4`；纯单 clip 原速全覆盖 → `_缩放.mp4`）。
     /// `sourceDuration` 供首尾裁切判断。任一片段倒放/定格 → 剪辑痕迹（Task 10a：此前只看
     /// 段数/速度/首尾裁切，单段全程倒放被误判为「纯缩放」→ 导出命名分流错误）。
+    /// overlays **有意不计入**（C-1 裁定：叠层元素不改剪辑痕迹判定——导出命名/行为不变；
+    /// 后续批如需按叠层分流再单独立项）。
     func hasEdits(sourceDuration: TimeInterval) -> Bool {
         if clips.contains(where: { $0.reversed || $0.frozenDuration != nil }) { return true }
         if clips.count > 1 { return true }
