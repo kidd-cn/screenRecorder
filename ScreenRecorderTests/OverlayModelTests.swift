@@ -4,10 +4,11 @@ import XCTest
 
 @testable import Hummingbird
 
-/// EditOverlay 覆盖轨基建钉测（C-1 Task 1）：模型 validate 收口（时间/rect/opacity 钳制、
-/// 短元素/退化/非有限丢弃、重复 id 保留先者）、草稿格式兼容（旧稿无 overlays 键整文档
+/// EditOverlay 覆盖轨基建钉测（C-1 Task 1 / Task 3）：模型 validate 收口（时间/rect/opacity
+/// 钳制、短元素/退化/非有限丢弃、重复 id 保留先者）、草稿格式兼容（旧稿无 overlays 键整文档
 /// 可解码、未知 kind / 坏元素逐项跳过不弃稿）、编辑器模型统一闸（setOverlayTimeRange /
-/// removeOverlay / addOverlayForTesting 走 applyOverlayEdit——validate + 撤销栈 + 草稿落盘）。
+/// removeOverlay / addOverlayForTesting 走 applyOverlayEdit——validate + 撤销栈 + 草稿落盘）、
+/// 预览叠层内容矩形映射（aspectFit 信箱/左右黑边对齐视频而非视图）。
 @MainActor
 final class OverlayModelTests: XCTestCase {
     private var directory: URL!
@@ -208,5 +209,42 @@ final class OverlayModelTests: XCTestCase {
         model.removeOverlay(id: "b")
         XCTAssertNil(model.selectedOverlayID, "选中态指向被删元素 → 置 nil")
         XCTAssertEqual(model.overlays, [])
+    }
+
+    // MARK: - PreviewOverlayView 内容矩形映射（C-1 Task 3）
+
+    /// 方形视频（100×100）入 2:1 视图（200×100）→ aspectFit 等比 1× 居中：上下铺满、
+    /// 左右各 50pt 黑边（pillarbox），内容矩形 {{50, 0}, {100, 100}}——归一化叠层对齐
+    /// **视频内容**而非视图矩形（Review Focus 2：resizeAspect 下两者不等）。
+    func testOverlayContentRectLetterboxesPillarbox() {
+        let rect = PreviewOverlayView.overlayContentRect(
+            viewSize: CGSize(width: 200, height: 100),
+            videoSize: CGSize(width: 100, height: 100))
+        XCTAssertEqual(rect, CGRect(x: 50, y: 0, width: 100, height: 100))
+    }
+
+    /// videoSize .zero（无播放条目/尺寸未就绪）→ 回退视图全幅（叠层映射不丢）。
+    func testOverlayContentRectFallsBackToViewBounds() {
+        let viewSize = CGSize(width: 320, height: 180)
+        XCTAssertEqual(
+            PreviewOverlayView.overlayContentRect(viewSize: viewSize, videoSize: .zero),
+            CGRect(origin: .zero, size: viewSize))
+    }
+
+    /// videoSize 宽或高 ≤ 0（含非有限——aspectFit 公式防除零/防 NaN）→ 同零值回退全幅。
+    func testOverlayContentRectInvalidVideoSizeIgnores() {
+        let viewSize = CGSize(width: 320, height: 180)
+        XCTAssertEqual(
+            PreviewOverlayView.overlayContentRect(
+                viewSize: viewSize, videoSize: CGSize(width: -1, height: 100)),
+            CGRect(origin: .zero, size: viewSize), "负宽回退全幅")
+        XCTAssertEqual(
+            PreviewOverlayView.overlayContentRect(
+                viewSize: viewSize, videoSize: CGSize(width: 100, height: 0)),
+            CGRect(origin: .zero, size: viewSize), "零高回退全幅")
+        XCTAssertEqual(
+            PreviewOverlayView.overlayContentRect(
+                viewSize: viewSize, videoSize: CGSize(width: CGFloat.infinity, height: 100)),
+            CGRect(origin: .zero, size: viewSize), "非有限宽回退全幅")
     }
 }

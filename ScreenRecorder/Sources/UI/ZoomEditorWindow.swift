@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -5037,6 +5038,7 @@ private struct PlayerPreview: NSViewRepresentable {
     func makeNSView(context: Context) -> PlayerPreviewContainerView {
         let container = PlayerPreviewContainerView()
         container.playerView.player = model.activePlayer
+        container.previewOverlayView.model = model
         context.coordinator.container = container
         model.previewOverlayHandler = { [weak container] image in
             container?.setOverlay(image)
@@ -5048,9 +5050,12 @@ private struct PlayerPreview: NSViewRepresentable {
         // 多源（Phase B-1）：合成播放器就绪/重建换人时由 @Published 驱动本更新。
         if view.playerView.player !== model.activePlayer {
             view.playerView.player = model.activePlayer
+            // 换播放器可能换视频尺寸 → 内容矩形随变（C-1 Task 3），补一拍重绘。
+            view.previewOverlayView.needsDisplay = true
         }
         if context.coordinator.container !== view {
             context.coordinator.container = view
+            view.previewOverlayView.model = model
             model.previewOverlayHandler = { [weak view] image in
                 view?.setOverlay(image)
             }
@@ -5058,10 +5063,12 @@ private struct PlayerPreview: NSViewRepresentable {
     }
 }
 
-/// 预览容器：AVPlayerView 铺满 + 覆盖层图像视图铺满（后加 = 在上层）。
+/// 预览容器：AVPlayerView 铺满 + 覆盖层图像视图铺满 + 叠层视图（后加 = 在上层；
+/// C-1 Task 3 第三层：模型叠层按视频内容矩形绘制，压倒放帧覆盖层与视频本体之上）。
 private final class PlayerPreviewContainerView: NSView {
     let playerView = AVPlayerView()
     private let overlayView = PassthroughImageView()
+    let previewOverlayView = PreviewOverlayView()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -5069,7 +5076,12 @@ private final class PlayerPreviewContainerView: NSView {
         playerView.videoGravity = .resizeAspect
         overlayView.imageScaling = .scaleProportionallyUpOrDown
         overlayView.isHidden = true
-        for subview in [playerView, overlayView] as [NSView] {
+        // 内容矩形映射的视频尺寸源（容器注入，读活动播放器当前条目；零值由
+        // `overlayContentRect` 回退视图全幅）。weak self：视图持闭包、闭包不持容器。
+        previewOverlayView.videoSizeProvider = { [weak self] in
+            self?.playerView.player?.currentItem?.presentationSize ?? .zero
+        }
+        for subview in [playerView, overlayView, previewOverlayView] as [NSView] {
             subview.translatesAutoresizingMaskIntoConstraints = false
             addSubview(subview)
             NSLayoutConstraint.activate([
@@ -5100,6 +5112,66 @@ private final class PlayerPreviewContainerView: NSView {
 /// 覆盖层图像视图：可见时仍放行鼠标（穿透到下层 AVPlayerView 的悬浮传输控件）。
 private final class PassthroughImageView: NSImageView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// 预览叠层视图（C-1 Task 3）：预览容器第三层，按视频内容矩形（aspectFit 居中——
+/// 信箱/左右黑边时归一化叠层对齐**视频**而非视图矩形）绘制 `OverlayCanvasRenderer`
+/// 真源帧。模型变化驱动重绘走自持 objectWillChange 订阅（镜像 `ZoomTimelineCanvas
+/// .observeModel` 纪律——本窗口族 SwiftUI 桥只走一次，视图自持订阅绕过宿主桥）；
+/// `hitTest` nil 鼠标穿透到下层 AVPlayerView 悬浮传输控件。
+final class PreviewOverlayView: NSView {
+    /// 绘制输入（overlays + playhead；weak——模型持有窗口层级，视图不反向持锚）。
+    weak var model: ZoomEditorModel? {
+        didSet { observeModel() }
+    }
+
+    /// 视频尺寸提供器（容器 init 注入：读活动播放器当前条目 presentationSize；
+    /// 零/无效值由 `overlayContentRect` 回退视图全幅）。
+    var videoSizeProvider: (() -> CGSize)?
+
+    /// 模型变化 → 重绘订阅（hop 纪律同 `ZoomTimelineCanvas.observeModel`）。
+    private var changeObservation: AnyCancellable?
+
+    /// 视频内容矩形（aspectFit 居中于视图；videoSize 零/无效 → 视图全幅）。镜像
+    /// `ZoomTimelineGeometry.aspectFitRect` 的 fit 语义，但输入输出为 CGSize/CGRect
+    ///（既有函数不动）。纯函数：钉测与 draw 共用（Review Focus 2 钉定点）。
+    nonisolated static func overlayContentRect(viewSize: CGSize, videoSize: CGSize) -> CGRect {
+        guard viewSize.width > 0, viewSize.height > 0,
+              videoSize.width > 0, videoSize.height > 0,
+              viewSize.width.isFinite, viewSize.height.isFinite,
+              videoSize.width.isFinite, videoSize.height.isFinite
+        else { return CGRect(origin: .zero, size: viewSize) }
+        let scale = min(viewSize.width / videoSize.width, viewSize.height / videoSize.height)
+        let size = CGSize(width: videoSize.width * scale, height: videoSize.height * scale)
+        return CGRect(x: (viewSize.width - size.width) / 2,
+                      y: (viewSize.height - size.height) / 2,
+                      width: size.width, height: size.height)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let model else { return }
+        let videoSize = videoSizeProvider?() ?? .zero
+        let contentRect = Self.overlayContentRect(viewSize: bounds.size, videoSize: videoSize)
+        guard let image = OverlayCanvasRenderer.cgImage(
+            for: model.overlays, at: model.playhead, canvasSize: contentRect.size) else { return }
+        NSImage(cgImage: image, size: contentRect.size).draw(in: contentRect)
+    }
+
+    /// 模型变化 → 重绘订阅（镜像 `ZoomTimelineCanvas.observeModel`：objectWillChange
+    /// 先于变更落地——hop 一拍再重绘）。
+    private func observeModel() {
+        changeObservation?.cancel()
+        guard let model else { return }
+        changeObservation = model.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.needsDisplay = true
+                self.displayIfNeeded()
+            }
+        }
+    }
 }
 
 /// 九宫格中心选择（3×3；当前中心所在格高亮，`ZoomEditorLogic.ninePatchCell` 逆映射）。
