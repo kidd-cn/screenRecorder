@@ -1202,6 +1202,13 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 从媒体池移除来源：仍被任何片段引用 → 拒绝 + 可见提示（防悬空）。
     /// 成功移除后清掉元信息缓存条目。
+    /// 片段换位（2026-12-19 媒体池平权 Part 2 Task 8）：拖拽提交经统一闸
+    ///（applyClipEdit：落库 + 草稿 + 撤销栈）。原位 → 无操作（不污染撤销栈）。
+    func moveClip(fromIndex: Int, toIndex: Int) {
+        guard fromIndex != toIndex else { return }
+        applyClipEdit { $0 = $0.movingClip(from: fromIndex, to: toIndex) }
+    }
+
     /// 池条目移除（2026-12-19 平权语义 Task 4）：被引用 → 相关片段涟漪移除 + 条目删除
     /// （确认弹窗在 UI 层）；未引用 → 仅移除条目。走统一闸（applyClipEdit）可撤销。
     /// 返回移除的片段数。
