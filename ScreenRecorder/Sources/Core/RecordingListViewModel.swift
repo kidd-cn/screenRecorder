@@ -69,6 +69,18 @@ protocol ZoomRendering {
         mediaSources: [EditMediaSource], poolSourceURLs: [String: URL],
         options: ExportVideoOptions, progress: @escaping (Double) -> Void
     ) async throws -> URL
+
+    /// 覆盖轨叠层变体（C-1 Task 4）：叠层元素经缝透传到渲染器（成品轴，渲染侧
+    /// validate）。同既有变体模式——协议要求（existential 调用动态派发），既有假件
+    /// 经 extension 缺省转发（参数丢弃）；生产实现覆写真转发。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, overlays: [EditOverlay],
+        destinationURL: URL?, sourceVolume: Double,
+        mediaSources: [EditMediaSource], poolSourceURLs: [String: URL],
+        options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL
 }
 
 extension ZoomRendering {
@@ -124,6 +136,24 @@ extension ZoomRendering {
             sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
             transitions: transitions, transform: transform, adjust: adjust,
             blendMode: blendMode, destinationURL: destinationURL, sourceVolume: sourceVolume,
+            options: options, progress: progress)
+    }
+
+    /// 叠层变体缺省实现（既有假实现零改动缝）：丢弃 overlays 落多源变体——假件只钉
+    /// 编排/进度语义，叠层元素与其无关。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, overlays: [EditOverlay],
+        destinationURL: URL?, sourceVolume: Double,
+        mediaSources: [EditMediaSource], poolSourceURLs: [String: URL],
+        options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await render(
+            sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
+            transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, destinationURL: destinationURL, sourceVolume: sourceVolume,
+            mediaSources: mediaSources, poolSourceURLs: poolSourceURLs,
             options: options, progress: progress)
     }
 }
@@ -193,6 +223,24 @@ struct OfflineZoomRendererService: ZoomRendering {
             sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
             transitions: transitions, transform: transform, adjust: adjust,
             blendMode: blendMode, sourceVolume: sourceVolume, destinationURL: destinationURL,
+            mediaSources: mediaSources, poolSourceURLs: poolSourceURLs,
+            options: options, progress: progress)
+    }
+
+    /// 叠层真转发（覆写 extension 缺省——overlays 落渲染器，C-1 Task 4）。
+    func render(
+        sourceURL: URL, segments: [ZoomSegment], clips: [EditClip], keyframes: [EditKeyframe],
+        transitions: [Int: EditTransition], transform: EditTransform, adjust: EditAdjust,
+        blendMode: EditBlendMode, overlays: [EditOverlay],
+        destinationURL: URL?, sourceVolume: Double,
+        mediaSources: [EditMediaSource], poolSourceURLs: [String: URL],
+        options: ExportVideoOptions, progress: @escaping (Double) -> Void
+    ) async throws -> URL {
+        try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: segments, clips: clips, keyframes: keyframes,
+            transitions: transitions, transform: transform, adjust: adjust,
+            blendMode: blendMode, overlays: overlays, sourceVolume: sourceVolume,
+            destinationURL: destinationURL,
             mediaSources: mediaSources, poolSourceURLs: poolSourceURLs,
             options: options, progress: progress)
     }
@@ -592,6 +640,7 @@ final class RecordingListViewModel: ObservableObject {
                     transitions: [Int: EditTransition] = [:],
                     transform: EditTransform = .identity, adjust: EditAdjust = .identity,
                     blendMode: EditBlendMode = .normal,
+                    overlays: [EditOverlay] = [],
                     sourceVolume: Double = 1,
                     mediaSources: [EditMediaSource] = [],
                     poolSourceURLs: [String: URL] = [:],
@@ -609,6 +658,7 @@ final class RecordingListViewModel: ObservableObject {
                     transform: transform.validated,
                     adjust: adjust.validated,
                     blendMode: blendMode,
+                    overlays: overlays,
                     destinationURL: nil, sourceVolume: sourceVolume,
                     mediaSources: mediaSources, poolSourceURLs: poolSourceURLs,
                     options: options, progress: progress)

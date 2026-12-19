@@ -702,14 +702,17 @@ final class OfflineZoomRendererTests: XCTestCase {
         fill: (Double, Double, Double) = (0.10, 0.10, 0.10),
         splitFill: (Double, Double, Double)? = nil,
         width: Int = 320, height: Int = 180,
+        duration: TimeInterval = 2.0,
         audioSeconds: TimeInterval? = nil
     ) async throws {
         let fps = 30
-        // 音频段数：默认铺满 2s；audioSeconds 非 nil → 只写到该时长（模拟音轨短于视频）。
+        // 视频段数 = duration 秒（每段 0.1s = 3 帧 @30fps）；音频段数：默认铺满视频；
+        // audioSeconds 非 nil → 只写到该时长（模拟音轨短于视频）。
+        let videoChunks = max(1, Int((duration / 0.1).rounded(.up)))
         let audioChunks = audioSeconds.map {
-            min(20, max(0, Int(($0 / 0.1).rounded(.up))))
-        } ?? 20
-        // 60 帧 = 20 音频段 × 3 帧（3 帧 @30fps = 0.1s = 每段 4410 帧 @44.1kHz）
+            min(videoChunks, max(0, Int(($0 / 0.1).rounded(.up))))
+        } ?? videoChunks
+        // 3 帧 @30fps = 0.1s = 每段 4410 帧 @44.1kHz
         // toneAmplitude > 0 → 音轨改铺 440Hz 正弦（Task 8 静音窗钉测需有声源；默认仍全零静音）
 
         let writer = try AVAssetWriter(url: url, fileType: .mp4)
@@ -778,7 +781,7 @@ final class OfflineZoomRendererTests: XCTestCase {
 
         // 视频帧与静音段按时间线交错写（3 帧 @30fps = 0.1s = 4410 帧 @44.1kHz）。
         let framesPerChunk = 4410
-        for chunk in 0..<20 {
+        for chunk in 0..<videoChunks {
             for frame in (chunk * 3)..<(chunk * 3 + 3) {
                 let buffer = try XCTUnwrap(makePixelBuffer(width: width, height: height),
                                            "夹具像素缓冲创建失败")
@@ -2163,5 +2166,129 @@ final class OfflineZoomRendererTests: XCTestCase {
         for probe in [0.25, 0.75, 1.25, 1.85] {
             XCTAssertGreaterThan(peak(at: probe, in: waveform), 0.1, "非 0 起点按 0 处理：\(probe)s 处有声")
         }
+    }
+
+    // MARK: - 导出逐帧叠层合成（C-1 Task 4：预览/导出同一渲染真源）
+
+    /// 叠层探针共用元素：红色 box（右半幅、全高；opacity 1 → 探针直读 #FF3B30，
+    /// 免混底色推算）。归一化左上原点 → 输出画布右半 x ∈ [160, 320)。
+    private func overlayBox(start: TimeInterval, end: TimeInterval) -> EditOverlay {
+        EditOverlay(start: start, end: end,
+                    rect: CGRect(x: 0.5, y: 0, width: 0.5, height: 1),
+                    fillHex: "#FF3B30", opacity: 1)
+    }
+
+    /// 叠层红 #FF3B30（opacity 1）。
+    private let overlayRed = (1.0, 59.0 / 255.0, 48.0 / 255.0)
+
+    /// 零容差逐帧探针（叠层窗内/外取色都必须钉准帧）。
+    private func makeOverlayProbeGenerator(_ outputURL: URL) -> AVAssetImageGenerator {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: outputURL))
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        return generator
+    }
+
+    /// C-1 Task 4 钉测 1：叠层窗口按**成品轴**落位。单源 10s 恒等变换文档 + 红色 box
+    /// rect {0.5,0,0.5,1} 窗 [1,2) → 读 t=1.5 帧：右半中心红、左半不是（位置/窗双钉）。
+    /// 探针帧 45 标记中心 67.2px（x ∈ [57.6, 76.8]），x 120 / 240 均在标记与叠层边之外。
+    func testExportCompositesOverlayAtOutputWindow() async throws {
+        let sourceURL = directory.appendingPathComponent("叠层夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL, duration: 10)
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [],
+            overlays: [overlayBox(start: 1, end: 2)],
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        let generator = makeOverlayProbeGenerator(outputURL)
+        let frame = try await generator.image(at: CMTime(seconds: 1.5, preferredTimescale: 600)).image
+        try assertPixel(frame, x: 240, y: 90, near: overlayRed, "叠层窗内：右半中心 = box 红")
+        try assertPixel(frame, x: 120, y: 90, near: background, "叠层窗内：左半仍是背景（未越界）")
+    }
+
+    /// C-1 Task 4 钉测 2（Review Focus 3 成品轴语义）：含定格段文档 + 叠层 → 定格
+    /// **输出**窗内见叠层。文档 [0,1) + frozen@1（输出 [1,1.5)）+ [1,2) 倒放（既有定格
+    /// 夹具风格）；box 窗 [1.1,1.4) ⊂ 定格输出窗 → 探针 t=1.25 帧见叠层（叠层误按源轴
+    /// 解释时会落到倒放段源区间 → 该帧无叠层即失败）。
+    func testExportOverlayOverFreezeWindowUsesOutputAxis() async throws {
+        let sourceURL = directory.appendingPathComponent("定格叠层夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5),
+                     EditClip(sourceStart: 1, sourceEnd: 2, reversed: true)]
+        let document = EditDocument.validate(EditDocument(clips: clips, zoomSegments: []))
+        XCTAssertEqual(document.outputDuration, 2.5, accuracy: 1e-9, "夹具文档成片时长")
+
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [], clips: clips,
+            overlays: [overlayBox(start: 1.1, end: 1.4)],
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        let generator = makeOverlayProbeGenerator(outputURL)
+        let frame = try await generator.image(at: CMTime(seconds: 1.25, preferredTimescale: 600)).image
+        try assertPixel(frame, x: 240, y: 90, near: overlayRed, "定格输出窗内：叠层压在静帧上")
+        try assertPixel(frame, x: 120, y: 90, near: background, "定格输出窗内：左半仍是背景")
+    }
+
+    /// C-1 Task 4 钉测 3（Review Focus 1 直通支闸）：恒等变换 + 无 adjust + normal 混合
+    /// + 叠层（直通支条件全真）→ 有叠层强制走渲染支，帧探针见叠层。无闸时零渲染直通
+    /// 会静默吞掉叠层。
+    func testExportDirectThroughPathCompositesOverlay() async throws {
+        let sourceURL = directory.appendingPathComponent("直通叠层夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [],
+            overlays: [overlayBox(start: 1, end: 2)],
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        let generator = makeOverlayProbeGenerator(outputURL)
+        let frame = try await generator.image(at: CMTime(seconds: 1.5, preferredTimescale: 600)).image
+        try assertPixel(frame, x: 240, y: 90, near: overlayRed, "直通支条件全真 + 叠层：帧探针见叠层")
+    }
+
+    /// C-1 Task 4 钉测 4：叠层窗外帧原样。box 窗 [1,2)，探针 t=3 帧 → 无叠层色像素
+    ///（右半中心回到夹具背景，未被染红）。
+    func testExportOverlayOutsideWindowLeavesFrameUnchanged() async throws {
+        let sourceURL = directory.appendingPathComponent("叠层窗外夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL, duration: 10)
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [],
+            overlays: [overlayBox(start: 1, end: 2)],
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        let generator = makeOverlayProbeGenerator(outputURL)
+        let frame = try await generator.image(at: CMTime(seconds: 3.0, preferredTimescale: 600)).image
+        try assertPixel(frame, x: 240, y: 90, near: background, "叠层窗外：右半中心原样（无叠层色）")
+    }
+
+    /// C-1 Task 4 钉测 5（转场合成支）：叠层压在黑场/溶解合成**之后**（与预览层级一致）。
+    /// 文档 [0,1)+[1,2)、黑场转场 1s → 窗 [0.5,1.5)，中点 t=1.0 底帧全黑；box 窗 [0.9,1.1)
+    /// 覆盖中点 → 探针右半见红（转场支漏合成时中点全黑即失败）、左半全黑。
+    func testExportOverlayCompositesOverBlackTransition() async throws {
+        let sourceURL = directory.appendingPathComponent("转场叠层夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),
+                     EditClip(sourceStart: 1, sourceEnd: 2)]
+        let outputURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL, segments: [], clips: clips,
+            transitions: [1: EditTransition(kind: .black, duration: 1.0)],
+            overlays: [overlayBox(start: 0.9, end: 1.1)],
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+
+        let generator = makeOverlayProbeGenerator(outputURL)
+        let frame = try await generator.image(at: CMTime(seconds: 1.0, preferredTimescale: 600)).image
+        try assertPixel(frame, x: 240, y: 90, near: overlayRed, "黑场中点：叠层压在转场上")
+        try assertPixel(frame, x: 120, y: 90, near: (0, 0, 0), "黑场中点：左半底帧全黑（无叠层）")
     }
 }

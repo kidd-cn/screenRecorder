@@ -1161,6 +1161,7 @@ enum OfflineZoomRenderer {
                        transform: EditTransform = .identity,
                        adjust: EditAdjust = .identity,
                        blendMode: EditBlendMode = .normal,
+                       overlays: [EditOverlay] = [],
                        sourceVolume: Double = 1,
                        destinationURL: URL? = nil,
                        mediaSources: [EditMediaSource] = [],
@@ -1290,6 +1291,20 @@ enum OfflineZoomRenderer {
             ?? firstContext.orientedSize
         let outputWidth = Int(outputSize.width.rounded())
         let outputHeight = Int(outputSize.height.rounded())
+        // 覆盖轨叠层（C-1 Task 4）：成品轴元素入渲染即 validate（空数组零开销）；帧级
+        // 合成经 `overlayImage(at:)` 取当前活跃元素的画布帧——预览/导出同一渲染真源
+        // `OverlayCanvasRenderer`，归一化左上原点翻转只在真源内写一次。
+        let overlaysToRender = EditOverlay.validate(overlays, duration: outDuration)
+        /// 帧级叠层帧（成品轴）：`outputTime` 活跃元素画到输出画布 → CIImage；
+        /// 无活跃元素 → nil（调用方零开销跳过整帧合成）。
+        func overlayImage(at outputTime: TimeInterval) -> CIImage? {
+            guard !overlaysToRender.isEmpty,
+                  let canvas = OverlayCanvasRenderer.cgImage(
+                    for: overlaysToRender, at: outputTime,
+                    canvasSize: CGSize(width: CGFloat(outputWidth), height: CGFloat(outputHeight)))
+            else { return nil }
+            return CIImage(cgImage: canvas)
+        }
         func canvasScale(for context: SourceContext) -> CGAffineTransform {
             CGAffineTransform(
                 scaleX: outputSize.width / context.orientedSize.width,
@@ -1620,6 +1635,9 @@ enum OfflineZoomRenderer {
                     image = OfflineZoomRenderer.applyingAdjust(
                         image, adjust: renderDocument.adjust)
                 }
+                if let overlay = overlayImage(at: frame.outputTime) {
+                    image = overlay.composited(over: image) // 叠层压在合成静帧上（预览层级一致）
+                }
                 let rendered = try makeOutputBuffer()
                 context.render(image, to: rendered)
                 let outPTS = CMTime(seconds: frame.outputTime, preferredTimescale: 60000)
@@ -1660,8 +1678,9 @@ enum OfflineZoomRenderer {
             let adjustValue = renderDocument.adjust
             let hasAdjust = !adjustValue.isIdentity
             var outputBuffer: CVPixelBuffer
-            if total == .identity && !hasFrameTransform && !hasAdjust && blendMode == .normal {
-                outputBuffer = sourceBuffer // 无缩放/变换/混合且画布同尺寸：零渲染直通
+            if total == .identity && !hasFrameTransform && !hasAdjust && blendMode == .normal
+                && overlaysToRender.isEmpty {
+                outputBuffer = sourceBuffer // 无缩放/变换/混合/叠层且画布同尺寸：零渲染直通（Review Focus 1：有叠层强制走渲染支）
             } else {
                 var image = CIImage(cvPixelBuffer: sourceBuffer).transformed(by: total)
                 if hasFrameTransform || blendMode != .normal {
@@ -1670,6 +1689,9 @@ enum OfflineZoomRenderer {
                 }
                 if hasAdjust {
                     image = OfflineZoomRenderer.applyingAdjust(image, adjust: adjustValue)
+                }
+                if let overlay = overlayImage(at: outSeconds) {
+                    image = overlay.composited(over: image) // 叠层压在效果链之上（预览层级一致）
                 }
                 let rendered = try makeOutputBuffer()
                 context.render(image, to: rendered)
@@ -1744,9 +1766,12 @@ enum OfflineZoomRenderer {
                 }
                 if let composed {
                     let rendered = try makeOutputBuffer()
-                    let finalImage = hasAdjust
+                    var finalImage = hasAdjust
                         ? OfflineZoomRenderer.applyingAdjust(composed, adjust: adjustValue)
                         : composed
+                    if let overlay = overlayImage(at: outSeconds) {
+                        finalImage = overlay.composited(over: finalImage) // 叠层压在黑场/溶解/调整之上（预览层级一致）
+                    }
                     context.render(finalImage, to: rendered)
                     outputBuffer = rendered
                 }

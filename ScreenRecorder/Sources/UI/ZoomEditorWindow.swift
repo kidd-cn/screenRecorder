@@ -2158,6 +2158,7 @@ final class ZoomEditorModel: ObservableObject {
                 keyframes: document.keyframes, transitions: document.transitions,
                 transform: document.transform, adjust: document.adjust,
                 blendMode: document.blendMode,
+                overlays: document.overlays, // C-1 Task 4：叠层元素接进导出（成品轴，渲染侧 validate）
                 sourceVolume: document.sourceVolume, // Task 18b：原声音量接进导出（0 = 消除原声）
                 mediaSources: document.mediaSources,
                 poolSourceURLs: access?.resolution.poolURLs ?? [:],
