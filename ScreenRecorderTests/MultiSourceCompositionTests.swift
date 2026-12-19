@@ -217,6 +217,81 @@ final class MultiSourceCompositionTests: XCTestCase {
                        "定格窗 [3.0,3.4) 音频缺失（仅定格静音窗）")
     }
 
+    /// 时长漂移回归（2026-12-19 真机警告：合成 239.446667 vs 成品 239.448250，差
+    /// 1.583ms > 1e-3 自检阈值）：构建器量化 timescale 过粗（600）时 `CMTime(seconds:)
+    /// 截断逐段累计——displayDuration × 600 非整数的段每段丢小数部分一个 tick。
+    /// 断言：合成轨时长与 outputDuration 偏差 ≤ 1e-3（与构建器内自检同口径）。
+    /// 用例刻意取 ×600 带大分数的时长：1.0015（600.9 tick）与 2/1.0009（1198.92 tick）。
+    func testCompositionTrackDurationMatchesOutputDurationForFractionalTickDurations() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        let document = EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1.0015),                       // 600.9 tick
+                EditClip(sourceStart: 0, sourceEnd: 2, speed: 1.0009,
+                         sourceID: "pool-b"),                                      // 1198.92 tick
+            ],
+            zoomSegments: [], mediaSources: [pool])
+        XCTAssertEqual(document.clips.count, 2, "前置：两段均过 validate（非重叠来源）")
+        let resolution = OfflineZoomRenderer.EditSourceResolution(
+            mainURL: mainURL, poolURLs: ["pool-b": poolURL])
+        let store = HelperSegmentStore(
+            cacheDirectory: directory.appendingPathComponent("helpers", isDirectory: true))
+
+        let composition = try await MultiSourcePreviewComposition.buildPreviewComposition(
+            document: document, resolution: resolution, helpers: store)
+
+        let videoTrack = try XCTUnwrap(composition.tracks(withMediaType: .video).first)
+        let trackDuration = videoTrack.timeRange.duration.seconds
+        XCTAssertEqual(trackDuration, document.outputDuration, accuracy: 1e-3,
+                       "合成轨时长 == 成品时长（600ts 截断漂移不得超自检阈值；" +
+                       "actual=\(trackDuration) expected=\(document.outputDuration)）")
+        XCTAssertEqual(composition.duration.seconds, document.outputDuration, accuracy: 1e-3,
+                       "合成总时长 == 成品时长")
+    }
+
+    /// 重建循环病理回归（2026-12-19 真机观察：28s 内 5 次 install）：稳态（无编辑）下
+    /// 不得自持重建——「签名漂移 → 重建 → 安装 → 再漂移」若存在，静置期构建计数会增长。
+    /// 静置 1.5s（≫300ms 防抖）后断言构建次数仍为 1。
+    @MainActor
+    func testSteadyStatePerformsExactlyOnePreviewBuild() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-b": poolURL]), {})
+        }
+        await model.awaitPreviewBuildForTesting()
+        XCTAssertEqual(model.previewBuildCountForTesting, 1, "首次构建恰好一次")
+
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertEqual(model.previewBuildCountForTesting, 1,
+                       "静置期（无任何编辑）不得自持重建——若本断言失败即签名漂移循环实锤")
+        model.prepareForClose()
+    }
+
     /// 倒放 placement 音轨出声（E 批 Task 6）：倒放窗输出区间存在音轨 insert（此前空区间
     /// 占位），覆盖时长 == 窗时长 ±0.05；定格窗仍空区间占位（静音窗语义收窄为仅定格）。
     func testCompositionReversedPlacementHasAudioTrack() async throws {
