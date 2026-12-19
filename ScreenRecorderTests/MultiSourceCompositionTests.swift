@@ -375,6 +375,40 @@ final class MultiSourceCompositionTests: XCTestCase {
         model.prepareForClose()
     }
 
+    /// 池删除撤销的卡片信息保活（最终自查发现）：removeMediaSource 不得清除
+    /// `mediaSourceInfos[id]`——undo 还原条目后卡片直接有缩略图/时长，不再永久转圈
+    ///（loadMediaSourceInfos 仅在 loadMediaInfo 触发，清掉后无补载路径）。
+    @MainActor
+    func testRemoveMediaSourceKeepsSourceInfoForUndoRestore() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1)],
+            zoomSegments: [], mediaSources: []), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        let imported = await model.importVideoSource(from: poolURL)
+        let poolID = try XCTUnwrap(imported)
+        XCTAssertNotNil(model.mediaSourceInfos[poolID], "前置：导入已填元信息")
+
+        let removed = model.removeMediaSource(id: poolID) // 未引用 → 仅移除条目
+        XCTAssertEqual(removed, 0)
+        XCTAssertFalse(model.mediaSources.contains { $0.id == poolID }, "条目已移除")
+        XCTAssertNotNil(model.mediaSourceInfos[poolID], "移除后元信息保留（撤销即用）")
+
+        model.undo()
+        XCTAssertTrue(model.mediaSources.contains { $0.id == poolID }, "撤销还原条目")
+        XCTAssertNotNil(model.mediaSourceInfos[poolID], "撤销后卡片信息仍在（不再转圈）")
+        model.prepareForClose()
+    }
+
     /// 池删除确认涟漪流（2026-12-19 媒体池平权 Task 4）：removeMediaSource 涟漪语义
     /// ——被引用来源删除时相关片段一并移除（确认弹窗在 UI 层），统一闸可撤销、落草稿。
     @MainActor

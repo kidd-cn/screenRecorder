@@ -524,7 +524,8 @@ final class MultiSourceDocumentTests: XCTestCase {
         model.removeMediaSource(id: unusedID)
         XCTAssertTrue(model.mediaSources.isEmpty, "未被引用 → 移除成功")
         XCTAssertNil(model.sourceImportFailure)
-        XCTAssertNil(model.mediaSourceInfos[unusedID], "元信息随条目光")
+        XCTAssertNotNil(model.mediaSourceInfos[unusedID],
+                        "元信息保留（undo 还原即用；陈旧键随条目失活）")
 
         // 已引用：涟漪移除（2026-12-19 平权语义——确认弹窗在 UI 层，模型层直接涟漪）。
         let usedResult = await model.importVideoSource(from: poolURL)

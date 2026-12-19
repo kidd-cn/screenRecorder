@@ -1211,15 +1211,14 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 池条目移除（2026-12-19 平权语义 Task 4）：被引用 → 相关片段涟漪移除 + 条目删除
     /// （确认弹窗在 UI 层）；未引用 → 仅移除条目。走统一闸（applyClipEdit）可撤销。
-    /// 返回移除的片段数。
+    /// 返回移除的片段数。**不清 `mediaSourceInfos`**——undo 还原条目后卡片元信息
+    /// 即时可用（loadMediaSourceInfos 仅 loadMediaInfo 触发，清了无补载路径——最终
+    /// 自查发现）；陈旧键随条目移除自然失活，卡片按 mediaSources 渲染不受影响。
     @discardableResult
     func removeMediaSource(id: String) -> Int {
         guard mediaSources.contains(where: { $0.id == id }) else { return 0 }
         let removed = clipsDocument.clipsReferencing(sourceID: id)
         applyClipEdit { $0 = $0.removingSourceWithClips(id: id) }
-        mediaSourceInfos[id] = nil
-        mediaSourceInfoLoads.remove(id)
-        unavailableSourceIDs.remove(id)
         sourceImportFailure = nil
         return removed
     }
