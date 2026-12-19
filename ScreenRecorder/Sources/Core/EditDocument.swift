@@ -868,6 +868,22 @@ struct EditDocument: Codable, Equatable {
             blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
     }
 
+    /// 主源升格（2026-12-19 媒体池平权设计：模型边界迁移）：含 nil 引用片段 → 全部
+    /// 改写为 `id`、主源条目插 `mediaSources` **首位**、过 `validate` 收口；无 nil 引用
+    /// → `self` 原样返回（幂等）。书签/名称由调用方供给（升格点 = item.url 派生）。
+    func promotingImplicitMainSource(id: String, name: String, bookmark: Data) -> EditDocument {
+        guard clips.contains(where: { $0.sourceID == nil }) else { return self }
+        var promoted = self
+        promoted.clips = clips.map { clip in
+            var rewritten = clip
+            if rewritten.sourceID == nil { rewritten.sourceID = id }
+            return rewritten
+        }
+        promoted.mediaSources.insert(
+            EditMediaSource(id: id, bookmark: bookmark, name: name), at: 0)
+        return EditDocument.validate(promoted)
+    }
+
     /// 媒体池追加条目（同 id 已存在 → 原文档；不覆盖既有条目的 bookmark/name）。
     /// 纯函数（返回新文档，不改入参）。
     func addingMediaSource(_ source: EditMediaSource) -> EditDocument {

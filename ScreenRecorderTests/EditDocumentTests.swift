@@ -1075,6 +1075,26 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertTrue(decoded.transform.flipH)
         XCTAssertEqual(decoded.transitions[1]?.kind, .crossfade)
     }
+
+    /// 主源升格纯函数（2026-12-19 媒体池平权设计）：nil 引用片段全部改写为升格 id、
+    /// 主源条目插池首位、过 validate 收口；无 nil 引用 → 原样返回（幂等）。
+    func testPromotingImplicitMainSourceRewritesClipsAndInsertsPoolEntryFirst() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        let doc = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool])
+        let promoted = doc.promotingImplicitMainSource(
+            id: "main-x", name: "主源.mp4", bookmark: Data([1]))
+        XCTAssertEqual(promoted.clips.map(\.sourceID), ["main-x", "pool-b"])
+        XCTAssertEqual(promoted.mediaSources.first?.id, "main-x")
+        XCTAssertEqual(promoted.mediaSources.count, 2)
+        XCTAssertEqual(promoted.mediaSources.first?.name, "主源.mp4")
+        let again = promoted.promotingImplicitMainSource(id: "main-y", name: "x", bookmark: Data())
+        XCTAssertEqual(again.clips.map(\.sourceID), ["main-x", "pool-b"], "幂等：不重复升格")
+        XCTAssertEqual(again.mediaSources.count, 2)
+        XCTAssertEqual(again.mediaSources.first?.id, "main-x", "幂等：条目不再插入")
+    }
 }
 
 /// 模型链路钉测（剪辑 v2）：ZoomEditorModel 波纹删除/撤销栈/scrub-settle——真实 mp4
