@@ -7,10 +7,12 @@ import XCTest
 /// EditOverlay 覆盖轨基建钉测（C-1 Task 1 / Task 3）：模型 validate 收口（时间/rect/opacity
 /// 钳制、短元素/退化/非有限丢弃、重复 id 保留先者）、草稿格式兼容（旧稿无 overlays 键整文档
 /// 可解码、未知 kind / 坏元素逐项跳过不弃稿）、编辑器模型统一闸（setOverlayTimeRange /
-/// removeOverlay / addOverlayForTesting 走 applyOverlayEdit——validate + 撤销栈 + 草稿落盘）、
-/// 预览叠层内容矩形映射（aspectFit 信箱/左右黑边对齐视频而非视图）。
+/// removeOverlay / addOverlay / updateOverlay 走 applyOverlayEdit——validate + 撤销栈 +
+/// 草稿落盘）、预览叠层内容矩形映射（aspectFit 信箱/左右黑边对齐视频而非视图）。
 /// C-2 Task 1 追加：文本字段（kind/内容/字体/字号/描边/入场）validate 钳制与非有限口径、
 /// Codable 兜默认（缺键样式全兜 init 缺省）与全字段恒等回环。
+/// C-2 Task 3 追加：创建/字段编辑 API（addOverlay/addTextOverlay/updateOverlay/
+/// selectedTextOverlay）——创建即选中、窗口预钳进成品轴、缺 id 无操作。
 @MainActor
 final class OverlayModelTests: XCTestCase {
     private var directory: URL!
@@ -279,9 +281,9 @@ final class OverlayModelTests: XCTestCase {
         let (vm, item, model) = try makeLoadedModel()
         let first = EditOverlay(id: "a", start: 1, end: 3, rect: Self.box)
         let second = EditOverlay(id: "b", start: 4, end: 6, rect: Self.box)
-        model.addOverlayForTesting(first)
-        model.addOverlayForTesting(second)
-        XCTAssertEqual(model.overlays.map(\.id), ["a", "b"], "测试缝入口经统一闸落库")
+        _ = model.addOverlay(first)
+        _ = model.addOverlay(second)
+        XCTAssertEqual(model.overlays.map(\.id), ["a", "b"], "addOverlay 经统一闸落库")
 
         model.selectedOverlayID = "b"
         model.removeOverlay(id: "a")
@@ -295,6 +297,128 @@ final class OverlayModelTests: XCTestCase {
         XCTAssertEqual(model.overlays, [])
     }
 
+    // MARK: - 创建/字段编辑 API（C-2 Task 3：addOverlay / addTextOverlay / updateOverlay / selectedTextOverlay）
+
+    /// 默认创建：播放头 0 → [0, 3) 文本窗、默认样式（defaultTextRect / "默认文本" /
+    /// "#FFFFFF"）、返回 id == selectedOverlayID（创建即选中）；草稿随闸落盘。
+    func testAddTextOverlayCreatesAtPlayheadAndSelects() throws {
+        let (vm, item, model) = try makeLoadedModel()
+        let id = try XCTUnwrap(model.addTextOverlay(), "成品轴装得下 → 创建成功返回 id")
+
+        XCTAssertEqual(model.overlays.count, 1)
+        let overlay = model.overlays[0]
+        XCTAssertEqual(overlay.kind, .text)
+        XCTAssertEqual(overlay.start, 0, "默认挂播放头（0）")
+        XCTAssertEqual(overlay.end, 3, "默认窗长 defaultWindowDuration")
+        XCTAssertEqual(overlay.rect, EditOverlay.defaultTextRect)
+        XCTAssertEqual(overlay.text, "默认文本")
+        XCTAssertEqual(overlay.fillHex, "#FFFFFF")
+        XCTAssertEqual(overlay.id, id)
+        XCTAssertEqual(model.selectedOverlayID, id, "创建即选中")
+
+        XCTAssertEqual(
+            try vm.loadDraft(for: item, sourceDuration: 42).overlays, model.overlays, "草稿随闸落盘")
+    }
+
+    /// 片尾预钳：显式 playhead 19 → 窗 [19, 22) 前移成 [17, 20)——跨度保 3s 钳进成品轴。
+    func testAddTextOverlayClampsWindowNearTail() throws {
+        let (_, _, model) = try makeLoadedModel()
+        XCTAssertNotNil(model.addTextOverlay(at: 19))
+
+        XCTAssertEqual(model.overlays.count, 1)
+        XCTAssertEqual(model.overlays[0].start, 17, "贴近片尾 → start 前移保跨度")
+        XCTAssertEqual(model.overlays[0].end, 20)
+        XCTAssertEqual(model.overlays[0].end - model.overlays[0].start,
+                       EditOverlay.defaultWindowDuration, accuracy: 1e-9, "跨度保 3s")
+    }
+
+    /// 成品轴装不下（0.01s 片段 → validate 裁短或产出 0 时长轴）→ 返回 nil、
+    /// overlays 空、不置选中。
+    func testAddTextOverlayEmptyTimelineReturnsNil() throws {
+        let vm = makeViewModel()
+        let item = makeItem(named: "录屏_2026-12-19_10-00-00.mp4")
+        try vm.saveDraft(
+            EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 0.01)], zoomSegments: []),
+            for: item)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+
+        XCTAssertNil(model.addTextOverlay(), "成品轴装不下 3s 窗 → 创建被丢返回 nil")
+        XCTAssertEqual(model.overlays, [], "被丢不落库")
+        XCTAssertNil(model.selectedOverlayID, "被丢不置选中")
+    }
+
+    /// 显式样式参数（rect/内容/颜色/字体/字号/描边/入场）逐一落库；显式 playhead
+    /// 覆盖默认锚（start 5 / end 8）。
+    func testAddTextOverlayExplicitStyleParams() throws {
+        let (_, _, model) = try makeLoadedModel()
+        let rect = CGRect(x: 0.1, y: 0.1, width: 0.5, height: 0.2)
+        let id = try XCTUnwrap(model.addTextOverlay(
+            at: 5, rect: rect, text: "标题", fillHex: "#FFD60A",
+            fontName: "PingFangSC-Regular", fontSize: 0.2,
+            strokeHex: "#000000", strokeWidth: 0.012, entrance: .fade))
+
+        XCTAssertEqual(model.overlays.count, 1)
+        let overlay = model.overlays[0]
+        XCTAssertEqual(overlay.id, id)
+        XCTAssertEqual(overlay.kind, .text)
+        XCTAssertEqual(overlay.start, 5, "显式 playhead 覆盖默认锚")
+        XCTAssertEqual(overlay.end, 8)
+        XCTAssertEqual(overlay.rect, rect)
+        XCTAssertEqual(overlay.text, "标题")
+        XCTAssertEqual(overlay.fillHex, "#FFD60A")
+        XCTAssertEqual(overlay.fontName, "PingFangSC-Regular")
+        XCTAssertEqual(overlay.fontSize, 0.2)
+        XCTAssertEqual(overlay.strokeHex, "#000000")
+        XCTAssertEqual(overlay.strokeWidth, 0.012)
+        XCTAssertEqual(overlay.entrance, .fade)
+    }
+
+    /// 字段编辑走统一闸：text 直落库、fontSize 越界经 validate 钳 1；撤销栈与草稿随闸生效。
+    func testUpdateOverlayMutatesViaGate() throws {
+        let (vm, item, model) = try makeLoadedModel()
+        let id = try XCTUnwrap(model.addTextOverlay())
+
+        model.updateOverlay(id: id) { overlay in
+            overlay.text = "新"
+            overlay.fontSize = 1.7
+        }
+
+        XCTAssertEqual(model.overlays.count, 1)
+        XCTAssertEqual(model.overlays[0].text, "新")
+        XCTAssertEqual(model.overlays[0].fontSize, 1, "fontSize 越界经 validate 钳 1")
+        XCTAssertTrue(model.canUndo, "编辑随闸压撤销栈")
+        XCTAssertEqual(
+            try vm.loadDraft(for: item, sourceDuration: 42).overlays, model.overlays, "草稿随闸落盘")
+    }
+
+    /// 未知 id → 无操作：既有元素不动、不产生撤销快照（无变化去重闸兜底）。
+    func testUpdateOverlayMissingIDNoOp() throws {
+        let overlay = EditOverlay(id: "keep", start: 1, end: 3, rect: Self.box)
+        let (_, _, model) = try makeLoadedModel(overlay: overlay)
+
+        model.updateOverlay(id: "missing") { $0.text = "不应落库" }
+
+        XCTAssertEqual(model.overlays, [overlay], "未知 id 无操作")
+        XCTAssertFalse(model.canUndo, "无变化不产生撤销快照")
+    }
+
+    /// kind 过滤：选中 box → selectedTextOverlay nil；选中文本 → 返回该元素；
+    /// 选中态指向不存在元素 → nil。
+    func testSelectedTextOverlayIgnoresNonText() throws {
+        let (_, _, model) = try makeLoadedModel(
+            overlay: EditOverlay(id: "box", start: 1, end: 3, rect: Self.box))
+        XCTAssertEqual(
+            model.addOverlay(EditOverlay(id: "txt", kind: .text, start: 4, end: 6, rect: Self.box)),
+            "txt", "addOverlay 返回存活元素 id")
+
+        model.selectedOverlayID = "box"
+        XCTAssertNil(model.selectedTextOverlay, "选中 box（非文本）→ nil")
+        model.selectedOverlayID = "txt"
+        XCTAssertEqual(model.selectedTextOverlay?.id, "txt", "选中文本 → 返回该元素")
+        model.selectedOverlayID = "missing"
+        XCTAssertNil(model.selectedTextOverlay, "选中态指向不存在元素 → nil")
+    }
+
     // MARK: - 时间线叠层车道（C-1 Task 5：选择/删除/拖拽提交模型面）
 
     /// 车道点击流（模型层，镜像画布 mouseDown/⌫ 的模型侧效果）：selectedOverlayID 置位
@@ -302,7 +426,7 @@ final class OverlayModelTests: XCTestCase {
     func testSelectOverlayViaHitThenDelete() throws {
         let (_, _, model) = try makeLoadedModel()
         let overlay = EditOverlay(id: "lane", start: 1, end: 3, rect: Self.box)
-        model.addOverlayForTesting(overlay)
+        _ = model.addOverlay(overlay)
         model.selectedOverlayID = "lane" // mouseDown overlayHit 命中
         XCTAssertEqual(model.selectedOverlayID, "lane")
         model.removeOverlay(id: "lane") // ⌫ / 后续删除入口

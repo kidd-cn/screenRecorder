@@ -2440,10 +2440,54 @@ final class ZoomEditorModel: ObservableObject {
         if selectedOverlayID == id { selectedOverlayID = nil }
     }
 
-    /// 测试缝：经统一闸加入叠层（C-2 换真创建 API 时删除——勿在 UI 代码调用）。
-    func addOverlayForTesting(_ overlay: EditOverlay) {
+    /// 当前选中的文本叠层（kind 过滤——选中 box 等非文本元素时为 nil；C-3 字幕页签
+    /// 复用此锚点）。
+    var selectedTextOverlay: EditOverlay? {
+        overlays.first { $0.id == selectedOverlayID && $0.kind == .text }
+    }
+
+    /// 创建叠层（真创建入口，替换 C-1 测试缝）：经统一闸 append——闸有变化（validate
+    /// 存活）则置为选中并返回 id；被丢（越界钳后退化 / 非有限 / id 撞既有元素）→
+    /// 返回 nil 不置选中。
+    @discardableResult
+    func addOverlay(_ overlay: EditOverlay) -> String? {
+        let before = overlays
+        applyOverlayEdit { $0.append(overlay) }
+        guard overlays != before else { return nil }
+        selectedOverlayID = overlay.id
+        return overlay.id
+    }
+
+    /// 文本叠层创建便捷入口：默认窗 [p, p + defaultWindowDuration) 预钳进成品轴
+    ///（p = playhead ?? self.playhead；贴近片尾前移 start 保跨度，成品轴装不下则被
+    /// validate 丢弃）——组元素全走 `addOverlay` 落闸，本入口只做组元素与窗口钳制。
+    @discardableResult
+    func addTextOverlay(
+        at playhead: TimeInterval? = nil,
+        rect: CGRect = EditOverlay.defaultTextRect,
+        text: String = "默认文本",
+        fillHex: String = "#FFFFFF",
+        fontName: String = "system",
+        fontSize: Double = EditOverlay.defaultFontSize,
+        strokeHex: String = "",
+        strokeWidth: Double = 0,
+        entrance: EditOverlay.Entrance = .none
+    ) -> String? {
+        let anchor = playhead ?? self.playhead
+        let start = min(anchor, max(0, outputDuration - EditOverlay.defaultWindowDuration))
+        return addOverlay(EditOverlay(
+            kind: .text, start: start, end: start + EditOverlay.defaultWindowDuration,
+            rect: rect, fillHex: fillHex, text: text, fontName: fontName,
+            fontSize: fontSize, strokeHex: strokeHex, strokeWidth: strokeWidth,
+            entrance: entrance))
+    }
+
+    /// 叠层字段定点改（镜像 setOverlayTimeRange 纪律）：闸内按 id 定位——缺 id 无操作
+    ///（无变化去重闸兜底，不产生撤销快照）；字段越界经 validate 钳制。
+    func updateOverlay(id: String, mutate: (inout EditOverlay) -> Void) {
         applyOverlayEdit { overlays in
-            overlays.append(overlay)
+            guard let index = overlays.firstIndex(where: { $0.id == id }) else { return }
+            mutate(&overlays[index])
         }
     }
 
