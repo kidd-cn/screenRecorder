@@ -526,19 +526,24 @@ final class MultiSourceDocumentTests: XCTestCase {
         XCTAssertNil(model.sourceImportFailure)
         XCTAssertNil(model.mediaSourceInfos[unusedID], "元信息随条目光")
 
-        // 已引用：拒绝 + 提示；删除片段解除引用后成功。
+        // 已引用：涟漪移除（2026-12-19 平权语义——确认弹窗在 UI 层，模型层直接涟漪）。
         let usedResult = await model.importVideoSource(from: poolURL)
         let usedID = try XCTUnwrap(usedResult)
         model.insertSourceToTimeline(id: usedID)
         XCTAssertEqual(model.clips.last?.sourceID, usedID)
         model.removeMediaSource(id: usedID)
-        XCTAssertEqual(model.mediaSources.map(\.id), [usedID], "被引用 → 拒绝移除")
-        XCTAssertEqual(model.sourceImportFailure, "该素材仍在使用，无法删除",
-                       "拒绝时给可见提示")
+        XCTAssertFalse(model.clips.contains { $0.sourceID == usedID },
+                       "被引用 → 相关片段涟漪移除")
+        XCTAssertTrue(model.mediaSources.isEmpty, "条目随片段移除")
 
+        // 未引用（已涟漪清空）→ 再导入再插入再删片段后移除，语义不变。
+        let reimported = await model.importVideoSource(from: poolURL)
+        let reusedID = try XCTUnwrap(reimported)
+        model.insertSourceToTimeline(id: reusedID)
+        XCTAssertEqual(model.clips.last?.sourceID, reusedID)
         model.deleteSelectedClip() // 插入后选中的正是该池来源片段
-        XCTAssertFalse(model.clips.contains { $0.sourceID == usedID }, "片段已删，解除引用")
-        model.removeMediaSource(id: usedID)
+        XCTAssertFalse(model.clips.contains { $0.sourceID == reusedID }, "片段已删，解除引用")
+        model.removeMediaSource(id: reusedID)
         XCTAssertTrue(model.mediaSources.isEmpty, "解除引用后移除成功")
         XCTAssertNil(model.sourceImportFailure, "成功后清空提示")
     }

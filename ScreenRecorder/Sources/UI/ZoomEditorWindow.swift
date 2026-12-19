@@ -1202,18 +1202,19 @@ final class ZoomEditorModel: ObservableObject {
 
     /// 从媒体池移除来源：仍被任何片段引用 → 拒绝 + 可见提示（防悬空）。
     /// 成功移除后清掉元信息缓存条目。
-    func removeMediaSource(id: String) {
-        guard mediaSources.contains(where: { $0.id == id }) else { return }
-        guard !clipsDocument.isSourceInUse(id: id) else {
-            sourceImportFailure = "该素材仍在使用，无法删除"
-            return
-        }
-        applyClipEdit { $0 = $0.removingMediaSource(id: id) }
+    /// 池条目移除（2026-12-19 平权语义 Task 4）：被引用 → 相关片段涟漪移除 + 条目删除
+    /// （确认弹窗在 UI 层）；未引用 → 仅移除条目。走统一闸（applyClipEdit）可撤销。
+    /// 返回移除的片段数。
+    @discardableResult
+    func removeMediaSource(id: String) -> Int {
+        guard mediaSources.contains(where: { $0.id == id }) else { return 0 }
+        let removed = clipsDocument.clipsReferencing(sourceID: id)
+        applyClipEdit { $0 = $0.removingSourceWithClips(id: id) }
         mediaSourceInfos[id] = nil
         mediaSourceInfoLoads.remove(id)
         unavailableSourceIDs.remove(id)
-        sourceImportFailure = mediaSources.contains(where: { $0.id == id })
-            ? "素材删除失败" : nil
+        sourceImportFailure = nil
+        return removed
     }
 
     /// 来源是否已在时间线任意片段中被引用（素材页「插入末尾」置灰口径；纯查询）。
@@ -3820,15 +3821,13 @@ struct ZoomEditorView: View {
             HStack {
                 Text("媒体池").font(.caption.weight(.semibold))
                 Spacer()
-                Text("\(model.mediaSources.count + 1) 条").font(.caption2)
+                Text("\(model.mediaSources.count) 条").font(.caption2)
                     .foregroundStyle(.tertiary)
             }
-            // 主源固定首卡（打开编辑器的那条录屏；不在 mediaSources 中、永不删除）。
-            mainSourceCard
             if model.mediaSources.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("媒体池为空").font(.caption2).foregroundStyle(.secondary)
-                    Text("导入视频后插入时间线末尾，与主素材拼接。")
+                    Text("导入视频后插入时间线末尾。")
                         .font(.caption2).foregroundStyle(.tertiary)
                 }
                 .padding(8)
@@ -3849,52 +3848,9 @@ struct ZoomEditorView: View {
         }
     }
 
-    /// 主源卡片（固定首卡：缩略图/名称/时长/分辨率；无删除，「已在时间线」提示）。
-    /// Important 1：主素材被删光后可从卡片「插入末尾」找回（review 裁定选方案②）。
-    private var mainSourceCard: some View {
-        let inserted = model.isMainSourceInTimeline
-        return HStack(alignment: .top, spacing: 8) {
-            mediaCardThumbnail(image: representativeThumbnail)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 4) {
-                    Text(model.item.name).font(.caption).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text("主源")
-                        .font(.system(size: 9, weight: .semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(OmiStyle.accent.opacity(0.18)))
-                        .foregroundStyle(OmiStyle.accent)
-                }
-                Text("\(ZoomEditorModel.mediaTimeText(model.sourceDuration)) · "
-                    + ZoomEditorModel.mediaResolutionText(model.videoSize))
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Text("打开编辑器时的录屏 · 不可从媒体池移除")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                HStack(spacing: 8) {
-                    Button {
-                        model.insertMainSourceToTimeline()
-                    } label: {
-                        Label("插入末尾", systemImage: "plus.rectangle.on.rectangle")
-                            .font(.caption2)
-                    }
-                    .disabled(inserted)
-                    .help(inserted ? "主素材已在时间线中" : "把主素材重新插入时间线末尾")
-                    Spacer(minLength: 0)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 8)
-            .fill(Color.secondary.opacity(0.08)))
-    }
-
     /// 池来源卡片：缩略图/名称/时长/分辨率 + 插入末尾 + 删除。
     /// 已被任意片段引用 → 插入按钮置灰（同源同区间追加会被 validate 丢弃）；
-    /// 仍被引用 → 删除按钮置灰（`removingMediaSource` 拒绝）。
+    /// 被引用 → 删除走确认弹窗（涟漪移除相关片段，2026-12-19 平权语义）。
     /// 异步插入中 → 该卡按钮置灰 + 小进度圈（Important 2）；书签解析失败 →
     /// 「素材不可用」+ 保留删除入口（Minor）。
     private func mediaSourceCard(_ source: EditMediaSource) -> some View {
@@ -3952,12 +3908,24 @@ struct ZoomEditorView: View {
                             : "插入到时间线末尾")
                     Spacer(minLength: 0)
                     Button {
+                        let referencedCount = model.clipsDocument
+                            .clipsReferencing(sourceID: source.id)
+                        if referencedCount > 0 {
+                            let alert = NSAlert()
+                            alert.messageText = NSLocalizedString("移除来源", comment: "媒体池删除确认")
+                            alert.informativeText = String(
+                                format: NSLocalizedString("将同时移除 %d 个相关片段", comment: "媒体池删除确认"),
+                                referencedCount)
+                            alert.addButton(withTitle: NSLocalizedString("移除", comment: "确认按钮"))
+                            alert.addButton(withTitle: NSLocalizedString("取消", comment: "取消按钮"))
+                            alert.alertStyle = .warning
+                            guard alert.runModal() == .alertFirstButtonReturn else { return }
+                        }
                         model.removeMediaSource(id: source.id)
                     } label: {
                         Image(systemName: "trash").font(.caption2)
                     }
-                    .disabled(referenced)
-                    .help(referenced ? "该素材仍在使用，无法删除" : "从媒体池删除")
+                    .help(referenced ? "移除来源及其相关片段" : "从媒体池删除")
                 }
                 .buttonStyle(.plain)
             }

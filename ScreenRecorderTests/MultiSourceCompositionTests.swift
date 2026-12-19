@@ -375,6 +375,44 @@ final class MultiSourceCompositionTests: XCTestCase {
         model.prepareForClose()
     }
 
+    /// 池删除确认涟漪流（2026-12-19 媒体池平权 Task 4）：removeMediaSource 涟漪语义
+    /// ——被引用来源删除时相关片段一并移除（确认弹窗在 UI 层），统一闸可撤销、落草稿。
+    @MainActor
+    func testRemoveMediaSourceRipplesReferencedClipsAndUndoes() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1),
+                    EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let poolID = try XCTUnwrap(model.mediaSources
+            .first(where: { $0.id != model.mainSourceEntryID })?.id)
+        XCTAssertEqual(model.clipsDocument.clipsReferencing(sourceID: poolID), 1, "前置：池片段在轨")
+
+        let removed = model.removeMediaSource(id: poolID)
+        XCTAssertEqual(removed, 1, "返回移除的片段数")
+        XCTAssertFalse(model.clips.contains { $0.sourceID == poolID }, "相关片段涟漪移除")
+        XCTAssertFalse(model.mediaSources.contains { $0.id == poolID }, "条目随片段移除")
+        XCTAssertTrue(model.clips.contains { $0.sourceID == model.mainSourceEntryID },
+                      "主源片段不受影响")
+        XCTAssertEqual(vm.loadDraft(for: item, sourceDuration: 1).clips.count,
+                       model.clips.count, "涟漪结果已落草稿")
+
+        model.undo()
+        XCTAssertTrue(model.clips.contains { $0.sourceID == poolID }, "撤销还原片段")
+        XCTAssertTrue(model.mediaSources.contains { $0.id == poolID }, "撤销还原条目")
+        model.prepareForClose()
+    }
+
     /// 倒放 placement 音轨出声（E 批 Task 6）：倒放窗输出区间存在音轨 insert（此前空区间
     /// 占位），覆盖时长 == 窗时长 ±0.05；定格窗仍空区间占位（静音窗语义收窄为仅定格）。
     func testCompositionReversedPlacementHasAudioTrack() async throws {
