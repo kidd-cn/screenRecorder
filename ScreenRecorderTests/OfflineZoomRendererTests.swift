@@ -1762,6 +1762,63 @@ final class OfflineZoomRendererTests: XCTestCase {
         try assertPixel(normalPlain, x: 81, y: 90, near: marker, "对照：无 zoom 渲染同位标记（两渲染一致）")
     }
 
+    /// R2 缩放导出门（2026-12-19 媒体池平权 Task 5）：升格后文档（片段全带主源条目
+    /// id）+ `poolSourceURLs` 身份直供（与 sourceURL 同文件）→ 缩放段照常生效；身份
+    /// 缺位（池表无同文件条目）→ 门关闭、缩放不生效（旧兼容行为）。
+    func testRenderAppliesZoomForPromotedMainSourceByIdentity() async throws {
+        let sourceURL = directory.appendingPathComponent("升格缩放夹具源.mp4")
+        try await makeFixtureVideo(at: sourceURL)
+        let mainID = "promoted-main"
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 0.5, sourceID: mainID),
+                     EditClip(sourceStart: 0.5, sourceEnd: 0.5, frozenDuration: 1.0,
+                              sourceID: mainID),
+                     EditClip(sourceStart: 0.5, sourceEnd: 1.5, reversed: true,
+                              sourceID: mainID)]
+        let mediaSource = EditMediaSource(id: mainID, bookmark: Data(), name: "主源.mp4")
+        let zoomSegments = [
+            ZoomSegment(start: 0.4, end: 0.6, level: 1.9, center: CGPoint(x: 0.5, y: 0.5)),
+            ZoomSegment(start: 0.6, end: 1.5, level: 1.9, center: CGPoint(x: 0.5, y: 0.5)),
+        ]
+
+        func render(_ pool: [String: URL], name: String) async throws -> URL {
+            return try await OfflineZoomRenderer.render(
+                sourceURL: sourceURL,
+                segments: zoomSegments,
+                clips: clips,
+                destinationURL: directory.appendingPathComponent(name),
+                mediaSources: [mediaSource],
+                poolSourceURLs: pool,
+                options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+                progress: { _ in },
+                context: CIContext(options: [.useSoftwareRenderer: true]))
+        }
+        let zoomedURL = try await render([mainID: sourceURL], name: "升格zoom_门开.mp4")
+
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: zoomedURL))
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+
+        // 定格帧（输出 1.0，源冻结点 0.5 ∈ zoom [0.4,0.6)）：门开 → 标记放大移到 x32、
+        // 原标记位 x92 出画成背景。
+        let zoomed = try await generator.image(at: CMTime(seconds: 1.0, preferredTimescale: 600)).image
+        try assertPixel(zoomed, x: 32, y: 90, near: marker, "门开：升格主源片段缩放生效（标记放大移到 x32）")
+        try assertPixel(zoomed, x: 92, y: 90, near: background, "门开：原标记位出画 → 背景")
+
+        // 门关（池表无同文件条目）：全部片段来源不可达 → 渲染响亮失败（既有「解析失败
+        // 跳过片段」语义的空集出口）。生产中 resolveSourceURLs 恒身份直供主源，门关仅
+        // 出现在书签整体失效场景。
+        do {
+            _ = try await render([:], name: "升格zoom_门关.mp4")
+            XCTFail("门关应抛 noRenderableSamples")
+        } catch {
+            guard case OfflineZoomRenderer.RenderError.noRenderableSamples = error else {
+                XCTFail("门关应抛 noRenderableSamples，实际 \(error)")
+                return
+            }
+        }
+    }
+
     /// 评审 I3：无音轨（纯视频）源上的定格/倒放此前 100% 导出失败——`needsPitchPreservedAudio`
     /// 无条件走离线音频渲染器，其 `AVAudioFile(forReading:)` 对无音轨源抛 CoreAudio 错误。
     /// 修复：无音轨完全跳过音频分支，锚点兜底改用合成帧计划首帧（全合成帧文档）。

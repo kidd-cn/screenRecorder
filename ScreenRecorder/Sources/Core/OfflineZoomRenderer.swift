@@ -1313,7 +1313,13 @@ enum OfflineZoomRenderer {
                 scaleX: outputSize.width / context.orientedSize.width,
                 y: outputSize.height / context.orientedSize.height)
         }
-        let mainContext = contextCache[nil]
+        // R2（2026-12-19 媒体池平权）：主源条目 id 从来源解析结果按 **URL 身份**推导
+        //——resolveSourceURLs 对与 sourceURL 同文件的条目直供 item.url（身份直供），
+        // 故池表中有该键 ⇔ 主源条目在解析结果里。身份缺位 → nil → 门关闭（与旧
+        // `contextCache[nil]` 口径等价：legacy 调用无池表 → nil → 仅 nil 片段吃缩放）。
+        let mainSourceID = poolSourceURLs.first(where: {
+            $0.value.standardizedFileURL == sourceURL.standardizedFileURL })?.key
+        let mainContext = contextCache[mainSourceID]
 
         // 音轨路径裁决（既有语义 + 多源）：任一非合成片段速度 ≠ 1 → 整条走变调不变声
         // 离线渲染器；含定格/倒放同样走离线渲染器（reader PCM 包路径表达不了合成段，
@@ -1557,7 +1563,7 @@ enum OfflineZoomRenderer {
         /// zoom 查表（reader 帧与合成帧**同一函数**）：zoom 段锚定**主源时间轴**——
         /// 池来源片段不套主源缩放段（两套源时间轴不可混用；A-2 范围口径）。
         func zoomTransform(atSourceTime t: Double, sourceID: String?) -> CGAffineTransform? {
-            guard sourceID == nil, let mainContext else { return nil }
+            guard sourceID == mainSourceID, let mainContext else { return nil }
             return timeline.first(where: { $0.start <= t && t < $0.end }).flatMap { segment in
                 ZoomTransforms.contentTransform(
                     center: segment.center,
