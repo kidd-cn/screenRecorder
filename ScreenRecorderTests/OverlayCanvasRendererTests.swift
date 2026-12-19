@@ -87,4 +87,139 @@ final class OverlayCanvasRendererTests: XCTestCase {
         XCTAssertEqual(pixel(at: 5, y: 5, in: image!), RGBA(r: 255, g: 59, b: 48, a: 255),
                        "顶层元素未覆盖区仍是底层色")
     }
+
+    // MARK: - C-2 文本绘制（CoreText）+ 入场淡入
+
+    /// 全图墨像素扫描（单次读 buffer——`pixel(at:y:in:)` 每次调用拷贝整份 Data，
+    /// 全图扫描直接走 dataProvider 一次读出）：返回 (列, 行, alpha)，行 = 自图顶行数。
+    private func inkPixels(in image: CGImage) -> [(col: Int, row: Int, alpha: UInt8)] {
+        let data = image.dataProvider!.data! as Data
+        var result: [(col: Int, row: Int, alpha: UInt8)] = []
+        for row in 0..<image.height {
+            let rowBase = row * image.bytesPerRow
+            for col in 0..<image.width {
+                let alpha = data[rowBase + col * 4 + 3]
+                if alpha > 0 { result.append((col, row, alpha)) }
+            }
+        }
+        return result
+    }
+
+    /// rect {0.1,0.1,0.4,0.2}（画布 200×200 → CG 域：行 20..<60、列 20..<100）内
+    /// fontSize 0.3 的 "字" → 全图非零 alpha 像素**全部**落在该域内（含上界行 20——
+    /// 首行绘于 path 顶：左上原点语义 + 零额外翻转，误加翻转整块坠底即出域）且数量 > 0。
+    func testTextDrawsGlyphPixelsInsideRectTopLeft() {
+        let image = OverlayCanvasRenderer.cgImage(
+            for: [EditOverlay(kind: .text, start: 0, end: 10,
+                              rect: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.2),
+                              fillHex: "#FF3B30", opacity: 1,
+                              text: "字", fontSize: 0.3)],
+            at: 5, canvasSize: CGSize(width: 200, height: 200))
+        XCTAssertNotNil(image, "文本元素活跃 → 非空帧")
+        let ink = inkPixels(in: image!)
+        XCTAssertGreaterThan(ink.count, 0, "glyph 必有非零像素")
+        let outside = ink.filter {
+            !(20..<60).contains($0.row) || !(20..<100).contains($0.col)
+        }
+        XCTAssertTrue(outside.isEmpty,
+                      "非零像素必须全落 rect CG 域（行 20..<60、列 20..<100），出域样例 \(Array(outside.prefix(5)))")
+    }
+
+    /// 未知名字体（Review Focus 3）：CoreText 自动回退仍渲染——非零像素 > 0，不炸不跳。
+    func testTextBogusFontNameStillRenders() {
+        let image = OverlayCanvasRenderer.cgImage(
+            for: [EditOverlay(kind: .text, start: 0, end: 10,
+                              rect: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.2),
+                              fillHex: "#FF3B30", opacity: 1,
+                              text: "字", fontName: "NoSuchFont-XYZ", fontSize: 0.3)],
+            at: 5, canvasSize: CGSize(width: 200, height: 200))
+        XCTAssertNotNil(image, "未知字体名回退不跳元素 → 非空帧")
+        XCTAssertGreaterThan(inkPixels(in: image!).count, 0, "回退字体仍出墨")
+    }
+
+    /// 描边非空心（Review Focus 2）：白字 + 黑描边 strokeWidth 0.02 → 图内存在接近白
+    /// （RGB ≥ 200）像素——kCTStrokeWidthAttributeName 负值 = 描边+填充同绘；空心
+    /// 渲染只剩黑描边（黑预乘 RGB 恒 0），近白像素存在即证明填充未丢。文本/字体选
+    /// Helvetica-Bold "H"（粗笔画钉定——排除细横画被 4pt 描边盖满的偶然零填充）。
+    func testTextStrokeKeepsFillNotHollow() {
+        let image = OverlayCanvasRenderer.cgImage(
+            for: [EditOverlay(kind: .text, start: 0, end: 10,
+                              rect: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.2),
+                              fillHex: "#FFFFFF", opacity: 1,
+                              text: "H", fontName: "Helvetica-Bold",
+                              fontSize: 0.3, strokeHex: "#000000", strokeWidth: 0.02)],
+            at: 5, canvasSize: CGSize(width: 200, height: 200))
+        XCTAssertNotNil(image, "描边文本元素 → 非空帧")
+        let data = image!.dataProvider!.data! as Data
+        var hasNearWhite = false
+        var offset = 0
+        while offset < data.count {
+            if data[offset + 3] > 0, data[offset] >= 200,
+               data[offset + 1] >= 200, data[offset + 2] >= 200 {
+                hasNearWhite = true
+                break
+            }
+            offset += 4
+        }
+        XCTAssertTrue(hasNearWhite, "描边+填充同绘非空心：必有近白填充像素")
+    }
+
+    /// 入场淡入（kind 无关单路径）：box 元素 entrance .fade opacity 1 → t = start + 0.25
+    /// 探针 alpha ∈ [100, 155]（255×0.5=127.5 量化带）；t ≥ start + 0.5 → 255；
+    /// entrance .none 同点位 → 255（乘数路径正确收敛）。
+    func testEntranceFadeAlphaMidway() {
+        func fadeBox(entrance: EditOverlay.Entrance) -> EditOverlay {
+            EditOverlay(start: 0, end: 10,
+                        rect: CGRect(x: 0.5, y: 0, width: 0.5, height: 1),
+                        fillHex: "#FF3B30", opacity: 1, entrance: entrance)
+        }
+        let midway = OverlayCanvasRenderer.cgImage(
+            for: [fadeBox(entrance: .fade)], at: 0.25,
+            canvasSize: CGSize(width: 100, height: 100))
+        let midAlpha = pixel(at: 75, y: 50, in: midway!).a
+        XCTAssertTrue((100...155).contains(midAlpha),
+                      "t = start + entranceDuration/2 → alpha 半程量化带 100…155，实际 \(midAlpha)")
+
+        let finished = OverlayCanvasRenderer.cgImage(
+            for: [fadeBox(entrance: .fade)], at: 0.5,
+            canvasSize: CGSize(width: 100, height: 100))
+        XCTAssertEqual(pixel(at: 75, y: 50, in: finished!).a, 255,
+                       "t ≥ start + entranceDuration → 乘数收敛 1 → 全不透明")
+
+        let noEntrance = OverlayCanvasRenderer.cgImage(
+            for: [fadeBox(entrance: .none)], at: 0.25,
+            canvasSize: CGSize(width: 100, height: 100))
+        XCTAssertEqual(pixel(at: 75, y: 50, in: noEntrance!).a, 255,
+                       "entrance .none 同点位无乘数 → 全不透明")
+    }
+
+    /// 入场淡入同样作用于文本元素：t = start + 0.1（乘数 0.2）→ 存在墨像素且全部
+    /// alpha < 255（未乘淡入必有 255 满墨芯）、rect 外仍透明。
+    func testEntranceFadeAppliesToText() {
+        let image = OverlayCanvasRenderer.cgImage(
+            for: [EditOverlay(kind: .text, start: 0, end: 10,
+                              rect: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.2),
+                              fillHex: "#FF3B30", opacity: 1,
+                              text: "字", fontSize: 0.3, entrance: .fade)],
+            at: 0.1, canvasSize: CGSize(width: 200, height: 200))
+        XCTAssertNotNil(image, "淡入中文本元素 → 非空帧")
+        let ink = inkPixels(in: image!)
+        XCTAssertFalse(ink.isEmpty, "淡入中仍有墨")
+        XCTAssertTrue(ink.allSatisfy { $0.alpha < 255 },
+                      "乘数 0.2 下不存在满墨像素（alpha 全 < 255）")
+        let outside = ink.filter {
+            !(20..<60).contains($0.row) || !(20..<100).contains($0.col)
+        }
+        XCTAssertTrue(outside.isEmpty, "rect 外仍透明")
+    }
+
+    /// 空文本元素 = 无活跃元素：帧 nil（渲染层跳过；模型不拒空文本，剪映允许占位）。
+    func testEmptyTextSkipsElement() {
+        XCTAssertNil(OverlayCanvasRenderer.cgImage(
+            for: [EditOverlay(kind: .text, start: 0, end: 10,
+                              rect: CGRect(x: 0.3, y: 0.42, width: 0.4, height: 0.16),
+                              text: "")],
+            at: 5, canvasSize: CGSize(width: 200, height: 200)),
+            "空文本 → 剔除后无活跃元素 → nil")
+    }
 }
