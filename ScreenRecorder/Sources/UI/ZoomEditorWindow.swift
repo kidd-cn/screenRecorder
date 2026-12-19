@@ -606,58 +606,132 @@ final class ZoomEditorModel: ObservableObject {
 
     // MARK: 音频波形（剪映对齐·批次 2：看波形找停顿点下刀）
 
-    /// 波形桶（0.02s/桶采样真源在 OfflineZoomRenderer.sampleWaveform；空 = 无音轨/解码失败）。
-    @Published private(set) var waveform: [OfflineZoomRenderer.WaveformBucket] = []
+    /// 波形桶（0.02s/桶采样真源在 OfflineZoomRenderer.sampleWaveform；键 nil = 主源，
+    /// 其余 = 池源 id；缺失键 = 生成中/无音轨）。多源（2026-12-19）：按来源分格——
+    /// 此前池源片段直查主源桶数组，波形画的是主源文件对应区间的振幅（错数据）。
+    @Published private(set) var waveforms: [String?: [OfflineZoomRenderer.WaveformBucket]] = [:]
     /// 波形进程级缓存（同片重开编辑器零解码；主线程读写——loadWaveform hop 回主线程入库）。
     nonisolated(unsafe) private static var waveformCache: [URL: [OfflineZoomRenderer.WaveformBucket]] = [:]
-    /// 波形加载去重（同实例重复 .task 防御）。
-    private var waveformLoaded = false
+    /// 已请求解码的来源键（幂等闸；文档新增来源时增量补载）。
+    private var waveformRequested: Set<String?> = []
 
     // MARK: 轨道缩略图（剪映对齐·批次 3：filmstrip 随缩放重排）
 
-    /// 抽帧产物（槽位网格锚定源时间；nil = 生成中/无视频轨）。
-    @Published private(set) var filmstrip: OfflineZoomRenderer.Filmstrip?
+    /// 抽帧产物（槽位网格锚定**各来源**源时间；键 nil = 主源，其余 = 池源 id；缺失键 =
+    /// 生成中/无视频轨）。多源（2026-12-19）：按来源分格——此前单一主源网格 + 全局槽位
+    /// 扫描，池源片段的槽位全被主源 clip 认领 → 时间线池片段缩略图空白（真机实锤）。
+    @Published private(set) var filmstrips: [String?: OfflineZoomRenderer.Filmstrip] = [:]
     /// 进程级缓存（同波形）。
     nonisolated(unsafe) private static var filmstripCache: [URL: OfflineZoomRenderer.Filmstrip] = [:]
-    private var filmstripLoaded = false
+    /// 已请求抽帧的来源键（幂等闸；文档新增来源时增量补载）。
+    private var filmstripRequested: Set<String?> = []
 
-    /// 后台抽帧（时长就绪后调用；进程缓存命中即用）。
+    /// 后台抽帧 + 解码（主源 + 全部被引用池源；进程缓存命中即用；幂等——已请求的来源
+    /// 不重抽）。文档新增来源（媒体池插入等）后再次调用即增量补载。
     func loadFilmstrip() {
-        guard !filmstripLoaded else { return }
-        filmstripLoaded = true
-        let url = item.url
-        if let cached = Self.filmstripCache[url] {
-            filmstrip = cached
-            return
-        }
-        let interval = OfflineZoomRenderer.filmstripInterval(forDuration: sourceDuration)
-        let maxSize = CGSize(width: 128, height: 72) // 显示 64×36 槽位的 2x 余量
-        Task.detached(priority: .utility) { [weak self] in
-            let strip = await OfflineZoomRenderer.sampleFilmstrip(
-                sourceURL: url, interval: interval, maxSize: maxSize)
-            await MainActor.run {
-                if let strip {
-                    Self.filmstripCache[url] = strip
-                    self?.filmstrip = strip
-                }
-            }
-        }
+        loadMediaStrips()
     }
 
-    /// 后台加载波形（解码不占主线程；完成回主线程入库+发布；进程缓存命中即用）。
+    /// 后台加载波形（同上，按来源分格）。
     func loadWaveform() {
-        guard !waveformLoaded else { return }
-        waveformLoaded = true
-        let url = item.url
-        if let cached = Self.waveformCache[url] {
-            waveform = cached
-            return
-        }
-        Task.detached(priority: .utility) { [weak self] in
-            let buckets = await OfflineZoomRenderer.sampleWaveform(sourceURL: url)
-            await MainActor.run {
-                Self.waveformCache[url] = buckets
-                self?.waveform = buckets
+        loadMediaStrips()
+    }
+
+    /// filmstrip + 波形统一按来源补载（两消费端同一真源集合：主源 + 被引用池源）。
+    private func loadMediaStrips() {
+        var keys: Set<String?> = [nil]
+        for clip in clips where clip.sourceID != nil { keys.insert(clip.sourceID) }
+        let pendingFilmstrips = keys.subtracting(filmstripRequested)
+        let pendingWaveforms = keys.subtracting(waveformRequested)
+        guard !pendingFilmstrips.isEmpty || !pendingWaveforms.isEmpty else { return }
+        let maxSize = CGSize(width: 128, height: 72) // 显示 64×36 槽位的 2x 余量
+        for key in keys {
+            if key == nil {
+                // 主源：本 app 录制产物，直取无需安全域。
+                let url = item.url
+                if pendingFilmstrips.contains(key) {
+                    filmstripRequested.insert(key) // 成功路径才标记；失败留待下次补载
+                    if let cached = Self.filmstripCache[url] {
+                        filmstrips[key] = cached
+                    } else {
+                        Task.detached(priority: .utility) { [weak self] in
+                            let strip = await OfflineZoomRenderer.sampleFilmstrip(
+                                sourceURL: url, maxSize: maxSize)
+                            await MainActor.run {
+                                if let strip {
+                                    Self.filmstripCache[url] = strip
+                                    self?.filmstrips[nil] = strip
+                                }
+                            }
+                        }
+                    }
+                }
+                if pendingWaveforms.contains(key) {
+                    waveformRequested.insert(key)
+                    if let cached = Self.waveformCache[url] {
+                        waveforms[key] = cached
+                    } else {
+                        Task.detached(priority: .utility) { [weak self] in
+                            let buckets = await OfflineZoomRenderer.sampleWaveform(sourceURL: url)
+                            await MainActor.run {
+                                Self.waveformCache[url] = buckets
+                                self?.waveforms[nil] = buckets
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            // 池源：书签解析 + 安全域访问（start/stop 严格配对——cache 命中立即停，
+            // 后台任务完成时停）。filmstrip/waveform 两支**完全独立**：各自解析、各自
+            // 标记（成功才标记，失败留待下次文档变化重试），互不阻塞（此前 formUnion
+            // 先标记 + 分支间 continue 耦合，首次解析失败即永久毒化请求集——2026-12-19）。
+            if pendingFilmstrips.contains(key) {
+                let access: (resolution: OfflineZoomRenderer.EditSourceResolution,
+                             stop: () -> Void)?
+                if let provider = previewSourceResolutionProviderForTesting { access = provider() }
+                else { access = resolveSourceURLs() }
+                if let access, let url = access.resolution.url(for: key) {
+                    filmstripRequested.insert(key)
+                    if let cached = Self.filmstripCache[url] {
+                        filmstrips[key] = cached
+                        access.stop()
+                    } else {
+                        Task.detached(priority: .utility) { [weak self] in
+                            let strip = await OfflineZoomRenderer.sampleFilmstrip(
+                                sourceURL: url, maxSize: maxSize)
+                            await MainActor.run {
+                                if let strip {
+                                    Self.filmstripCache[url] = strip
+                                    self?.filmstrips[key] = strip
+                                }
+                            }
+                            access.stop()
+                        }
+                    }
+                }
+            }
+            if pendingWaveforms.contains(key) {
+                let access: (resolution: OfflineZoomRenderer.EditSourceResolution,
+                             stop: () -> Void)?
+                if let provider = previewSourceResolutionProviderForTesting { access = provider() }
+                else { access = resolveSourceURLs() }
+                if let access, let url = access.resolution.url(for: key) {
+                    waveformRequested.insert(key)
+                    if let cached = Self.waveformCache[url] {
+                        waveforms[key] = cached
+                        access.stop()
+                    } else {
+                        Task.detached(priority: .utility) { [weak self] in
+                            let buckets = await OfflineZoomRenderer.sampleWaveform(sourceURL: url)
+                            await MainActor.run {
+                                Self.waveformCache[url] = buckets
+                                self?.waveforms[key] = buckets
+                            }
+                            access.stop()
+                        }
+                    }
+                }
             }
         }
     }
@@ -3073,6 +3147,10 @@ final class ZoomEditorModel: ObservableObject {
     /// 可能残留的合成（池被清空等降级场景）后直接返回——既有路径零副作用。
     /// 活动会话内降级单源 → 继续重建（round 2：合成路径不回退，照常 replaceCurrentItem）。
     private func schedulePreviewRebuild(immediate: Bool = false, force: Bool = false) {
+        // 文档变化 → 来源集合可能变化（媒体池插入等）：增量补载新来源的缩略图/波形
+        //（幂等，已请求的来源跳过）。放在 guard 之前——单源文档同样可能补载。
+        loadFilmstrip()
+        loadWaveform()
         guard usesCompositionPlayback else {
             // Phase B-2 顺手项：`previewPreparation != .ready` 也纳入清理条件——多源首次
             // 构建失败（无播放器/无任务/无访问）后降级单源时，仅靠旧条件会跳过清理，
@@ -4156,7 +4234,7 @@ struct ZoomEditorView: View {
     }
 
     private var representativeThumbnail: NSImage? {
-        guard let strip = model.filmstrip,
+        guard let strip = model.filmstrips[nil],
               let first = strip.images.min(by: { $0.key < $1.key })?.value else { return nil }
         return NSImage(cgImage: first, size: NSSize(width: first.width, height: first.height))
     }

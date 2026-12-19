@@ -664,47 +664,41 @@ final class ZoomTimelineCanvas: NSView {
             }
         }
 
-        // 轨道缩略图 filmstrip（剪映对齐·批次 3+4a）：槽位网格锚定**源时间**，成品轴
-        // 定位经 outputTime 映射（波纹删除后缩略图随接缝重排——被删源区间的槽位无映射
-        // 即跳过）；槽宽按所在 clip 速度折算。未就绪/无视频轨 → 空过。
-        // 倒放段（Task 16）：槽位源区间 [s, s+interval) 在成品轴上镜像到
-        // [outputTime(s+interval), outputTime(s)]——图片必须画在**左端 = 槽位源区间
-        // 尾部**（块最左显示该片段最后的源帧），否则整段会右移一格并留半槽空缺。
-        if let strip = model.filmstrip, scale > 0 {
-            let lastSlot = Int(model.sourceDuration / strip.interval)
-            if lastSlot >= 0 {
-                let viewLeft = offset
-                let viewRight = offset + Double(bounds.width) / max(scale, 0.001)
-                for slot in 0...max(lastSlot, 0) {
-                    let sourceTime = TimeInterval(slot) * strip.interval
-                    guard let outputTime = model.clipsDocument.outputTime(forSourceTime: sourceTime),
-                          outputTime >= viewLeft - strip.interval,
-                          outputTime <= viewRight + strip.interval else { continue } // 被删/可视外槽位
+        // 轨道缩略图 filmstrip（剪映对齐·批次 3+4a；多源版 2026-12-19）：**逐片段**用
+        // 其来源的帧网格——槽位取该来源网格上 [sourceStart, sourceEnd) 的格子，落位经
+        // `mappedOutputRanges`（复用 Q4 钉测面：倒放镜像 / 剪除无映射自然跳过）。此前
+        // 全局主源槽位扫描 + `outputTime(forSourceTime:)` 首匹配在池源片段上失配——池
+        // 片段源区间与主源重叠时槽位全被主源认领，池片段缩略图空白（真机实锤）。
+        // 未就绪/无视频轨来源 → 空过。定格段（源区间退化）无槽位，由下方叠帧覆盖。
+        if scale > 0 {
+            let viewLeft = offset
+            let viewRight = offset + Double(bounds.width) / max(scale, 0.001)
+            for clip in model.clipsDocument.clips {
+                guard let strip = model.filmstrips[clip.sourceID] else { continue }
+                let interval = strip.interval
+                let firstSlot = max(Int(ceil(clip.sourceStart / interval - 1e-9)), 0)
+                var slot = firstSlot
+                while true {
+                    let sourceTime = TimeInterval(slot) * interval
+                    slot += 1
+                    guard sourceTime < clip.sourceEnd - 1e-9 else { break }
                     guard let image = strip.images[sourceTime] else { continue }
-                    let clip = model.clipsDocument.sourceOwner(sourceTime)
-                    let speed = clip?.speed ?? 1
-                    let x: CGFloat
-                    let slotWidth: CGFloat
-                    if let clip, clip.reversed {
-                        // 槽位尾在源区间的落点 = 成品轴上的左缘（镜像；末端用 ε 钳进区间
-                        // 以复用同一个 outputTime 映射，不另起一套坐标换算）。
-                        let slotTail = min(sourceTime + strip.interval, clip.sourceEnd - 1e-6)
-                        let mirroredLeft = model.clipsDocument.outputTime(forSourceTime: slotTail)
-                            ?? outputTime
-                        let leftTime = min(outputTime, mirroredLeft)
-                        let rightTime = max(outputTime, mirroredLeft)
-                        x = ZoomTimelineGeometry.timeToX(leftTime, pxPerSec: scale, offset: offset)
-                        slotWidth = max(CGFloat(rightTime - leftTime) * scale, 2)
-                    } else {
-                        x = ZoomTimelineGeometry.timeToX(outputTime, pxPerSec: scale, offset: offset)
-                        slotWidth = max(CGFloat(strip.interval / speed) * scale, 2)
+                    // 槽位源区间 → 成品铺排（倒放段镜像；被删源区间无映射 → 空区间跳过）
+                    let slotTail = min(sourceTime + interval, clip.sourceEnd)
+                    for range in model.clipsDocument.mappedOutputRanges(
+                        start: sourceTime, end: slotTail) {
+                        if range.end < viewLeft - interval || range.start > viewRight + interval {
+                            continue // 可视外
+                        }
+                        let x = ZoomTimelineGeometry.timeToX(
+                            range.start, pxPerSec: scale, offset: offset)
+                        let slotWidth = max(CGFloat(range.end - range.start) * scale, 2)
+                        // 帧绘制 = **aspect-fill 满铺**（2026-12-05 用户新裁定「缩略图铺满
+                        // 整个格子」）：等比放大恰好覆盖槽位矩形、双轴居中，溢出由绘制
+                        // 薄壳 clip 裁掉。
+                        drawAspectFill(image, in: CGRect(
+                            x: x, y: band.minY, width: slotWidth, height: band.height))
                     }
-                    // 帧绘制 = **aspect-fill 满铺**（2026-12-05 用户新裁定「缩略图铺满
-                    // 整个格子」，取代此前 letterbox 留空裁定）：`drawAspectFill` 经
-                    // `aspectScaledRect(.fill)` 等比放大恰好覆盖槽位矩形、双轴居中，
-                    // 溢出部分由绘制薄壳 clip 裁掉——不再有上下留空。
-                    drawAspectFill(image, in: CGRect(
-                        x: x, y: band.minY, width: slotWidth, height: band.height))
                 }
             }
         }
@@ -774,12 +768,13 @@ final class ZoomTimelineCanvas: NSView {
         // 波形数据未就绪/无音轨 → 空过（条带保持背景）。
         // 定格段音频静音（Task 16；倒放段 E 批 Task 6 起反转出声、按镜像源时间正常映射波形桶）。
         let mutedWindows = model.clipsDocument.mutedOutputWindows()
-        let waveform = model.waveform
-        if !waveform.isEmpty, scale > 0 {
+        let waveforms = model.waveforms
+        if !waveforms.isEmpty, scale > 0 {
             let bucketSeconds = 0.02
             let laneCenter = ZoomTimelineGeometry.audioLaneHeight / 2
             let laneHalf = ZoomTimelineGeometry.audioLaneHeight / 2 - 2
             NSColor.systemTeal.withAlphaComponent(0.55).setFill()
+            let placements = EditDocument.compositionPlacements(model.clipsDocument)
             let columns = Int(bounds.width)
             for column in 0..<max(columns, 0) {
                 // 成品时间 → 源时间（波纹删除后列与源桶的对应经映射；裁掉列跳过）
@@ -788,16 +783,30 @@ final class ZoomTimelineCanvas: NSView {
                 if mutedWindows.contains(where: { outputT0 >= $0.start && outputT0 < $0.end }) {
                     continue // 定格段不画波形桶（音频静音）
                 }
-                guard let sourceT0 = model.clipsDocument.sourceTime(forOutputTime: outputT0),
-                      let sourceT1 = model.clipsDocument.sourceTime(forOutputTime: min(outputT1, model.outputDuration)) else { continue }
+                // 成品列 → 所属片段 → 该片段**来源**的波形桶（相对源起索引）。此前全局
+                // 主源桶数组直查：池片段列画的是主源文件同区间振幅（错数据，2026-12-19）。
+                guard let placement = placements.first(where: {
+                        outputT0 >= $0.outputStart
+                            && outputT0 < $0.outputStart + $0.outputDuration }),
+                      let buckets = waveforms[placement.sourceID], !buckets.isEmpty else { continue }
+                // 源时间 = 输出起点偏移 × 速度；倒放段镜像（与 sourceTime(forOutputTime:)
+                // 同公式）。区间按片段源起点归零后交给桶索引（各来源桶自 0 起铺）。
+                let in0 = (outputT0 - placement.outputStart) * placement.speed
+                let in1 = (min(outputT1, placement.outputStart + placement.outputDuration)
+                           - placement.outputStart) * placement.speed
+                let sourceT0 = placement.isReversed
+                    ? placement.sourceEnd - in0 : placement.sourceStart + in0
+                let sourceT1 = placement.isReversed
+                    ? placement.sourceEnd - in1 : placement.sourceStart + in1
                 guard let bucketRange = ZoomTimelineGeometry.clampedBucketRange(
-                    sourceStart: sourceT0, sourceEnd: sourceT1,
-                    bucketSeconds: bucketSeconds, count: waveform.count) else { continue }
+                    sourceStart: sourceT0 - placement.sourceStart,
+                    sourceEnd: sourceT1 - placement.sourceStart,
+                    bucketSeconds: bucketSeconds, count: buckets.count) else { continue }
                 var minimum = Float(1)
                 var maximum = Float(-1)
                 for index in bucketRange {
-                    minimum = min(minimum, waveform[index].minimum)
-                    maximum = max(maximum, waveform[index].maximum)
+                    minimum = min(minimum, buckets[index].minimum)
+                    maximum = max(maximum, buckets[index].maximum)
                 }
                 guard maximum > minimum else { continue }
                 let x = CGFloat(column)
@@ -989,7 +998,7 @@ final class ZoomTimelineCanvas: NSView {
             NSBezierPath(rect: rect).addClip()
 
             if clip.frozenDuration != nil {
-                if let strip = model.filmstrip,
+                if let strip = model.filmstrips[clip.sourceID],
                    let image = nearestFilmstripImage(to: clip.sourceStart, strip: strip) {
                     drawAspectFill(image, in: rect)
                 }

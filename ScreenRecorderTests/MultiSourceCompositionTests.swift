@@ -292,6 +292,51 @@ final class MultiSourceCompositionTests: XCTestCase {
         model.prepareForClose()
     }
 
+    /// 条带层多源补载回归（2026-12-19 用户报告）：媒体池插入末尾的片段在时间线上
+    /// 缩略图空白——filmstrip/waveform 此前只抽主源，池源片段的槽位被主源 clip 认领。
+    /// 断言：主源（nil 键）与被引用池源各自的帧网格/波形桶都就位。
+    @MainActor
+    func testFilmstripAndWaveformLoadForAllReferencedSources() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makeMovieWithAudio(at: mainURL, seconds: 2)
+        try await makeMovieWithAudio(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-b": poolURL]), {})
+        }
+        model.loadFilmstrip()
+        model.loadWaveform()
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if model.filmstrips[nil] != nil, model.filmstrips["pool-b"] != nil,
+               !(model.waveforms[nil] ?? []).isEmpty,
+               !(model.waveforms["pool-b"] ?? []).isEmpty { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNotNil(model.filmstrips[nil], "主源帧网格就位")
+        XCTAssertNotNil(model.filmstrips["pool-b"],
+                        "池源帧网格就位（此前缺失 → 时间线池片段缩略图空白）")
+        XCTAssertGreaterThan(model.waveforms[nil]?.count ?? 0, 0, "主源波形就位")
+        XCTAssertGreaterThan(model.waveforms["pool-b"]?.count ?? 0, 0,
+                             "池源波形就位（此前错用主源同区间振幅）")
+        model.prepareForClose()
+    }
+
     /// 倒放 placement 音轨出声（E 批 Task 6）：倒放窗输出区间存在音轨 insert（此前空区间
     /// 占位），覆盖时长 == 窗时长 ±0.05；定格窗仍空区间占位（静音窗语义收窄为仅定格）。
     func testCompositionReversedPlacementHasAudioTrack() async throws {

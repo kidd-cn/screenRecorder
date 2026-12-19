@@ -232,7 +232,7 @@ final class FilmstripTests: XCTestCase {
         try await EditorMovieFixture.makeMovie(at: url)
 
         let filmstrip = await OfflineZoomRenderer.sampleFilmstrip(
-            sourceURL: url, interval: 0.5, maxSize: CGSize(width: 128, height: 72))
+            sourceURL: url, maxSize: CGSize(width: 128, height: 72))
         let strip = try XCTUnwrap(filmstrip, "有视频轨夹具应出缩略图")
         XCTAssertGreaterThanOrEqual(strip.images.count, 2, "1s @0.5s → ≥2 张（0 / 0.5）")
         for (time, image) in strip.images {
@@ -245,7 +245,7 @@ final class FilmstripTests: XCTestCase {
         let audioURL = directory.appendingPathComponent("响静夹具.mp4")
         try await WaveformTests().makeLoudSilentFixture(at: audioURL)
         let audioStrip = await OfflineZoomRenderer.sampleFilmstrip(
-            sourceURL: audioURL, interval: 0.5, maxSize: CGSize(width: 128, height: 72))
+            sourceURL: audioURL, maxSize: CGSize(width: 128, height: 72))
         XCTAssertNil(audioStrip, "无视频轨 → nil")
     }
 }

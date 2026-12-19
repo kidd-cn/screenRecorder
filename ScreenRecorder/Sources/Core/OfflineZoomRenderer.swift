@@ -176,16 +176,19 @@ enum OfflineZoomRenderer {
         return max(duration / 240, 0.5)
     }
 
-    /// 离线抽帧：[0, duration) 按 interval 网格逐时间点抽帧（±半间隔容差换速度）。
-    /// 失败/无视频轨 → nil。逐张生成（调用方后台任务驱动；渐进上屏由调用方裁夺）。
-    static func sampleFilmstrip(sourceURL: URL, interval: TimeInterval,
+    /// 离线抽帧：[0, duration) 按 `filmstripInterval(forDuration:)` 自适应网格逐时间点
+    /// 抽帧（±半间隔容差换速度）。失败/无视频轨 → nil。逐张生成（调用方后台任务驱动；
+    /// 渐进上屏由调用方裁夺）。多源（2026-12-19）：池来源各自调用（间隔按**各来源**时长
+    /// 自适应）；槽位键 = k × interval 整数乘——此前累积加法在大 k 下与乘法相差 ulp 级，
+    /// 字典键查找会 miss、槽位静默丢失。
+    static func sampleFilmstrip(sourceURL: URL,
                                 maxSize: CGSize) async -> Filmstrip? {
-        guard interval.isFinite, interval > 0 else { return nil }
         let asset = AVURLAsset(url: sourceURL)
         guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first else { return nil }
         _ = videoTrack // 抽帧经 generator（track 存在性闸）
         let durationSeconds = (try? await asset.load(.duration).seconds) ?? 0
         guard durationSeconds.isFinite, durationSeconds > 0 else { return nil }
+        let interval = filmstripInterval(forDuration: durationSeconds)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = maxSize
@@ -193,12 +196,12 @@ enum OfflineZoomRenderer {
         generator.requestedTimeToleranceBefore = tolerance
         generator.requestedTimeToleranceAfter = tolerance
         var images: [TimeInterval: CGImage] = [:]
-        var time: TimeInterval = 0
-        while time < durationSeconds {
+        let slotCount = Int((durationSeconds / interval).rounded(.up))
+        for slot in 0..<max(slotCount, 0) {
+            let time = TimeInterval(slot) * interval
             if let result = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)) {
                 images[time] = result.image
             }
-            time += interval
         }
         return images.isEmpty ? nil : Filmstrip(interval: interval, images: images)
     }
