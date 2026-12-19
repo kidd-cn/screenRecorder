@@ -211,6 +211,41 @@ final class OverlayModelTests: XCTestCase {
         XCTAssertEqual(model.overlays, [])
     }
 
+    // MARK: - 时间线叠层车道（C-1 Task 5：选择/删除/拖拽提交模型面）
+
+    /// 车道点击流（模型层，镜像画布 mouseDown/⌫ 的模型侧效果）：selectedOverlayID 置位
+    /// → removeOverlay → overlays 空且选择清。
+    func testSelectOverlayViaHitThenDelete() throws {
+        let (_, _, model) = try makeLoadedModel()
+        let overlay = EditOverlay(id: "lane", start: 1, end: 3, rect: Self.box)
+        model.addOverlayForTesting(overlay)
+        model.selectedOverlayID = "lane" // mouseDown overlayHit 命中
+        XCTAssertEqual(model.selectedOverlayID, "lane")
+        model.removeOverlay(id: "lane") // ⌫ / 后续删除入口
+        XCTAssertEqual(model.overlays, [], "删除后 overlays 空")
+        XCTAssertNil(model.selectedOverlayID, "指向被删元素的选中态清除")
+    }
+
+    /// 拖拽提交等长性（画布 mouseUp → setOverlayTimeRange）：等长新窗经闸后跨度不变
+    ///（整块拖动语义）；越界端点经 validate 钳制不炸。
+    func testOverlayDragCommitPreservesLength() throws {
+        let overlay = EditOverlay(id: "drag", start: 2, end: 5, rect: Self.box)
+        let (_, _, model) = try makeLoadedModel(overlay: overlay)
+
+        // 等长平移 [2,5) → [6,9)：跨度 3 不变
+        model.setOverlayTimeRange(id: "drag", start: 6, end: 9)
+        XCTAssertEqual(model.overlays.count, 1)
+        XCTAssertEqual(model.overlays[0].start, 6, accuracy: 1e-9)
+        XCTAssertEqual(model.overlays[0].end, 9, accuracy: 1e-9)
+        XCTAssertEqual(model.overlays[0].end - model.overlays[0].start, 3, accuracy: 1e-9,
+                       "等长新窗：跨度不变（整块拖动）")
+
+        // 越界拖拽：end 越界钳到输出时长 20（validate 兜底，不炸）
+        model.setOverlayTimeRange(id: "drag", start: 18, end: 25)
+        XCTAssertEqual(model.overlays[0].start, 18, accuracy: 1e-9)
+        XCTAssertEqual(model.overlays[0].end, 20, accuracy: 1e-9, "越界端点经 validate 钳制")
+    }
+
     // MARK: - PreviewOverlayView 内容矩形映射（C-1 Task 3）
 
     /// 方形视频（100×100）入 2:1 视图（200×100）→ aspectFit 等比 1× 居中：上下铺满、

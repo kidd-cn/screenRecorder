@@ -526,3 +526,6 @@
 "流畅" = "Smooth";
 "画质" = "Quality";
 "画质：流畅降低预览解码分辨率以减负；原画不设限" = "Quality: Smooth caps preview decode resolution to reduce load; Full Quality is uncapped";
+
+/* Overlay lane (C-1 Task 5) */
+"标注框" = "Box";

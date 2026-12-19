@@ -36,9 +36,11 @@ final class ZoomTimelineGeometryTests: XCTestCase {
             ranges: [(index: 0, start: 1, end: 3), (index: 1, start: 5, end: 6)],
             scale: 10,
             height: 64)
+        // 叠层车道挪移（C-1 Task 5 有意行为变更）：块带从画布 [4, 60] 下移进视频带
+        // [16, 28]（上缘让出叠层车道 16pt）→ 块 y = 16+4、高 = 12−8 = 4。
         XCTAssertEqual(blocks, [
-            ZoomTimelineGeometry.Block(index: 0, rect: CGRect(x: 10, y: 4, width: 20, height: 56)),
-            ZoomTimelineGeometry.Block(index: 1, rect: CGRect(x: 50, y: 4, width: 10, height: 56))
+            ZoomTimelineGeometry.Block(index: 0, rect: CGRect(x: 10, y: 20, width: 20, height: 4)),
+            ZoomTimelineGeometry.Block(index: 1, rect: CGRect(x: 50, y: 20, width: 10, height: 4))
         ])
     }
 
@@ -58,40 +60,45 @@ final class ZoomTimelineGeometryTests: XCTestCase {
     func testHitBackgroundOutsideAllBlocks() {
         let blocks = ZoomTimelineGeometry.blocks(
             ranges: [(index: 0, start: 1, end: 3)], scale: 10, height: 64)
-        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 5, y: 30), in: blocks), .background)
-        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 100, y: 30), in: blocks), .background)
-        // 纵向越界（块带外）也算背景——段块只占 [4, 60]。
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 5, y: 22), in: blocks), .background)
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 100, y: 22), in: blocks), .background)
+        // 纵向越界（块带外）也算背景——叠层车道挪移后段块只占 [20, 24]。
         XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 20, y: 1), in: blocks), .background)
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 20, y: 30), in: blocks), .background,
+                       "块带上方（让位给叠层车道区域）→ 背景")
     }
 
     func testHitSplitsBlockIntoLeadingBodyTrailing() {
         // 块 x ∈ [10, 30)：把手各 8pt → 前把手 x ≤ 18、后把手 x ≥ 22、段体 18 < x < 22。
+        // 叠层车道挪移（C-1 Task 5 有意行为变更）：块带下移 → 探针 y 从 30 改 22（块带 [20, 24]）。
         let blocks = ZoomTimelineGeometry.blocks(
             ranges: [(index: 0, start: 1, end: 3)], scale: 10, height: 64)
-        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 12, y: 30), in: blocks), .leadingHandle(index: 0))
-        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 20, y: 30), in: blocks), .segment(index: 0))
-        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 28, y: 30), in: blocks), .trailingHandle(index: 0))
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 12, y: 22), in: blocks), .leadingHandle(index: 0))
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 20, y: 22), in: blocks), .segment(index: 0))
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 28, y: 22), in: blocks), .trailingHandle(index: 0))
     }
 
     func testNarrowBlockPrefersLeadingHandle() {
         // 最小宽 2pt 的窄段：两端把手重叠，入点把手优先（与视觉自左向右一致）。
+        // 叠层车道挪移（C-1 Task 5 有意行为变更）：探针 y 从 30 改 22。
         let blocks = ZoomTimelineGeometry.blocks(
             ranges: [(index: 0, start: 1, end: 1)], scale: 10, height: 64)
         XCTAssertEqual(
-            ZoomTimelineGeometry.hit(at: CGPoint(x: 10.5, y: 30), in: blocks),
+            ZoomTimelineGeometry.hit(at: CGPoint(x: 10.5, y: 22), in: blocks),
             .leadingHandle(index: 0))
     }
 
     func testHitReturnsOwnIndexForEachBlock() {
         // 块 0 x∈[0,20)、块 1 x∈[40,60)；各取把手区内一点（minX+3 < 把手宽 8）。
+        // 叠层车道挪移（C-1 Task 5 有意行为变更）：探针 y 从 30 改 22。
         let blocks = ZoomTimelineGeometry.blocks(
             ranges: [(index: 0, start: 0, end: 2), (index: 1, start: 4, end: 6)],
             scale: 10, height: 64)
-        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 3, y: 30), in: blocks), .leadingHandle(index: 0))
-        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 43, y: 30), in: blocks), .leadingHandle(index: 1))
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 3, y: 22), in: blocks), .leadingHandle(index: 0))
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 43, y: 22), in: blocks), .leadingHandle(index: 1))
         // 段体区（两端把手之间）同样按块归属。
-        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 10, y: 30), in: blocks), .segment(index: 0))
-        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 50, y: 30), in: blocks), .segment(index: 1))
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 10, y: 22), in: blocks), .segment(index: 0))
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 50, y: 22), in: blocks), .segment(index: 1))
     }
 
     func testPlayheadXClampsToStripBounds() {
@@ -227,9 +234,10 @@ final class ZoomTimelineGeometryTests: XCTestCase {
         // 与映射真源逐点一致
         XCTAssertEqual(document.outputTime(forSourceTime: 2.0) ?? -1, ranges[1].start, accuracy: 1e-9)
         XCTAssertEqual(document.outputTime(forSourceTime: 1.0) ?? -1, ranges[1].end, accuracy: 1e-9)
-        // 像素：镜像块画在成品轴 [20,30)（源坐标 [10,20) 会画错位——变异还原正向公式即红）
+        // 像素：镜像块画在成品轴 [20,30)（源坐标 [10,20) 会画错位——变异还原正向公式即红）。
+        // 叠层车道挪移（C-1 Task 5 有意行为变更）：块带下移 → 块 y/高 4/56 → 20/4。
         let blocks = ZoomTimelineGeometry.blocks(ranges: ranges, scale: 10, height: 64)
-        XCTAssertEqual(blocks[1].rect, CGRect(x: 20, y: 4, width: 10, height: 56))
+        XCTAssertEqual(blocks[1].rect, CGRect(x: 20, y: 20, width: 10, height: 4))
     }
 
     /// Task 3（快赢批 E）：定格窗内铺缩放块（与画面实际缩放形态一致）。定格窗画面恒为
@@ -300,6 +308,72 @@ final class ZoomTimelineGeometryTests: XCTestCase {
         XCTAssertEqual(ZoomTimelineGeometry.timecode(-1), "—")
         XCTAssertEqual(ZoomTimelineGeometry.timecode(.nan), "—")
         XCTAssertEqual(ZoomTimelineGeometry.timecode(1, fps: 0), "—")
+    }
+
+    // MARK: - 覆盖轨叠层车道（C-1 Task 5：车道贴 ruler 下缘，视频带让出上缘 16pt）
+
+    /// 车道矩形（y 向上）：minY = height − rulerHeight − overlayLaneHeight，紧贴 ruler
+    /// 下缘；与挪移后的视频带恰共缘（纵向不相交），两者并集 == 旧视频带 ∪ 车道。
+    func testOverlayLaneRectSitsUnderRuler() {
+        let lane = ZoomTimelineGeometry.overlayLaneRect(height: 100, width: 320)
+        XCTAssertEqual(lane, CGRect(x: 0, y: 64, width: 320, height: 16),
+                       "100 − 20 − 16 = 64：车道紧贴 ruler 下缘")
+        let band = ZoomTimelineGeometry.videoBandRect(height: 100, width: 320)
+        XCTAssertEqual(band.maxY, lane.minY, accuracy: 1e-9,
+                       "车道与视频带恰共缘（带上缘让位给车道）")
+        XCTAssertLessThanOrEqual(band.maxY, lane.minY, "纵向不相交")
+        // 并集 == 旧视频带 ∪ 车道：旧带 [16, 80]（车道让位前占其上缘）→ 并集仍 [16, 80]
+        XCTAssertEqual(lane.union(band), CGRect(x: 0, y: 16, width: 320, height: 64),
+                       "并集 == 旧视频带 ∪ 车道")
+    }
+
+    /// 视频带几何有意行为变更（叠层车道挪移）：top 相比旧值（height − rulerHeight）
+    /// 下移 16pt（= overlayLaneHeight），bottom 仍 audioLaneHeight。
+    func testVideoBandRectShrinksByLane() {
+        let band = ZoomTimelineGeometry.videoBandRect(height: 100, width: 320)
+        XCTAssertEqual(band.maxY, 100 - ZoomTimelineGeometry.rulerHeight
+            - ZoomTimelineGeometry.overlayLaneHeight, accuracy: 1e-9,
+                       "band.top 相比旧值（height − rulerHeight）下移 overlayLaneHeight")
+        XCTAssertEqual(band.minY, ZoomTimelineGeometry.audioLaneHeight, accuracy: 1e-9,
+                       "bottom 仍 audioLaneHeight")
+    }
+
+    /// 车道命中（纯函数）：x→时间→落窗元素 [start, end) 半开；块外 nil。
+    func testOverlayHitInsideAndOutside() {
+        let lane = ZoomTimelineGeometry.overlayLaneRect(height: 100, width: 320)
+        let overlays: [(id: String, start: TimeInterval, end: TimeInterval)] = [("a", 1, 2)]
+        // pxPerSec 100、offset 0 → 块 x ∈ [100, 200)
+        XCTAssertEqual(
+            ZoomTimelineGeometry.overlayHit(
+                x: 150, laneRect: lane, overlays: overlays, pxPerSec: 100, offset: 0),
+            "a", "块内 x → id")
+        XCTAssertNil(
+            ZoomTimelineGeometry.overlayHit(
+                x: 50, laneRect: lane, overlays: overlays, pxPerSec: 100, offset: 0),
+            "块左外 → nil")
+        XCTAssertNil(
+            ZoomTimelineGeometry.overlayHit(
+                x: 250, laneRect: lane, overlays: overlays, pxPerSec: 100, offset: 0),
+            "块右外 → nil")
+        XCTAssertNil(
+            ZoomTimelineGeometry.overlayHit(
+                x: 200, laneRect: lane, overlays: overlays, pxPerSec: 100, offset: 0),
+            "半开 [start, end)：t == end 不算块内")
+    }
+
+    /// 时间重叠的元素：命中取**数组后者**（= 车道块 z 顶，与数组序绘制一致）。
+    func testOverlayHitOverlappingTakesLaterArrayIndex() {
+        let lane = ZoomTimelineGeometry.overlayLaneRect(height: 100, width: 320)
+        let overlays: [(id: String, start: TimeInterval, end: TimeInterval)] = [
+            ("early", 1, 3), ("late", 2, 4)]
+        XCTAssertEqual(
+            ZoomTimelineGeometry.overlayHit(
+                x: 250, laneRect: lane, overlays: overlays, pxPerSec: 100, offset: 0),
+            "late", "重叠区取数组后者（z 顶）")
+        XCTAssertEqual(
+            ZoomTimelineGeometry.overlayHit(
+                x: 150, laneRect: lane, overlays: overlays, pxPerSec: 100, offset: 0),
+            "early", "仅先者覆盖区取先者")
     }
 }
 

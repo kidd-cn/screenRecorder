@@ -137,17 +137,22 @@ enum ZoomTimelineGeometry {
     }
 
     /// 段块矩形（画布坐标）：x = timeToX(start)（含平移），宽 = max((end − start) × scale,
-    /// 2)，纵向 [verticalInset, height − verticalInset]。
+    /// 2)，纵向 = 视频带内缩 verticalInset。**有意行为变更（C-1 Task 5 叠层车道挪移）**：
+    /// 块带从画布 [verticalInset, height − verticalInset] 下移进视频带
+    /// [audioLaneHeight, height − rulerHeight − 16]——叠层车道占走原带上缘 16pt，
+    /// 命中区与绘制区同步下移（Review Focus 5）。
     static func blocks(ranges: [(index: Int, start: TimeInterval, end: TimeInterval)],
                        scale: CGFloat, height: CGFloat,
                        offset: TimeInterval = 0) -> [Block] {
-        let blockHeight = max(height - 2 * verticalInset, 1)
+        let band = videoBandRect(height: height, width: 0)
+        let blockHeight = max(band.height - 2 * verticalInset, 1)
         return ranges.map { range in
             let x = max(timeToX(range.start, pxPerSec: scale, offset: offset), 0)
             let width = max((range.end - range.start) * scale, minimumBlockWidth)
             return Block(
                 index: range.index,
-                rect: CGRect(x: x, y: verticalInset, width: width, height: blockHeight))
+                rect: CGRect(x: x, y: band.minY + verticalInset, width: width,
+                             height: blockHeight))
         }
     }
 
@@ -207,7 +212,8 @@ enum ZoomTimelineGeometry {
 
     // MARK: 剪映专业版像素复刻（01.png）车道几何：非翻转坐标（y=0 底部）
     //   [0, 16)            音频波形子行
-    //   [16, h-20)         视频缩略图带
+    //   [16, h-36)         视频缩略图带（C-1 Task 5 有意行为变更：上缘让出叠层车道 16pt）
+    //   [h-36, h-20)       覆盖轨叠层车道（新）
     //   [h-20, h]          时间刻度尺 ruler
     static let audioLaneHeight: CGFloat = 16
     static let rulerHeight: CGFloat = 20
@@ -216,6 +222,45 @@ enum ZoomTimelineGeometry {
     static func isAudioLane(y: CGFloat, height: CGFloat) -> Bool {
         guard height > 0 else { return false }
         return y < audioLaneHeight
+    }
+
+    // MARK: 覆盖轨叠层车道（C-1 Task 5）：车道贴 ruler 下缘，视频带让出上缘 16pt。
+
+    /// 叠层车道高（16pt，紧贴 ruler 下缘；视频带 top 相应下移）。
+    static let overlayLaneHeight: CGFloat = 16
+
+    /// 叠层车道矩形（纯函数，y 向上）：minY = height − rulerHeight − overlayLaneHeight；
+    /// 可用高度不足（h < ruler + lane）时收缩，退化画布不越 ruler 上界。
+    nonisolated static func overlayLaneRect(height: CGFloat, width: CGFloat) -> CGRect {
+        let laneHeight = min(overlayLaneHeight, max(height - rulerHeight, 0))
+        return CGRect(
+            x: 0, y: max(height - rulerHeight - laneHeight, 0),
+            width: width, height: laneHeight)
+    }
+
+    /// 视频带矩形（纯函数）：上缘让出叠层车道（top = lane.minY，相比旧值
+    /// `height − rulerHeight` 下移 overlayLaneHeight——有意行为变更），bottom 仍
+    /// audioLaneHeight。filmstrip/接缝线/轨道描边/波纹红罩等带内绘制区统一取此。
+    nonisolated static func videoBandRect(height: CGFloat, width: CGFloat) -> CGRect {
+        let top = overlayLaneRect(height: height, width: width).minY
+        return CGRect(
+            x: 0, y: audioLaneHeight, width: width,
+            height: max(top - audioLaneHeight, 0))
+    }
+
+    /// 叠层车道命中（纯函数，钉测与 mouseDown 共用）：x → 时间 → 落窗元素（半开
+    /// [start, end)）；重叠取**数组后者** = 车道块 z 顶（与数组序绘制一致）；无 → nil。
+    /// laneRect 只做横向边界守卫——y 域判定（点击是否落在车道内）由调用方先行。
+    nonisolated static func overlayHit(x: CGFloat, laneRect: CGRect,
+                                       overlays: [(id: String, start: TimeInterval, end: TimeInterval)],
+                                       pxPerSec: CGFloat, offset: TimeInterval) -> String? {
+        guard x >= laneRect.minX, x <= laneRect.maxX else { return nil }
+        let t = xToTime(x, pxPerSec: pxPerSec, offset: offset)
+        var hit: String?
+        for overlay in overlays where overlay.start <= t && t < overlay.end {
+            hit = overlay.id // 数组后者 = z 顶
+        }
+        return hit
     }
 
     /// 刻度尺主刻度间隔（纯函数，剪映自适应）：候选档里选使像素间距 ≥ 72pt 的最小档。
@@ -430,6 +475,10 @@ final class ZoomTimelineCanvas: NSView {
             /// 音量关键帧拖动（originalTime = 拖动起始的关键帧时间——validate 重排后
             /// 下标漂移，按时间寻址）。
             case keyframeHandle(originalTime: TimeInterval)
+            /// 叠层整块拖动（C-1 Task 5）：grabOffset = 按下处相对元素起点的偏移；
+            /// 拖拽中画预览位，松手经 `setOverlayTimeRange` 统一闸提交（validate + 钳制）。
+            case overlayMove(id: String, grabOffset: TimeInterval,
+                             originalStart: TimeInterval, originalEnd: TimeInterval)
         }
         let kind: Kind
         let startX: CGFloat
@@ -440,6 +489,8 @@ final class ZoomTimelineCanvas: NSView {
     private var dragSession: DragSession?
     /// 当前激活的磁吸点（拖拽中画黄色指示线；松手/脱吸清除）。
     private var activeSnapIndicator: TimeInterval?
+    /// 叠层拖拽预览（C-1 Task 5：未提交位移画在拖拽位；mouseUp 经模型闸提交后清除）。
+    private var overlayDragPreview: (id: String, start: TimeInterval, end: TimeInterval)?
 
     override var isOpaque: Bool { false }
 
@@ -557,6 +608,8 @@ final class ZoomTimelineCanvas: NSView {
 
         let rulerTop = bounds.height - ZoomTimelineGeometry.rulerHeight // ruler 底缘（y 向上）
         let laneCenter = ZoomTimelineGeometry.audioLaneHeight / 2
+        // 视频带（C-1 Task 5：上缘让出叠层车道 16pt——带内绘制区统一取此矩形）
+        let band = ZoomTimelineGeometry.videoBandRect(height: bounds.height, width: bounds.width)
 
         // ── 时间刻度尺 + 轨道区格线（剪映 jy.png 像素复刻·Task 19b）──
         let pxPerSecRuler = scale
@@ -650,10 +703,8 @@ final class ZoomTimelineCanvas: NSView {
                     // 整个格子」，取代此前 letterbox 留空裁定）：`drawAspectFill` 经
                     // `aspectScaledRect(.fill)` 等比放大恰好覆盖槽位矩形、双轴居中，
                     // 溢出部分由绘制薄壳 clip 裁掉——不再有上下留空。
-                    let bandTop = bounds.height - ZoomTimelineGeometry.rulerHeight
-                    let bandBottom = ZoomTimelineGeometry.audioLaneHeight
                     drawAspectFill(image, in: CGRect(
-                        x: x, y: bandBottom, width: slotWidth, height: bandTop - bandBottom))
+                        x: x, y: band.minY, width: slotWidth, height: band.height))
                 }
             }
         }
@@ -679,15 +730,14 @@ final class ZoomTimelineCanvas: NSView {
                 let x = ZoomTimelineGeometry.timeToX(cursor, pxPerSec: scale, offset: offset)
                 seamPositions.append(x)
                 NSBezierPath(rect: CGRect(
-                    x: x - 0.5, y: ZoomTimelineGeometry.audioLaneHeight,
-                    width: 1, height: bounds.height - ZoomTimelineGeometry.rulerHeight
-                        - ZoomTimelineGeometry.audioLaneHeight)).fill()
+                    x: x - 0.5, y: band.minY,
+                    width: 1, height: band.height)).fill()
             }
             // 转场标记（批次 4c-2）：橙色菱形挂在带转场的接缝上（视频带上缘）。
             for (seam, _) in model.transitions {
                 guard seam >= 1, seam - 1 < seamPositions.count else { continue }
                 let x = seamPositions[seam - 1]
-                let center = CGPoint(x: x, y: bounds.height - ZoomTimelineGeometry.rulerHeight - 7)
+                let center = CGPoint(x: x, y: band.maxY - 7)
                 let size: CGFloat = 7
                 let diamond = NSBezierPath()
                 diamond.move(to: CGPoint(x: center.x, y: center.y + size / 2))
@@ -812,7 +862,7 @@ final class ZoomTimelineCanvas: NSView {
             .font: NSFont.systemFont(ofSize: 10, weight: .medium),
             .foregroundColor: NSColor.white]
         let nameSize = nameLabel.size(withAttributes: nameAttributes)
-        let tagRect = CGRect(x: 2, y: bounds.height - ZoomTimelineGeometry.rulerHeight - nameSize.height - 10,
+        let tagRect = CGRect(x: 2, y: band.maxY - nameSize.height - 10,
                              width: nameSize.width + 12, height: nameSize.height + 6)
         NSColor.black.withAlphaComponent(0.55).setFill()
         NSBezierPath(roundedRect: tagRect, xRadius: 3, yRadius: 3).fill()
@@ -821,10 +871,9 @@ final class ZoomTimelineCanvas: NSView {
         // 轨道选中青色描边（剪映 01.png：整条轨道 teal 1pt 外框）
         NSColor.systemTeal.withAlphaComponent(0.9).setStroke()
         NSBezierPath(rect: CGRect(
-            x: 0.5, y: ZoomTimelineGeometry.audioLaneHeight + 0.5,
+            x: 0.5, y: band.minY + 0.5,
             width: bounds.width - 1,
-            height: bounds.height - ZoomTimelineGeometry.rulerHeight
-                - ZoomTimelineGeometry.audioLaneHeight - 1)).stroke()
+            height: band.height - 1)).stroke()
 
         // 波纹删除拖选红罩预览（成品区间，盖段块之上——松手即删除接合）。
         if let preview = model.ripplePreview {
@@ -832,10 +881,43 @@ final class ZoomTimelineCanvas: NSView {
             let x1 = ZoomTimelineGeometry.timeToX(preview.1, pxPerSec: scale, offset: offset)
             NSColor.systemRed.withAlphaComponent(0.35).setFill()
             NSBezierPath(rect: CGRect(
-                x: x0, y: ZoomTimelineGeometry.audioLaneHeight,
+                x: x0, y: band.minY,
                 width: max(x1 - x0, 1),
-                height: bounds.height - ZoomTimelineGeometry.rulerHeight
-                    - ZoomTimelineGeometry.audioLaneHeight)).fill()
+                height: band.height)).fill()
+        }
+
+        // 覆盖轨叠层车道（C-1 Task 5）：车道背景（比视频带再淡一档）+ 叠层块（成品轴
+        // 元素窗；选中 0.55 / 未选 0.3，镜像既有段块透明度纪律）+ 块内 kind 本地名
+        //（过窄截断——裁进块矩形不溢出）。拖拽预览位优先（未提交位移画在拖拽位）。
+        let overlayLane = ZoomTimelineGeometry.overlayLaneRect(
+            height: bounds.height, width: bounds.width)
+        if overlayLane.height > 0 {
+            NSColor.quaternaryLabelColor.withAlphaComponent(0.5).setFill()
+            NSBezierPath(rect: overlayLane).fill()
+            let kindFont = NSFont.systemFont(ofSize: 9, weight: .medium)
+            for overlay in model.overlays {
+                let times: (start: TimeInterval, end: TimeInterval)
+                if let preview = overlayDragPreview, preview.id == overlay.id {
+                    times = (preview.start, preview.end)
+                } else {
+                    times = (overlay.start, overlay.end)
+                }
+                let x = ZoomTimelineGeometry.timeToX(times.start, pxPerSec: scale, offset: offset)
+                let width = max((times.end - times.start) * scale,
+                                ZoomTimelineGeometry.minimumBlockWidth)
+                let blockRect = CGRect(
+                    x: x, y: overlayLane.minY + 2, width: width, height: overlayLane.height - 4)
+                let selected = overlay.id == model.selectedOverlayID
+                NSColor.systemPurple.withAlphaComponent(selected ? 0.55 : 0.3).setFill()
+                NSBezierPath(roundedRect: blockRect, xRadius: 3, yRadius: 3).fill()
+                // kind 本地名：块内左上，裁进块矩形（过窄截断，不溢出相邻块）。
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(rect: blockRect).addClip()
+                (overlayKindLabel(overlay.kind) as NSString).draw(
+                    at: CGPoint(x: blockRect.minX + 3, y: blockRect.minY + 2),
+                    withAttributes: [.font: kindFont, .foregroundColor: NSColor.white])
+                NSGraphicsContext.restoreGraphicsState()
+            }
         }
 
         // 音量关键帧菱形（剪映对齐·批次 4c-2）：音频车道中线，accent 绿旋转方块。
@@ -888,9 +970,8 @@ final class ZoomTimelineCanvas: NSView {
     /// - 两者 clip 矩形内裁切，`caption`/角标放不下时宁可省略也不溢出相邻块。
     private func drawSynthesizedClipOverlays(model: ZoomEditorModel, scale: CGFloat,
                                             offset: TimeInterval) {
-        let bandTop = bounds.height - ZoomTimelineGeometry.rulerHeight
-        let bandBottom = ZoomTimelineGeometry.audioLaneHeight
-        guard bandTop > bandBottom, scale > 0 else { return }
+        let band = ZoomTimelineGeometry.videoBandRect(height: bounds.height, width: bounds.width)
+        guard band.height > 0, scale > 0 else { return }
         let captionFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
         var cursor: TimeInterval = 0
         for clip in model.clips {
@@ -899,9 +980,9 @@ final class ZoomTimelineCanvas: NSView {
             guard clip.frozenDuration != nil || clip.reversed else { continue }
             let x0 = ZoomTimelineGeometry.timeToX(start, pxPerSec: scale, offset: offset)
             let x1 = ZoomTimelineGeometry.timeToX(cursor, pxPerSec: scale, offset: offset)
-            let rect = CGRect(x: x0, y: bandBottom,
+            let rect = CGRect(x: x0, y: band.minY,
                               width: max(x1 - x0, ZoomTimelineGeometry.minimumBlockWidth),
-                              height: bandTop - bandBottom)
+                              height: band.height)
             guard rect.maxX > 0, rect.minX < bounds.width else { continue } // 可视外不画
 
             NSGraphicsContext.saveGraphicsState()
@@ -929,9 +1010,8 @@ final class ZoomTimelineCanvas: NSView {
     /// 素材页辨认。块窄到放不下时省略；绘制裁进块矩形。
     private func drawPoolSourceClipLabels(model: ZoomEditorModel, scale: CGFloat,
                                           offset: TimeInterval) {
-        let bandTop = bounds.height - ZoomTimelineGeometry.rulerHeight
-        let bandBottom = ZoomTimelineGeometry.audioLaneHeight
-        guard bandTop > bandBottom, scale > 0 else { return }
+        let band = ZoomTimelineGeometry.videoBandRect(height: bounds.height, width: bounds.width)
+        guard band.height > 0, scale > 0 else { return }
         let font = NSFont.systemFont(ofSize: 9, weight: .medium)
         var cursor: TimeInterval = 0
         for clip in model.clips {
@@ -941,9 +1021,9 @@ final class ZoomTimelineCanvas: NSView {
                   let label = model.poolSourceLabel(for: clip) else { continue }
             let x0 = ZoomTimelineGeometry.timeToX(start, pxPerSec: scale, offset: offset)
             let x1 = ZoomTimelineGeometry.timeToX(cursor, pxPerSec: scale, offset: offset)
-            let rect = CGRect(x: x0, y: bandBottom,
+            let rect = CGRect(x: x0, y: band.minY,
                               width: max(x1 - x0, ZoomTimelineGeometry.minimumBlockWidth),
-                              height: bandTop - bandBottom)
+                              height: band.height)
             guard rect.maxX > 0, rect.minX < bounds.width else { continue } // 可视外不画
             let size = synthesisTagSize(label, font: font)
             guard rect.width >= size.width + 6 else { continue } // 放不下 → 省略
@@ -1007,6 +1087,13 @@ final class ZoomTimelineCanvas: NSView {
         strip.images.min { abs($0.key - sourceTime) < abs($1.key - sourceTime) }?.value
     }
 
+    /// 叠层 kind 本地名（车道块内标签；C-2 起随 kind 扩充）。
+    private func overlayKindLabel(_ kind: EditOverlay.Kind) -> String {
+        switch kind {
+        case .box: NSLocalizedString("标注框", comment: "Overlay lane box kind label")
+        }
+    }
+
     /// aspect-fill 绘制（裁切铺满目标矩形——filmstrip 槽位帧与定格块叠帧共用满铺
     /// 语义）。绘制矩形经 `ZoomTimelineGeometry.aspectFillRect` 纯函数（双轴居中
     /// 钉测面）；letterbox（fit）已无生产调用点，绘制薄壳随之移除，纯函数缝保留。
@@ -1034,6 +1121,26 @@ final class ZoomTimelineCanvas: NSView {
         let point = convert(event.locationInWindow, from: nil)
         let scale = pxPerSec(model: model)
         let offset = model.timelineOffset
+        // 覆盖轨叠层车道（C-1 Task 5）：车道内命中 = 选中叠层（空档 = 取消选择）并武装
+        // 整块拖动；车道外落既有音频车道/视频带逻辑（车道与音频车道纵向不相交）。
+        let overlayLane = ZoomTimelineGeometry.overlayLaneRect(
+            height: bounds.height, width: bounds.width)
+        if overlayLane.contains(point) {
+            let hitID = ZoomTimelineGeometry.overlayHit(
+                x: point.x, laneRect: overlayLane,
+                overlays: model.overlays.map { (id: $0.id, start: $0.start, end: $0.end) },
+                pxPerSec: scale, offset: offset)
+            model.selectedOverlayID = hitID
+            if let id = hitID,
+               let overlay = model.overlays.first(where: { $0.id == id }) {
+                let cursorTime = ZoomTimelineGeometry.xToTime(point.x, pxPerSec: scale, offset: offset)
+                dragSession = DragSession(
+                    kind: .overlayMove(id: id, grabOffset: cursorTime - overlay.start,
+                                       originalStart: overlay.start, originalEnd: overlay.end),
+                    startX: point.x, lastSnappedTime: overlay.start)
+            }
+            return
+        }
         // 音频车道（下车道）优先：关键帧菱形命中 → 拖动/⌥删；双击空白 → 添加。
         if ZoomTimelineGeometry.isAudioLane(y: point.y, height: bounds.height) {
             if let index = nearestKeyframeIndex(at: point, model: model, scale: scale, offset: offset) {
@@ -1238,6 +1345,16 @@ final class ZoomTimelineCanvas: NSView {
             model.moveKeyframe(fromOriginalTime: session.lastSnappedTime,
                                to: newTime, volume: volumeFromY(point.y))
             dragSession?.lastSnappedTime = newTime
+        case .overlayMove(let id, let grabOffset, let originalStart, let originalEnd):
+            // 叠层整块拖动（C-1 Task 5）：光标时间 − 按下偏移 = 提案起点 → 磁吸（既有
+            // 磁点集）→ 预览画在拖拽位（未提交）；越界由提交闸 validate 钳制兜底。
+            let cursorTime = ZoomTimelineGeometry.xToTime(point.x, pxPerSec: scale, offset: offset)
+            let snapped = magnet(cursorTime - grabOffset, previous: session.lastSnappedTime,
+                                 model: model, scale: scale)
+            let length = max(originalEnd - originalStart, 0)
+            overlayDragPreview = (id: id, start: snapped, end: snapped + length)
+            dragSession?.lastSnappedTime = snapped
+            model.scrub(to: snapped)
         }
     }
     override func mouseUp(with event: NSEvent) {
@@ -1246,6 +1363,7 @@ final class ZoomTimelineCanvas: NSView {
             activeSnapIndicator = nil // 磁吸指示线松手即清
             model?.ripplePreview = nil
             if model?.dragPreview != nil { model?.dragPreview = nil }
+            overlayDragPreview = nil
         }
         guard let session = dragSession, let model else { return }
         switch session.kind {
@@ -1265,6 +1383,12 @@ final class ZoomTimelineCanvas: NSView {
             }
         case .keyframeHandle:
             break // moveKeyframe 已逐拖拽事件提交（撤销栈逐事件快照）
+        case .overlayMove(let id, _, _, _):
+            // 叠层整块拖动提交（C-1 Task 5）：拖拽过 → 预览位经统一闸（validate + 钳制
+            // + 撤销栈 + 草稿）；未拖拽 = 仅选中（mouseDown 已置位），无需提交。
+            if let preview = overlayDragPreview {
+                model.setOverlayTimeRange(id: id, start: preview.start, end: preview.end)
+            }
         }
     }
 

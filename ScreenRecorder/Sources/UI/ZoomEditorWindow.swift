@@ -5263,6 +5263,12 @@ enum ZoomEditorWindowOpener {
             case 17 where mods == [.command, .shift]: // ⇧⌘T = 循环最近接缝转场
                 Task { @MainActor in _ = model.cycleTransitionNearPlayhead() }
                 return nil
+            case 51 where mods.isEmpty && model.selectedOverlayID != nil: // ⌫ = 删除选中叠层（C-1 Task 5）
+                Task { @MainActor in
+                    guard let id = model.selectedOverlayID else { return }
+                    model.removeOverlay(id: id)
+                }
+                return nil
             default:
                 return event
             }
