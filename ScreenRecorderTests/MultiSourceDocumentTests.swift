@@ -237,7 +237,8 @@ final class MultiSourceDocumentTests: XCTestCase {
             zoomSegments: [], mediaSources: [pool])
         try vm.saveDraft(draft, for: item)
 
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
 
         XCTAssertEqual(model.mediaSources, [pool], "init 装载媒体池")
@@ -416,7 +417,8 @@ final class MultiSourceDocumentTests: XCTestCase {
             sizeBytes: 1, createdAt: nil, duration: nil)
         let vm = RecordingListViewModel(
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         // 关掉预览重建噪声（本组只钉素材池状态机；合成路径另有专测）。
         model.previewRebuildDebounceForTesting = 10
         return (model, vm, item)

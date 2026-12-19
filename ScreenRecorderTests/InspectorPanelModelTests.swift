@@ -19,7 +19,8 @@ final class InspectorPanelModelTests: XCTestCase {
             id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
         let vm = RecordingListViewModel(
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
         return (model, vm)
     }
@@ -1047,7 +1048,8 @@ final class InspectorPanelModelTests: XCTestCase {
                 EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-paused-drag"),
             ],
             zoomSegments: [], mediaSources: [pool]), for: item)
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         model.previewRebuildDebounceForTesting = 0.01
         model.previewSourceResolutionProviderForTesting = {
             (OfflineZoomRenderer.EditSourceResolution(
@@ -1306,13 +1308,15 @@ final class InspectorPanelModelTests: XCTestCase {
         try JSONEncoder().encode(
             EditDocument(clips: [EditClip(sourceStart: 0, sourceEnd: 4)], zoomSegments: [],
                          sourceVolume: 0.4)).write(to: draftURL)
-        let reopened = ZoomEditorModel(item: item, listViewModel: vm)
+        let reopened = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         XCTAssertEqual(reopened.sourceVolume, 0.4, accuracy: 1e-9, "草稿字段已装载")
         XCTAssertEqual(reopened.player.volume, 0.4, accuracy: 1e-9, "init 装载同步播放器音量")
 
         // 路径二：模型先建（默认 100%）→ 落空 clips 草稿 → loadMediaInfo 迁移装载
         try FileManager.default.removeItem(at: draftURL)
-        let fresh = ZoomEditorModel(item: item, listViewModel: vm)
+        let fresh = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         XCTAssertEqual(fresh.player.volume, 1, accuracy: 1e-9, "无草稿默认 100%")
         try JSONEncoder().encode(
             EditDocument(clips: [], zoomSegments: [], sourceVolume: 0.4)).write(to: draftURL)

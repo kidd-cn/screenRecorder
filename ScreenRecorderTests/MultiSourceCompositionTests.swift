@@ -337,6 +337,44 @@ final class MultiSourceCompositionTests: XCTestCase {
         model.prepareForClose()
     }
 
+    /// 主源升格接线钉测（2026-12-19 媒体池平权 Task 2）：模型装载含 nil 引用草稿 →
+    /// 自动升格（clips 全非 nil、主源条目插池首位、mainSourceEntryID 赋值）；解析
+    /// 身份直供（R1：与 item.url 同文件的条目不走书签安全域闸）；重开（saveDraft 后
+    /// 重建模型）走书签 URL 身份识别路径，mainSourceEntryID 一致、直供依旧。
+    @MainActor
+    func testPromotedMainSourceSurvivesReloadAndResolution() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1)],
+            zoomSegments: [], mediaSources: []), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        XCTAssertFalse(model.clips.contains { $0.sourceID == nil }, "升格：片段全非 nil")
+        let mainID = try XCTUnwrap(model.mainSourceEntryID, "升格路径赋值主源条目 id")
+        XCTAssertEqual(model.mediaSources.first?.id, mainID, "主源条目插池首位")
+        let resolution = model.resolveSourceURLs()
+        let supplied = resolution?.resolution.url(for: mainID)
+        XCTAssertEqual(supplied?.standardizedFileURL, item.url.standardizedFileURL, "R1 身份直供")
+
+        // 重开模拟：落盘升格后文档 → 第二个模型（书签 URL 身份识别路径，无升格）
+        try vm.saveDraft(model.clipsDocument, for: item)
+        let reopened = ZoomEditorModel(item: item, listViewModel: vm)
+        XCTAssertFalse(reopened.clips.contains { $0.sourceID == nil }, "重开：无 nil 引用")
+        XCTAssertEqual(reopened.mainSourceEntryID, mainID, "重开：书签 URL 身份识别一致")
+        let reopenedResolution = reopened.resolveSourceURLs()
+        XCTAssertEqual(reopenedResolution?.resolution.url(for: mainID)?.standardizedFileURL,
+                       item.url.standardizedFileURL, "重开：身份直供依旧")
+        reopened.prepareForClose()
+        model.prepareForClose()
+    }
+
     /// 倒放 placement 音轨出声（E 批 Task 6）：倒放窗输出区间存在音轨 insert（此前空区间
     /// 占位），覆盖时长 == 窗时长 ±0.05；定格窗仍空区间占位（静音窗语义收窄为仅定格）。
     func testCompositionReversedPlacementHasAudioTrack() async throws {
@@ -469,7 +507,8 @@ final class MultiSourceCompositionTests: XCTestCase {
         try await makePlainMovie(at: url, seconds: 1)
         let item = metadata(for: url)
         let vm = makeViewModel(directory: directory)
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
 
         XCTAssertFalse(model.isMultiSourceDocument, "单源文档（空池 + 全 nil sourceID）")
@@ -1007,7 +1046,8 @@ final class MultiSourceCompositionTests: XCTestCase {
             clips: [EditClip(sourceStart: 0, sourceEnd: 1)],
             zoomSegments: [], mediaSources: [pool]), for: item)
 
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         model.previewRebuildDebounceForTesting = 0.01
         model.previewSourceResolutionProviderForTesting = {
             (OfflineZoomRenderer.EditSourceResolution(mainURL: mainURL, poolURLs: [:]), {})

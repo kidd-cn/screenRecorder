@@ -470,6 +470,12 @@ final class ZoomEditorModel: ObservableObject {
     /// 媒体池（多源拼接 Phase A-1：片段经 `EditClip.sourceID` 认领；空 = 单源旧文档）。
     /// 七处携带面之一（见 `clipsDocument` 警示）：漏带 = 无关编辑抹空池。
     @Published private(set) var mediaSources: [EditMediaSource] = []
+    /// 主源条目 id（2026-12-19 媒体池平权）：升格路径直接赋值；已升格草稿按书签解析
+    /// URL 与 `item.url` 同文件识别。解析身份直供（R1）与缩放导出门（R2）共用。
+    private(set) var mainSourceEntryID: String?
+    /// 测试旋钮（validate nil 垫片配套）：false = 保留旧形态文档（空池 + nil 引用，
+    /// 直连播放器/合成窗机器可测）；生产恒 true。
+    private let promotesMainSource: Bool
     /// 媒体池条目的展示元信息（时长/自然尺寸/首帧缩略图；Phase B-2）。
     /// 导入时异步解析填充（条目先入池 → 卡片显示进度圈 → 解析完成替换卡片内容）；
     /// 重开编辑器时由 `loadMediaSourceInfos` 按书签重新解析。
@@ -781,12 +787,17 @@ final class ZoomEditorModel: ObservableObject {
     }
 
     init(item: RecordingFileMetadata, listViewModel: RecordingListViewModel,
-         helperStore: HelperSegmentStore = HelperSegmentStore()) {
+         helperStore: HelperSegmentStore = HelperSegmentStore(),
+         promotesMainSource: Bool = true) {
         self.item = item
         self.listViewModel = listViewModel
         self.helperStore = helperStore
+        self.promotesMainSource = promotesMainSource
         self.player = AVPlayer(url: item.url)
-        let document = listViewModel.loadDraft(for: item, sourceDuration: 0) // 时长就绪后补初始 clip
+        let document = promotesMainSource
+            ? promoteMainSourceIfNeeded(
+                listViewModel.loadDraft(for: item, sourceDuration: 0)) // 时长就绪后补初始 clip
+            : listViewModel.loadDraft(for: item, sourceDuration: 0)
         segments = document.zoomSegments
         clips = document.clips
         // 全字段装载（2026-11-22 修复）：此前只装 clips/segments——重开 clips 非空的
@@ -826,13 +837,16 @@ final class ZoomEditorModel: ObservableObject {
             videoSize = size
         }
         if clips.isEmpty {
-            let document = listViewModel.loadDraft(for: item, sourceDuration: seconds)
+            var document = listViewModel.loadDraft(for: item, sourceDuration: seconds)
             if document.clips.isEmpty {
-                clips = EditDocument.initial(duration: seconds).clips
-            } else {
-                clips = document.clips
-                segments = document.zoomSegments
+                // v1 迁移：草稿无片段 → 置初始全程 clip（其余字段保留草稿值）
+                document.clips = EditDocument.initial(duration: seconds).clips
             }
+            if promotesMainSource {
+                document = promoteMainSourceIfNeeded(document)
+            }
+            clips = document.clips
+            segments = document.zoomSegments
             sourceVolume = document.sourceVolume
             backgroundMusic = document.backgroundMusic
             keyframes = document.keyframes
@@ -2108,6 +2122,37 @@ final class ZoomEditorModel: ObservableObject {
     /// 返回解析结果 + **一个总的 stop 闭包**（逐来源 startAccessing 的释放——由调用方
     /// 持有到整次导出结束）。解析失败的来源不阻断导出：不放进 `poolURLs`，渲染侧按
     /// 「该来源片段跳过并记日志」处理（brief 既定）。无池来源时仍返回主源解析（空池）。
+    /// 主源升格（模型边界，设计 R1）：nil 引用 → 升格条目插池首位（书签 .securityScope；
+    /// 创建失败 → 原样返回 + NSLog，保持现状语义）。同时识别/赋值 mainSourceEntryID：
+    /// 升格路径直接赋值；已升格文档按书签解析 URL 与 `item.url` 同文件判定（不
+    /// startAccessing——纯身份判定）。
+    private func promoteMainSourceIfNeeded(_ document: EditDocument) -> EditDocument {
+        if document.clips.contains(where: { $0.sourceID == nil }) {
+            let bookmark = (try? item.url.bookmarkData(
+                options: .withSecurityScope, includingResourceValuesForKeys: nil,
+                relativeTo: nil)) ?? Data()
+            guard !bookmark.isEmpty else {
+                NSLog("Editor: 主源书签创建失败，保持隐式主源语义（%@）", item.name)
+                return document
+            }
+            let id = UUID().uuidString
+            mainSourceEntryID = id
+            return document.promotingImplicitMainSource(
+                id: id, name: item.name, bookmark: bookmark)
+        }
+        // 已升格：按书签 URL 身份识别主源条目（重开路径）
+        for source in document.mediaSources {
+            var stale = false
+            if let url = try? URL(resolvingBookmarkData: source.bookmark, options: [],
+                                  relativeTo: nil, bookmarkDataIsStale: &stale),
+               url.standardizedFileURL == item.url.standardizedFileURL {
+                mainSourceEntryID = source.id
+                break
+            }
+        }
+        return document
+    }
+
     func resolveSourceURLs() -> (resolution: OfflineZoomRenderer.EditSourceResolution, stop: () -> Void)? {
         var poolURLs: [String: URL] = [:]
         var stops: [() -> Void] = []
@@ -2117,6 +2162,12 @@ final class ZoomEditorModel: ObservableObject {
                 resolvingBookmarkData: source.bookmark, options: [], relativeTo: nil,
                 bookmarkDataIsStale: &isStale) else {
                 NSLog("Editor: 媒体池来源书签解析失败，导出时跳过该来源（%@）", source.name)
+                continue
+            }
+            // R1 身份直供（2026-12-19 媒体池平权）：与编辑器锚同文件的条目不经安全域
+            // 闸——app 自有文件的无选项书签过不了 startAccessing，直供 item.url。
+            if url.standardizedFileURL == item.url.standardizedFileURL {
+                poolURLs[source.id] = item.url
                 continue
             }
             // startAccessing 返回 false → 该来源访问未获授权，按解析失败处理（不放进

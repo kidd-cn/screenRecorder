@@ -1113,7 +1113,8 @@ final class ClipEditModelTests: XCTestCase {
             id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
         let vm = RecordingListViewModel(
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
         XCTAssertEqual(model.sourceDuration, 1.0, accuracy: 0.05)
         XCTAssertEqual(model.clips.count, 1, "时长就绪后空文档置单 clip 全程")
@@ -1898,7 +1899,8 @@ final class SplitTransitionModelTests: XCTestCase {
             id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
         let vm = RecordingListViewModel(
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
         XCTAssertEqual(model.sourceDuration, 4.0, accuracy: 0.05)
         return model
@@ -1972,7 +1974,8 @@ final class TrimSidesTests: XCTestCase {
             id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
         let vm = RecordingListViewModel(
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
 
         // 向左裁剪：播放头 0.3 → 入点 0.3，成片 0.7s
@@ -2061,7 +2064,8 @@ final class ReversedClipAddressingTests: XCTestCase {
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
         try vm.saveDraft(EditDocument(
             clips: [EditClip(sourceStart: 0, sourceEnd: 4, reversed: true)], zoomSegments: []), for: item)
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
         XCTAssertEqual(model.sourceDuration, 4.0, accuracy: 0.05)
         XCTAssertEqual(model.clips, [EditClip(sourceStart: 0, sourceEnd: 4, reversed: true)], "夹具起点：单倒放片段")
@@ -2188,7 +2192,8 @@ final class AdjustModelTests: XCTestCase {
             id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
         let vm = RecordingListViewModel(
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
 
         model.setAdjust(EditAdjust(brightness: 0.2))
@@ -2219,7 +2224,8 @@ final class TransformCarryTests: XCTestCase {
             id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
         let vm = RecordingListViewModel(
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
 
         model.setTransform(EditTransform(scale: 1.5, rotationDegrees: 10))
@@ -2255,7 +2261,8 @@ final class TransformKeyframeModelTests: XCTestCase {
             id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
         let vm = RecordingListViewModel(
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
         return model
     }
@@ -2669,7 +2676,8 @@ final class FreezeReverseModelTests: XCTestCase {
             id: url, url: url, name: url.lastPathComponent, sizeBytes: 1, createdAt: nil, duration: nil)
         let vm = RecordingListViewModel(
             store: RecordingFileStore(baseDirectory: directory), durationProvider: { _ in 0 })
-        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let model = ZoomEditorModel(item: item, listViewModel: vm,
+                                             promotesMainSource: false)
         await model.loadMediaInfo()
         XCTAssertEqual(model.clips.count, 1, "夹具起点：单片段全程")
         return model
