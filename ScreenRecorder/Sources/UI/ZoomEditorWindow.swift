@@ -423,6 +423,11 @@ final class ZoomEditorModel: ObservableObject {
     /// 倒放预览覆盖层投帧回调（`PlayerPreview` 容器在 updateNSView 挂载；传 nil = 隐藏）。
     /// 非 @Published：容器挂载不应触发 SwiftUI 重绘循环。
     var previewOverlayHandler: ((CGImage?) -> Void)?
+    /// 活动播放器变化推送（镜像 previewOverlayHandler）：本窗口族 SwiftUI 桥
+    /// updateNSView 只走一次（手建 NSHostingView 病理），AVPlayerView 重绑不能指望
+    /// @Published 触发 updateNSView——安装合成播放器/teardown 降级时由模型主动推
+    /// `activePlayer`（2026-12-19 真机排障根因，画面钉源片 0 秒帧）。
+    var activePlayerHandler: ((AVPlayer) -> Void)?
     /// 倒放预览抽帧器（懒建；容差 1/30s）。
     private var overlayGenerator: AVAssetImageGenerator?
     /// 倒放覆盖层帧缓存（0.1s 源时间桶 → CGImage；NSCache 自动回收）。除帧数上限外
@@ -2548,19 +2553,11 @@ final class ZoomEditorModel: ObservableObject {
             player.pause() // 源片播放器在合成路径不参与播放
             if let compositionPlayer = previewCompositionPlayer {
                 let target = min(max(playhead, 0), max(outputDuration, 0))
-                pendingCompositionSeek = target
-                compositionSeekToken += 1
-                let token = compositionSeekToken
-                compositionPlayer.seek(
-                    to: CMTime(seconds: target, preferredTimescale: 600),
-                    toleranceBefore: .zero, toleranceAfter: .zero
-                ) { [weak self] _ in
-                    Task { @MainActor in
-                        guard let self, self.compositionSeekToken == token else { return }
-                        self.pendingCompositionSeek = nil
-                    }
-                }
-                compositionPlayer.play()
+                // 起播前有零容差 seek（settlePlayhead 已发一发，此处再钉目标位）——
+                // play() 必须经 thenPlay 等落定回调，在飞调用会挂起视频解码输出
+                //（音频/时钟照走、画面冻结，真机 2026-12-19 实锤；回归测试
+                // testBeginPlaybackDefersPlayUntilCompositionSeekSettles）。
+                seekCompositionPlayer(compositionPlayer, to: target, thenPlay: true)
                 resumeVoiceoverMusic()
             } else {
                 // 合成未就绪：落定后由安装路径按播放头起播。
@@ -3207,9 +3204,8 @@ final class ZoomEditorModel: ObservableObject {
             newItem.preferredMaximumResolution = playbackQuality.preferredMaximumResolution
             existing.volume = Float(sourceVolume)
             previewPreparation = .ready
-            seekCompositionPlayer(existing, to: target)
+            seekCompositionPlayer(existing, to: target, thenPlay: wasPlaying)
             if wasPlaying {
-                existing.play()
                 ensurePreviewMusicPlayer()
                 resumeVoiceoverMusic()
                 if playbackTicker == nil { startPlaybackTicker() }
@@ -3225,18 +3221,22 @@ final class ZoomEditorModel: ObservableObject {
         newItem.preferredMaximumResolution = playbackQuality.preferredMaximumResolution
         previewCompositionPlayer = newPlayer
         previewPreparation = .ready
+        activePlayerHandler?(newPlayer) // 主动推新播放器（本窗口族 updateNSView 只走一次）
         installCompositionTimeObserver(on: newPlayer)
-        seekCompositionPlayer(newPlayer, to: target)
+        seekCompositionPlayer(newPlayer, to: target, thenPlay: wasPlaying)
         if wasPlaying {
-            newPlayer.play()
             ensurePreviewMusicPlayer()
             resumeVoiceoverMusic()
             if playbackTicker == nil { startPlaybackTicker() }
         }
     }
 
-    /// 合成 seek（零容差：播放头 = 播放器时间，±0.05s 钉测口径）。
-    private func seekCompositionPlayer(_ player: AVPlayer, to time: TimeInterval) {
+    /// 合成 seek（零容差：播放头 = 播放器时间，±0.05s 钉测口径）。`thenPlay` = 落定
+    /// 回调里起播——零容差 seek 在飞时立即 play() 会挂起视频解码输出（音频/时钟照走、
+    /// 画面冻结，真机 2026-12-19 实锤），所有播放中的合成 seek 一律经本参数延迟起播；
+    /// 落定时若模型已停播（isPlaying == false）则不起播（期间用户暂停）。
+    private func seekCompositionPlayer(_ player: AVPlayer, to time: TimeInterval,
+                                       thenPlay: Bool = false) {
         pendingCompositionSeek = time
         compositionSeekToken += 1
         let token = compositionSeekToken
@@ -3247,6 +3247,8 @@ final class ZoomEditorModel: ObservableObject {
             Task { @MainActor in
                 guard let self, self.compositionSeekToken == token else { return }
                 self.pendingCompositionSeek = nil
+                guard thenPlay, self.isPlaying else { return }
+                player.play()
             }
         }
     }
@@ -3259,8 +3261,8 @@ final class ZoomEditorModel: ObservableObject {
         resetSynthPlaybackState()
         resetPreviewRateState()
         if let compositionPlayer = previewCompositionPlayer {
-            seekCompositionPlayer(compositionPlayer, to: outputTime)
-            if isPlaying { compositionPlayer.play() }
+            // 播放中拖动：同样延迟到落定回调起播（在飞 play() 挂视频解码，同根因）。
+            seekCompositionPlayer(compositionPlayer, to: outputTime, thenPlay: isPlaying)
         } else {
             pendingCompositionSeek = outputTime // 合成就绪时由安装路径落位
         }
@@ -3355,6 +3357,7 @@ final class ZoomEditorModel: ObservableObject {
         previewCompositionPlayer?.pause()
         previewCompositionPlayer?.replaceCurrentItem(with: nil)
         previewCompositionPlayer = nil
+        activePlayerHandler?(player) // 降级单源：推回源片播放器（同上，updateNSView 不触发）
         previewSourceAccessStop?()
         previewSourceAccessStop = nil
         pendingCompositionSeek = nil
@@ -5312,11 +5315,17 @@ private struct PlayerPreview: NSViewRepresentable {
         model.previewOverlayHandler = { [weak container] image in
             container?.setOverlay(image)
         }
+        // 活动播放器重绑推送（镜像 previewOverlayHandler；updateNSView 只走一次的窗口族）。
+        model.activePlayerHandler = { [weak container] player in
+            container?.playerView.player = player
+        }
         return container
     }
 
     func updateNSView(_ view: PlayerPreviewContainerView, context: Context) {
         // 多源（Phase B-1）：合成播放器就绪/重建换人时由 @Published 驱动本更新。
+        // ⚠️ 本窗口族 SwiftUI 桥 updateNSView 实际只走一次（手建 NSHostingView 病理），
+        // 换绑必须依赖下方 activePlayerHandler 推送，不能指望这里的重评估。
         if view.playerView.player !== model.activePlayer {
             view.playerView.player = model.activePlayer
             // 换播放器可能换视频尺寸 → 内容矩形随变（C-1 Task 3），补一拍重绘。
@@ -5327,6 +5336,9 @@ private struct PlayerPreview: NSViewRepresentable {
             view.previewOverlayView.model = model
             model.previewOverlayHandler = { [weak view] image in
                 view?.setOverlay(image)
+            }
+            model.activePlayerHandler = { [weak view] player in
+                view?.playerView.player = player
             }
         }
     }

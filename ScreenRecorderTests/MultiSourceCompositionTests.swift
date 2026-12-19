@@ -404,6 +404,112 @@ final class MultiSourceCompositionTests: XCTestCase {
         model.prepareForClose()
     }
 
+    /// 起播竞态回归（2026-12-19 真机排障）：合成路径起播前有零容差 seek（settlePlayhead
+    /// → beginPlayback），play() 必须等 seek 落定回调再调用——在飞时立即 play() 会挂起
+    /// 视频解码输出（音频/时钟照走、画面冻结，真机实锤：时间码 0→73s 前进而画面钉在
+    /// 第 0 帧；原生传输键不经 seek 直接 play 则画面正常）。断言时序：togglePlay 同步
+    /// 返回的此刻播放器必须仍是 .paused（play 未被提前调用）；轮询落定后必须真正开播
+    ///（防「永不播」的假修复）。
+    @MainActor
+    func testBeginPlaybackDefersPlayUntilCompositionSeekSettles() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-b": poolURL]), {})
+        }
+        await model.awaitPreviewBuildForTesting()
+        let compositionPlayer = try XCTUnwrap(
+            model.previewCompositionPlayer, "多源文档应构建合成播放器")
+
+        // 播放头先挪到非零位：起播 seek 是真跳变（贴近真机卡住场景）
+        model.seek(to: 0.5)
+        let settleDeadline = Date().addingTimeInterval(3)
+        while Date() < settleDeadline {
+            let current = compositionPlayer.currentTime().seconds
+            if current.isFinite, abs(current - 0.5) <= 0.05 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(compositionPlayer.timeControlStatus, .paused, "前置：未起播")
+
+        model.togglePlay()
+        // togglePlay 同步返回的此刻：seek 尚在飞（落定回调走 Task hop 主队列，
+        // 不可能插进本同步段）——play() 不得已被提前调用。
+        XCTAssertEqual(compositionPlayer.timeControlStatus, .paused,
+                       "起播 play() 必须等零容差 seek 落定，不得在飞时调用")
+        // 落定后必须真正开播（防「延迟成永不播」的假修复）
+        let playDeadline = Date().addingTimeInterval(3)
+        while Date() < playDeadline {
+            if compositionPlayer.timeControlStatus != .paused, compositionPlayer.rate > 0 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertNotEqual(compositionPlayer.timeControlStatus, .paused, "seek 落定后应起播")
+        XCTAssertGreaterThan(compositionPlayer.rate, 0, "落定后播放速率非零")
+
+        model.togglePlay() // 收尾停播
+        model.prepareForClose()
+    }
+
+    /// 活动播放器推送回归（2026-12-19 真机排障）：本窗口族 SwiftUI 桥 updateNSView 只走
+    /// 一次（手建 NSHostingView 病理，@Published 不触发重评估）——合成播放器装好后
+    /// AVPlayerView 仍绑源片播放器：合成在幕后走时间、画面钉在源片 0 秒帧（真机实锤：
+    /// 时间码 0→73s 前进而画面不动；原生键播的正是错绑的源片，故「看起来正常」）。
+    /// 模型必须在 activePlayer 变化时经 handler 主动推送（镜像 previewOverlayHandler
+    /// 推送模式）：安装合成播放器推合成播放器，teardown 降级推回源片播放器。
+    @MainActor
+    func testActivePlayerChangeHandlerReceivesCompositionAndSourcePlayers() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        try vm.saveDraft(EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+            ],
+            zoomSegments: [], mediaSources: [pool]), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        model.previewRebuildDebounceForTesting = 0.01
+        model.previewSourceResolutionProviderForTesting = {
+            (OfflineZoomRenderer.EditSourceResolution(
+                mainURL: mainURL, poolURLs: ["pool-b": poolURL]), {})
+        }
+        var pushed: [AVPlayer] = []
+        model.activePlayerHandler = { pushed.append($0) }
+        await model.awaitPreviewBuildForTesting()
+
+        let compositionPlayer = try XCTUnwrap(
+            model.previewCompositionPlayer, "多源文档应构建合成播放器")
+        XCTAssertTrue(pushed.contains(where: { $0 === compositionPlayer }),
+                      "安装合成播放器必须向 handler 推送该播放器（视图重绑真源）")
+
+        model.prepareForClose()
+        XCTAssertTrue(pushed.contains(where: { $0 === model.player }),
+                      "teardown 降级单源必须推回源片播放器")
+    }
+
     /// 评审 round 1 Important 1：首次构建恒失败 → 自动重试一次后 `.failed`；
     /// 未就绪期间播放不启动（不静默死锁）、seek 仍更新模型播放头；重试可恢复。
     @MainActor
