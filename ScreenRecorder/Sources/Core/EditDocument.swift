@@ -893,6 +893,23 @@ struct EditDocument: Codable, Equatable {
         return document
     }
 
+    /// 池来源删除 + 相关片段涟漪移除（2026-12-19 媒体池平权 Task 3，纯函数）：引用
+    /// 该来源的片段按成品落位**倒序**逐段 `removingOutputRange`（倒序保证未删片段的
+    /// 输出坐标仍有效；转场重定位/关键帧平移/validate 收敛全复用既有波纹删除钉测
+    /// 语义），随后移除池条目。id 不在池 → 原样返回（幂等）。
+    func removingSourceWithClips(id: String) -> EditDocument {
+        guard mediaSources.contains(where: { $0.id == id }) else { return self }
+        var document = self
+        for placement in Self.compositionPlacements(document).reversed()
+        where placement.sourceID == id {
+            document = document.removingOutputRange(
+                lower: placement.outputStart,
+                upper: placement.outputStart + placement.outputDuration)
+        }
+        document.mediaSources.removeAll { $0.id == id }
+        return EditDocument.validate(document)
+    }
+
     /// 媒体池移除条目：**仍被任何片段引用 → 拒绝**（原文档；避免悬空引用）。纯函数。
     func removingMediaSource(id: String) -> EditDocument {
         guard !isSourceInUse(id: id) else { return self }

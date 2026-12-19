@@ -1095,6 +1095,40 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(again.mediaSources.count, 2)
         XCTAssertEqual(again.mediaSources.first?.id, "main-x", "幂等：条目不再插入")
     }
+
+    /// 池删除涟漪纯函数（2026-12-19 媒体池平权 Task 3）：引用片段按成品落位倒序
+    /// 逐段 `removingOutputRange`（转场重定位/关键帧平移复用既有波纹删除钉测语义），
+    /// 条目随后移除。id 不在池 → 原样返回（幂等）。
+    func testRemovingSourceWithClipsRipplesReferencedClipsAndDropsEntry() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        let doc = EditDocument(
+            clips: [
+                EditClip(sourceStart: 0, sourceEnd: 1),                     // 主源 [0,1)
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"), // [1,2)
+                EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"), // [2,3)
+                EditClip(sourceStart: 1, sourceEnd: 2),                     // 主源 [3,4)
+                EditClip(sourceStart: 2, sourceEnd: 3),                     // 主源 [4,5)
+            ],
+            zoomSegments: [],
+            keyframes: [EditKeyframe(outputTime: 3.5, volume: 0.5)],          // 波纹平移 → 1.5
+            transitions: [2: EditTransition(kind: .crossfade, duration: 0.5), // pool|pool → 丢弃
+                          4: EditTransition(kind: .black, duration: 0.5)],    // main|main → 幸存
+            mediaSources: [pool])
+
+        let removed = doc.removingSourceWithClips(id: "pool-b")
+        XCTAssertEqual(removed.clips.map(\.sourceID), [nil, nil, nil], "池源片段涟漪移除")
+        XCTAssertEqual(removed.outputDuration, 3, accuracy: 1e-9)
+        XCTAssertTrue(removed.mediaSources.isEmpty, "条目随片段移除")
+        XCTAssertNil(removed.transitions[1], "与删除窗相交的旧缝 1 转场丢弃")
+        XCTAssertNil(removed.transitions[3], "重映射外无残留")
+        XCTAssertEqual(removed.transitions[2], doc.transitions[4],
+                       "幸存转场（旧缝 4）重映射到新缝 2")
+        XCTAssertEqual(removed.keyframes.first?.outputTime ?? -1, 1.5, accuracy: 1e-9,
+                       "关键帧波纹平移（3.5 → 1.5）")
+        // 幂等：id 不在池 → 原样返回
+        XCTAssertTrue(removed.removingSourceWithClips(id: "pool-b").clips
+            .elementsEqual(removed.clips))
+    }
 }
 
 /// 模型链路钉测（剪辑 v2）：ZoomEditorModel 波纹删除/撤销栈/scrub-settle——真实 mp4
