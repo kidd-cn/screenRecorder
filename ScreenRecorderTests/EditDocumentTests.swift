@@ -1129,6 +1129,46 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertTrue(removed.removingSourceWithClips(id: "pool-b").clips
             .elementsEqual(removed.clips))
     }
+
+    /// 片段换位纯函数（2026-12-19 媒体池平权 Part 2 Task 6）：移除 from、按 to 插入；
+    /// 接缝转场按两端片段原下标身份重映射——换位后仍相邻 → 新缝 max(newX,newY)，
+    /// 断裂 → 丢弃（规格权威口径）。缩放段锚源时间自动跟随，不在此处理。
+    func testMovingClipReordersAndRemapsAdjacentTransitions() {
+        func doc(_ transitions: [Int: EditTransition]) -> EditDocument {
+            EditDocument(
+                clips: [EditClip(sourceStart: 0, sourceEnd: 1),      // A
+                        EditClip(sourceStart: 1, sourceEnd: 2),      // B
+                        EditClip(sourceStart: 2, sourceEnd: 3),      // C
+                        EditClip(sourceStart: 3, sourceEnd: 4)],     // D
+                zoomSegments: [],
+                transitions: transitions, mediaSources: [])
+        }
+        let transitions = [1: EditTransition(kind: .crossfade, duration: 0.5),
+                           2: EditTransition(kind: .black, duration: 0.5),
+                           3: EditTransition(kind: .crossfade, duration: 0.3)]
+
+        // ① C→首位 [C A B D]：A|B 仍相邻（新缝 2）幸存；B|C、C|D 断裂丢弃。
+        let moved = doc(transitions).movingClip(from: 2, to: 0)
+        XCTAssertEqual(moved.clips.map(\.sourceEnd), [3, 1, 2, 4], "顺序 C A B D")
+        XCTAssertEqual(moved.transitions, [2: transitions[1]], "仅 A|B 幸存并重映射到新缝 2")
+
+        // ② A、B 互换 [B A C D]：A|B 相邻（新缝 1）与 C|D 相邻（新缝 3）幸存；B|C 断裂。
+        let swapped = doc(transitions).movingClip(from: 0, to: 1)
+        XCTAssertEqual(swapped.clips.map(\.sourceEnd), [2, 1, 3, 4], "顺序 B A C D")
+        XCTAssertEqual(swapped.transitions, [1: transitions[1], 3: transitions[3]],
+                       "相邻接缝幸存、中间缝断裂")
+
+        // ③ 越界 / from == to → 原文档（幂等）。
+        let base = doc(transitions)
+        XCTAssertEqual(base.movingClip(from: -1, to: 0), base)
+        XCTAssertEqual(base.movingClip(from: 0, to: 4), base)
+        XCTAssertEqual(base.movingClip(from: 1, to: 1), base)
+
+        // ④ 换位往返：clips 还原、转场按幸存规则收敛（断裂缝不复活）。
+        let roundtrip = base.movingClip(from: 2, to: 0).movingClip(from: 0, to: 2)
+        XCTAssertEqual(roundtrip.clips, base.clips, "往返 clips 还原")
+        XCTAssertEqual(roundtrip.transitions, [1: transitions[1]], "往返后转场按幸存规则收敛")
+    }
 }
 
 /// 模型链路钉测（剪辑 v2）：ZoomEditorModel 波纹删除/撤销栈/scrub-settle——真实 mp4

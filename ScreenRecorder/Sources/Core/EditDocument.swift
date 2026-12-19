@@ -910,6 +910,34 @@ struct EditDocument: Codable, Equatable {
         return EditDocument.validate(document)
     }
 
+    /// 片段换位（2026-12-19 媒体池平权 Part 2 Task 6，纯函数）：移除下标 `from` 后
+    /// 按插入位 `to`（移除后坐标系）重排——`to` 即移动片段的**最终下标**。接缝转场按
+    /// 两端片段的**原下标身份**重映射：换位后仍相邻 → 新缝 `max(newX, newY)`；断裂
+    /// → 丢弃（两个旧缝不会映射到同一新缝——新缝 (j-1, j) 对应唯一原下标对）。缩放段
+    /// 锚源时间自动跟随，不在此处理。越界 / `to == from` → 原文档。末过 `validate`。
+    func movingClip(from: Int, to: Int) -> EditDocument {
+        guard clips.indices.contains(from), to >= 0, to < clips.count, to != from else {
+            return self
+        }
+        var indices = Array(clips.indices)
+        let moved = indices.remove(at: from)
+        indices.insert(moved, at: to)
+        var newIndexByOld = [Int: Int]()
+        for (newIdx, oldIdx) in indices.enumerated() { newIndexByOld[oldIdx] = newIdx }
+        var remapped: [Int: EditTransition] = [:]
+        for (seam, transition) in transitions {
+            let x = seam - 1, y = seam
+            guard clips.indices.contains(x), clips.indices.contains(y) else { continue }
+            let nx = newIndexByOld[x] ?? -1, ny = newIndexByOld[y] ?? -1
+            guard abs(nx - ny) == 1 else { continue } // 断裂 → 丢弃
+            remapped[max(nx, ny)] = transition
+        }
+        var result = self
+        result.clips = indices.map { clips[$0] }
+        result.transitions = remapped
+        return EditDocument.validate(result)
+    }
+
     /// 媒体池移除条目：**仍被任何片段引用 → 拒绝**（原文档；避免悬空引用）。纯函数。
     func removingMediaSource(id: String) -> EditDocument {
         guard !isSourceInUse(id: id) else { return self }
