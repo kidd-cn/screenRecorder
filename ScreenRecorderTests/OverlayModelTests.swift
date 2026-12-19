@@ -9,6 +9,8 @@ import XCTest
 /// 可解码、未知 kind / 坏元素逐项跳过不弃稿）、编辑器模型统一闸（setOverlayTimeRange /
 /// removeOverlay / addOverlayForTesting 走 applyOverlayEdit——validate + 撤销栈 + 草稿落盘）、
 /// 预览叠层内容矩形映射（aspectFit 信箱/左右黑边对齐视频而非视图）。
+/// C-2 Task 1 追加：文本字段（kind/内容/字体/字号/描边/入场）validate 钳制与非有限口径、
+/// Codable 兜默认（缺键样式全兜 init 缺省）与全字段恒等回环。
 @MainActor
 final class OverlayModelTests: XCTestCase {
     private var directory: URL!
@@ -131,6 +133,87 @@ final class OverlayModelTests: XCTestCase {
         XCTAssertEqual(EditOverlay.validate([first], duration: 10)[0].id, "dup", "id 不改写")
     }
 
+    // MARK: - 文本字段（C-2 Task 1：kind/内容/字体/字号/描边/入场）
+
+    /// fontSize/strokeWidth 越界钳 0…1、非有限整元素丢弃（延续既有口径——钳制救不了 NaN）；
+    /// text 内容不约束——空文本合法存活（渲染层跳过；剪映允许空文本占位）。
+    func testValidateClampsTextFontMetrics() {
+        let clamped = EditOverlay.validate(
+            [EditOverlay(start: 0, end: 5, rect: Self.box, fontSize: 1.7, strokeWidth: -0.5),
+             EditOverlay(start: 0, end: 5, rect: Self.box, fontSize: -0.5, strokeWidth: 1.7)],
+            duration: 10)
+        XCTAssertEqual(clamped.count, 2)
+        XCTAssertEqual(clamped[0].fontSize, 1, "fontSize 越上界钳 1")
+        XCTAssertEqual(clamped[0].strokeWidth, 0, "strokeWidth 越下界钳 0")
+        XCTAssertEqual(clamped[1].fontSize, 0, "fontSize 越下界钳 0")
+        XCTAssertEqual(clamped[1].strokeWidth, 1, "strokeWidth 越上界钳 1")
+
+        XCTAssertEqual(
+            EditOverlay.validate(
+                [EditOverlay(start: 0, end: 5, rect: Self.box, fontSize: .nan),
+                 EditOverlay(start: 0, end: 5, rect: Self.box, strokeWidth: .nan)],
+                duration: 10),
+            [], "fontSize / strokeWidth 非有限整元素丢弃")
+
+        XCTAssertEqual(
+            EditOverlay.validate([EditOverlay(start: 0, end: 5, rect: Self.box, text: "")],
+                                 duration: 10).map(\.text),
+            [""], "空文本合法存活（模型不拒）")
+    }
+
+    /// 手写 JSON kind:"text" 仅含 id/start/end/rect/text → 样式键缺省兜 init 默认
+    ///（fontName "system" / fontSize 0.08 / strokeHex "" / strokeWidth 0 / entrance none；
+    /// 整文档可解码——Task 2 渲染兜底的前提）。
+    func testDecodeTextElementMissingStyleKeysDefaults() throws {
+        let json = """
+        {"clips":[{"sourceStart":0,"sourceEnd":10}],"zoomSegments":[],
+         "overlays":[
+           {"id":"t1","kind":"text","start":1,"end":2,
+            "rect":[[0.1,0.2],[0.3,0.4]],"text":"你好"}
+         ]}
+        """
+        let document = try JSONDecoder().decode(EditDocument.self, from: Data(json.utf8))
+        XCTAssertEqual(document.overlays.count, 1, "kind text 元素整文档可解码")
+        let overlay = document.overlays[0]
+        XCTAssertEqual(overlay.kind, .text)
+        XCTAssertEqual(overlay.text, "你好")
+        XCTAssertEqual(overlay.fontName, "system")
+        XCTAssertEqual(overlay.fontSize, 0.08)
+        XCTAssertEqual(overlay.strokeHex, "")
+        XCTAssertEqual(overlay.strokeWidth, 0)
+        XCTAssertEqual(overlay.entrance, .none)
+    }
+
+    /// 旧 box JSON（C-1 形态，无任何文本键）→ 解码后 kind==.box 且新字段全默认
+    ///（与 C-1 元素逐位相等——Review Focus 4：box 渲染路径不变的前提）。
+    func testDecodeBoxElementFromOldDraftUnchanged() throws {
+        let json = """
+        {"clips":[{"sourceStart":0,"sourceEnd":10}],"zoomSegments":[],
+         "overlays":[
+           {"id":"b1","kind":"box","start":1,"end":2,
+            "rect":[[0.1,0.2],[0.3,0.4]],"fillHex":"#FF3B30","opacity":0.5}
+         ]}
+        """
+        let document = try JSONDecoder().decode(EditDocument.self, from: Data(json.utf8))
+        XCTAssertEqual(
+            document.overlays,
+            [EditOverlay(id: "b1", start: 1, end: 2,
+                         rect: CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4))],
+            "C-1 box JSON 解码 == C-1 全默认元素（Equatable 全字段比对）")
+    }
+
+    /// 全字段文本元素 encode → decode 恒等（Equatable；六键无条件写出）。
+    func testEncodeRoundTripsTextFields() throws {
+        let overlay = EditOverlay(
+            id: "full", kind: .text, start: 1, end: 2, rect: Self.box,
+            fillHex: "#FFD60A", opacity: 0.8, text: "标题",
+            fontName: "PingFangSC-Regular", fontSize: 0.2,
+            strokeHex: "#000000", strokeWidth: 0.012, entrance: .fade)
+        let decoded = try JSONDecoder().decode(
+            EditOverlay.self, from: JSONEncoder().encode(overlay))
+        XCTAssertEqual(decoded, overlay, "encode → decode 恒等")
+    }
+
     // MARK: - 草稿格式兼容
 
     /// 旧文档 JSON 无 overlays 键 → 整文档可解码、overlays == []（零迁移）。
@@ -144,11 +227,12 @@ final class OverlayModelTests: XCTestCase {
     }
 
     /// 未知 kind（新版写入、旧版读取）与坏元素 → 逐项跳过、其余保留、文档不抛错（前向兼容）。
+    /// （C-2 起 kind "text" 已是合法 case——未知示例换 "sticker"，期望不变。）
     func testDecodeSkipsUnknownKindKeepsRest() throws {
         let json = """
         {"clips":[{"sourceStart":0,"sourceEnd":10}],"zoomSegments":[],
          "overlays":[
-           {"id":"future","kind":"text","start":1,"end":2,
+           {"id":"future","kind":"sticker","start":1,"end":2,
             "rect":[[0.1,0.2],[0.3,0.4]],"fillHex":"#000000","opacity":0.5},
            {"id":"box1","kind":"box","start":1,"end":2,
             "rect":[[0.1,0.2],[0.3,0.4]],"fillHex":"#FF3B30","opacity":0.5},

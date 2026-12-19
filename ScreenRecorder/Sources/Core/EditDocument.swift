@@ -264,8 +264,9 @@ struct EditTransition: Codable, Equatable {
 
 /// 覆盖轨叠层元素（C-1 基建，剪映「贴纸/文本」同构）：画布上的叠加元素，自带
 /// **成品时间轴**区间 [start, end)（半开）与画布归一化 rect（左上原点 0…1）。
-/// kind 从 box 起步（C-2 起增文本/字幕/贴纸/马赛克等 case）；样式字段取各 kind 共用
-/// 最小集（fillHex/opacity），后续 kind 扩字段的解码兜默认沿用同款 decodeIfPresent 纪律。
+/// kind：box（C-1）/ text（C-2 文本叠层——内容/字体/字号/描边/入场七要素），
+/// 后续字幕/贴纸/马赛克再扩 case；后续 kind 扩字段的解码兜默认沿用同款
+/// decodeIfPresent 纪律。
 /// 已知限制（本批有意）：波纹编辑（删除/插入/裁剪/接缝移动）暂不**平移**叠层时间轴
 /// ——validate 钳到新成品时长兜底；内容级重映射（关键帧走 reanchoredKeyframes 的同款
 /// 口径）归后续任务。
@@ -273,6 +274,14 @@ struct EditOverlay: Codable, Equatable, Identifiable {
     /// 元素种类（未知字符串解码即抛错——元素级跳过由 `EditDocument` 解码侧负责，不弃整稿）。
     enum Kind: String, Codable {
         case box
+        case text
+    }
+
+    /// 入场动画种类（C-2：none = 无、fade = 淡入；渲染层按 `entranceDuration`
+    /// 对元素 alpha 插值，kind 无关单路径）。
+    enum Entrance: String, Codable {
+        case none
+        case fade
     }
 
     /// 稳定标识（UUID 字符串；validate 不改写——元素身份）。
@@ -289,10 +298,28 @@ struct EditOverlay: Codable, Equatable, Identifiable {
     var fillHex: String
     /// 不透明度（0…1；validate 钳制）。
     var opacity: Double
+    /// 文本内容（kind == .text；空串 = 渲染层跳过该元素——模型不拒空文本，剪映允许
+    /// 空文本占位）。
+    var text: String = ""
+    /// 字体名（PostScript 名；"system" = 系统字体；草稿携带本机未知名 → 渲染层
+    /// CoreText 自动回退兜底，不炸不跳）。
+    var fontName: String = "system"
+    /// 归一化字号（**占画布高比例** 0…1，随分辨率缩放；validate 钳 0…1）。
+    var fontSize: Double = EditOverlay.defaultFontSize
+    /// 描边色（#RRGGBB；空串 = 无描边）。
+    var strokeHex: String = ""
+    /// 归一化描边宽（**占画布高比例** 0…1；0 = 无描边；validate 钳 0…1）。
+    var strokeWidth: Double = 0
+    /// 入场动画（默认无）。
+    var entrance: Entrance = .none
 
     init(id: String = UUID().uuidString, kind: Kind = .box,
          start: TimeInterval, end: TimeInterval, rect: CGRect,
-         fillHex: String = "#FF3B30", opacity: Double = 0.5) {
+         fillHex: String = "#FF3B30", opacity: Double = 0.5,
+         text: String = "", fontName: String = "system",
+         fontSize: Double = EditOverlay.defaultFontSize,
+         strokeHex: String = "", strokeWidth: Double = 0,
+         entrance: Entrance = .none) {
         self.id = id
         self.kind = kind
         self.start = start
@@ -300,16 +327,33 @@ struct EditOverlay: Codable, Equatable, Identifiable {
         self.rect = rect
         self.fillHex = fillHex
         self.opacity = opacity
+        self.text = text
+        self.fontName = fontName
+        self.fontSize = fontSize
+        self.strokeHex = strokeHex
+        self.strokeWidth = strokeWidth
+        self.entrance = entrance
     }
 
     /// 最短显示时长（秒；validate 硬约束——钳后跨度不足的元素丢弃，
     /// 与 `EditDocument.minimumClipSourceDuration` 同量级口径）。
     static let minimumDuration: TimeInterval = 0.05
 
+    /// 默认归一化字号（占画布高比例；随分辨率缩放）。
+    static let defaultFontSize: Double = 0.08
+    /// 默认文本 rect（画布中央带；左上原点归一化）。
+    static let defaultTextRect = CGRect(x: 0.3, y: 0.42, width: 0.4, height: 0.16)
+    /// 文本默认显示窗长（秒；创建便捷入口钳进成品轴用）。
+    static let defaultWindowDuration: TimeInterval = 3
+    /// 入场动画时长（秒；剪映同款起步语义，本批固定不可调）。
+    static let entranceDuration: TimeInterval = 0.5
+
     /// 校验 + 规整（纯函数；`EditDocument.validate` 尾部收口）：非有限值（时间/rect/
-    /// opacity 任一）整元素丢弃（延续关键帧口径——钳制救不了 NaN）；时间钳 [0, duration]
-    ///（duration 非有限/非正按 0 处理）、rect 分量逐个钳 0…1、opacity 钳 0…1；钳后
-    /// width/height ≤ 0 或跨度 < 最短时长 → 丢弃；**重复 id 保留先者**；id 不改写。
+    /// opacity/fontSize/strokeWidth 任一）整元素丢弃（延续关键帧口径——钳制救不了
+    /// NaN）；时间钳 [0, duration]（duration 非有限/非正按 0 处理）、rect 分量逐个钳
+    /// 0…1、opacity/fontSize/strokeWidth 钳 0…1；钳后 width/height ≤ 0 或跨度 <
+    /// 最短时长 → 丢弃；text 内容**不约束**（空文本合法——渲染层跳过）；**重复 id
+    /// 保留先者**；id 不改写。
     /// ⚠️ width/height 判定必须走 `rect.size`（**原值**）——`rect.width/height` 是
     /// 标准化访问器（负尺寸取绝对值），负宽/高会被误判成合法正值。
     static func validate(_ overlays: [EditOverlay], duration: TimeInterval) -> [EditOverlay] {
@@ -318,6 +362,7 @@ struct EditOverlay: Codable, Equatable, Identifiable {
         var seenIDs: Set<String> = []
         for var overlay in overlays {
             guard overlay.start.isFinite, overlay.end.isFinite, overlay.opacity.isFinite,
+                  overlay.fontSize.isFinite, overlay.strokeWidth.isFinite,
                   overlay.rect.origin.x.isFinite, overlay.rect.origin.y.isFinite,
                   overlay.rect.size.width.isFinite, overlay.rect.size.height.isFinite else { continue }
             overlay.start = min(max(overlay.start, 0), clampedDuration)
@@ -330,6 +375,8 @@ struct EditOverlay: Codable, Equatable, Identifiable {
                 height: min(max(overlay.rect.size.height, 0), 1))
             guard overlay.rect.size.width > 0, overlay.rect.size.height > 0 else { continue }
             overlay.opacity = min(max(overlay.opacity, 0), 1)
+            overlay.fontSize = min(max(overlay.fontSize, 0), 1)
+            overlay.strokeWidth = min(max(overlay.strokeWidth, 0), 1)
             guard seenIDs.insert(overlay.id).inserted else { continue } // 重复 id 保留先者
             result.append(overlay)
         }
@@ -337,12 +384,16 @@ struct EditOverlay: Codable, Equatable, Identifiable {
     }
 }
 
-/// EditOverlay 手写 Codable（兜默认同 EditClip 纪律）：id/kind/fillHex/opacity 缺键兜
-/// init 缺省值；start/end/rect 缺键或类型不符抛错——元素级失败由 `EditDocument` 解码侧
-/// 逐项跳过（未知 kind 同理让 init(from:) 抛错， synthesized 对非可选遇缺键直接抛 keyNotFound）。
+/// EditOverlay 手写 Codable（兜默认同 EditClip 纪律）：id/kind/fillHex/opacity 与文本
+/// 六键（text/fontName/fontSize/strokeHex/strokeWidth/entrance）缺键兜 init 缺省值
+/// ——旧 box 草稿解码后新字段全默认（box 渲染路径逐位不变的前提）；start/end/rect
+/// 缺键或类型不符抛错——元素级失败由 `EditDocument` 解码侧逐项跳过（未知 kind 同理
+/// 让 init(from:) 抛错，synthesized 对非可选遇缺键直接抛 keyNotFound）。encode 六键
+/// 无条件写出（box 元素也带——解码端兜默认，无害）。
 extension EditOverlay {
     enum CodingKeys: String, CodingKey {
         case id, kind, start, end, rect, fillHex, opacity
+        case text, fontName, fontSize, strokeHex, strokeWidth, entrance
     }
 
     init(from decoder: Decoder) throws {
@@ -354,6 +405,13 @@ extension EditOverlay {
         rect = try container.decode(CGRect.self, forKey: .rect)
         fillHex = try container.decodeIfPresent(String.self, forKey: .fillHex) ?? "#FF3B30"
         opacity = try container.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.5
+        text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        fontName = try container.decodeIfPresent(String.self, forKey: .fontName) ?? "system"
+        fontSize = try container.decodeIfPresent(Double.self, forKey: .fontSize)
+            ?? EditOverlay.defaultFontSize
+        strokeHex = try container.decodeIfPresent(String.self, forKey: .strokeHex) ?? ""
+        strokeWidth = try container.decodeIfPresent(Double.self, forKey: .strokeWidth) ?? 0
+        entrance = try container.decodeIfPresent(Entrance.self, forKey: .entrance) ?? .none
     }
 
     func encode(to encoder: Encoder) throws {
@@ -365,6 +423,12 @@ extension EditOverlay {
         try container.encode(rect, forKey: .rect)
         try container.encode(fillHex, forKey: .fillHex)
         try container.encode(opacity, forKey: .opacity)
+        try container.encode(text, forKey: .text)
+        try container.encode(fontName, forKey: .fontName)
+        try container.encode(fontSize, forKey: .fontSize)
+        try container.encode(strokeHex, forKey: .strokeHex)
+        try container.encode(strokeWidth, forKey: .strokeWidth)
+        try container.encode(entrance, forKey: .entrance)
     }
 }
 
