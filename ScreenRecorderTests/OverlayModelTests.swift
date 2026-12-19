@@ -13,6 +13,8 @@ import XCTest
 /// Codable 兜默认（缺键样式全兜 init 缺省）与全字段恒等回环。
 /// C-2 Task 3 追加：创建/字段编辑 API（addOverlay/addTextOverlay/updateOverlay/
 /// selectedTextOverlay）——创建即选中、窗口预钳进成品轴、缺 id 无操作。
+/// C-2 Task 4 追加：OverlayHexColor hex↔NSColor 纯函数钉测（面板接线走模型层已钉面
+/// ——E 批转场面板纪律，UI 不另设测试缝）。
 @MainActor
 final class OverlayModelTests: XCTestCase {
     private var directory: URL!
@@ -489,5 +491,38 @@ final class OverlayModelTests: XCTestCase {
             PreviewOverlayView.overlayContentRect(
                 viewSize: viewSize, videoSize: CGSize(width: CGFloat.infinity, height: 100)),
             CGRect(origin: .zero, size: viewSize), "非有限宽回退全幅")
+    }
+
+    // MARK: C-2 Task 4：hex 颜色纯函数钉测（OverlayHexColor——文本页签面板 ColorPicker
+    // ↔ EditOverlay #RRGGBB 字段双向转换的唯一使用面）
+
+    /// `#RRGGBB` 解析：标准 6 位 sRGB ≈ (1, 59/255, 48/255)；`#` 可省；小写回环；
+    /// 非法（非 hex 字符 / 空串 / 过长）→ nil。
+    func testColorFromHexParsesRGB() {
+        let red = OverlayHexColor.color(fromHex: "#FF3B30")
+        let srgb = red?.usingColorSpace(.sRGB)
+        XCTAssertNotNil(srgb)
+        XCTAssertEqual(srgb?.redComponent ?? -1, 1, accuracy: 1.0 / 255)
+        XCTAssertEqual(srgb?.greenComponent ?? -1, 59.0 / 255, accuracy: 1.0 / 255)
+        XCTAssertEqual(srgb?.blueComponent ?? -1, 48.0 / 255, accuracy: 1.0 / 255)
+        // `#` 可省
+        XCTAssertNotNil(OverlayHexColor.color(fromHex: "FF3B30"))
+        // 小写回环：解析等色，回存大写（面板显示/存储口径分离）
+        let lower = OverlayHexColor.color(fromHex: "#ff3b30")?.usingColorSpace(.sRGB)
+        XCTAssertEqual(lower?.greenComponent ?? -1, 59.0 / 255, accuracy: 1.0 / 255)
+        XCTAssertEqual(
+            OverlayHexColor.hex(from: OverlayHexColor.color(fromHex: "#ff3b30")!),
+            "#FF3B30")
+        // 非法输入
+        XCTAssertNil(OverlayHexColor.color(fromHex: "XYZ"))
+        XCTAssertNil(OverlayHexColor.color(fromHex: ""))
+        XCTAssertNil(OverlayHexColor.color(fromHex: "#FFFFFF00"))
+    }
+
+    /// 白色回环 + alpha 剔除（ColorPicker 永远给不透明；alpha ≠ 1 输入仍按 RGB 出串）。
+    func testHexFromColorRoundTripsWhite() {
+        let white = OverlayHexColor.color(fromHex: "#FFFFFF")!
+        XCTAssertEqual(OverlayHexColor.hex(from: white), "#FFFFFF")
+        XCTAssertEqual(OverlayHexColor.hex(from: NSColor(white: 1, alpha: 0.5)), "#FFFFFF")
     }
 }

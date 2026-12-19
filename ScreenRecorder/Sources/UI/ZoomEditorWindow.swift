@@ -3473,6 +3473,32 @@ final class ZoomEditorModel: ObservableObject {
 /// 且 VideoPlayer 的传输控件本是 SwiftUI 层（本窗口族内不可交互）。AVPlayerView 为
 /// AppKit 控件：强制 AVKit 链接消除崩溃，传输控件（悬浮样式）原生可用。裁切（裁剪/
 /// 拼接/多轨）不做（spec §5 P9 非目标）。
+
+/// 叠层 hex 颜色纯函数（C-2 文本页签面板）：`EditOverlay` 的 #RRGGBB 字段 ↔ 面板
+/// ColorPicker 显示色双向转换的唯一使用面。internal 供钉测；文件级（无状态）。
+enum OverlayHexColor {
+    /// `#RRGGBB` → sRGB 色：`#` 可省、大小写不敏感；非法（非 hex 字符 / 位数 ≠ 6 /
+    /// 空串 / 过长）→ nil（面板侧以白色兜底显示）。
+    nonisolated static func color(fromHex hex: String) -> NSColor? {
+        let digits = hex.hasPrefix("#") ? hex.dropFirst() : hex[hex.startIndex...]
+        guard digits.count == 6, digits.allSatisfy({ $0.isHexDigit }),
+              let value = UInt64(digits, radix: 16) else { return nil }
+        return NSColor(srgbRed: CGFloat((value >> 16) & 0xFF) / 255,
+                       green: CGFloat((value >> 8) & 0xFF) / 255,
+                       blue: CGFloat(value & 0xFF) / 255, alpha: 1)
+    }
+
+    /// NSColor → `#RRGGBB` 大写：转 sRGB 取 RGB 分量（alpha 剔除——ColorPicker 永远
+    /// 给不透明色）；不可转换的异色空间兜白（与 color(fromHex:) 非法兜底同色）。
+    nonisolated static func hex(from color: NSColor) -> String {
+        guard let srgb = color.usingColorSpace(.sRGB) else { return "#FFFFFF" }
+        return String(format: "#%02X%02X%02X",
+                      Int(round(srgb.redComponent * 255)),
+                      Int(round(srgb.greenComponent * 255)),
+                      Int(round(srgb.blueComponent * 255)))
+    }
+}
+
 struct ZoomEditorView: View {
     @ObservedObject var model: ZoomEditorModel
     @ObservedObject var viewModel: RecordingListViewModel
@@ -3600,7 +3626,8 @@ struct ZoomEditorView: View {
             case .digitalHuman: return "person.crop.circle"
             }
         }
-        var isImplemented: Bool { self == .media || self == .audio || self == .transition }
+        var isImplemented: Bool { self == .media || self == .audio || self == .transition
+                                  || self == .text }
     }
 
     @State private var sideTab: SideTab = .media
@@ -3636,6 +3663,8 @@ struct ZoomEditorView: View {
                         audioMaterialContent
                     } else if sideTab == .transition {
                         transitionMaterialContent
+                    } else if sideTab == .text {
+                        textMaterialContent
                     } else {
                         materialContent
                     }
@@ -3901,6 +3930,198 @@ struct ZoomEditorView: View {
         .help(seam == nil
               ? NSLocalizedString("需要两个相邻片段", comment: "Transition panel no seam")
               : title)
+    }
+
+    /// 左栏文本页签（C-2 Task 4）：提示行 + 「添加文本」+ 三枚预设 chip + 选中编辑节。
+    /// 镜像 `transitionMaterialContent` 纪律：每控件显式 `Binding(get:set:)`、set 全走
+    /// `model.updateOverlay(id:)` 统一闸（validate + 撤销 + 落盘一条龙）；接线不另设
+    /// 测试缝——模型层已钉面（E 批转场面板同款）。
+    private var textMaterialContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("作用于选中的文本叠层")
+                .font(.caption2).foregroundStyle(.tertiary)
+            Button {
+                model.addTextOverlay()
+            } label: {
+                Label("添加文本", systemImage: "plus.circle")
+                    .font(.caption)
+            }
+            .disabled(model.clipsDocument.outputDuration < EditOverlay.minimumDuration)
+            .help(model.clipsDocument.outputDuration < EditOverlay.minimumDuration
+                  ? NSLocalizedString("需要先导入素材（成片时长不足）",
+                                      comment: "Text panel add disabled")
+                  : NSLocalizedString("添加文本", comment: "Text panel add"))
+            HStack(spacing: 6) {
+                textPresetButton("默认文本", fillHex: "#FFFFFF", strokeHex: "", strokeWidth: 0)
+                textPresetButton("白字黑边", fillHex: "#FFFFFF", strokeHex: "#000000",
+                                 strokeWidth: 0.012)
+                textPresetButton("黄字黑边", fillHex: "#FFD60A", strokeHex: "#000000",
+                                 strokeWidth: 0.012)
+            }
+            if let overlay = model.selectedTextOverlay {
+                textOverlayEditor(overlay)
+            } else {
+                // 无文本选中（含选中 box——selectedTextOverlay 按 kind 过滤为 nil）同此提示。
+                Text("选中时间线上的文本叠层后编辑")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// 预设 chip：样式镜像转场种类按钮（选中态 accent 底——选中叠层三样式字段与预设
+    /// 全等时高亮）；点击创建新文本叠层（默认窗落播放头，组元素走 addOverlay 统一闸）。
+    private func textPresetButton(_ title: String, fillHex: String, strokeHex: String,
+                                  strokeWidth: Double) -> some View {
+        let isSelected = model.selectedTextOverlay.map { overlay in
+            overlay.fillHex == fillHex && overlay.strokeHex == strokeHex
+                && overlay.strokeWidth == strokeWidth
+        } ?? false
+        return Button {
+            model.addTextOverlay(fillHex: fillHex, strokeHex: strokeHex, strokeWidth: strokeWidth)
+        } label: {
+            Text(title)
+                .font(.caption)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6)
+                    .fill(isSelected ? OmiStyle.accent.opacity(0.18) : Color.secondary.opacity(0.08)))
+                .foregroundStyle(isSelected ? OmiStyle.accent : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .help(title)
+    }
+
+    /// 选中文本叠层编辑节（字段接线全走 `overlayFieldBinding` 系——缺选中回 fallback
+    /// 显示、写回过 `updateOverlay` 统一闸）。
+    private func textOverlayEditor(_ overlay: EditOverlay) -> some View {
+        let id = overlay.id
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("内容").font(.caption).foregroundStyle(OmiStyle.subtleText)
+            TextEditor(text: Binding(
+                get: { model.selectedTextOverlay.flatMap { $0.id == id ? $0.text : nil } ?? "" },
+                // 外层 set 形参显式命名——$1 在内层闭包里指内层第二参（不存在），穿不进来。
+                set: { newValue in model.updateOverlay(id: id) { $0.text = newValue } }))
+                .font(.caption)
+                .frame(height: 44)
+            HStack(spacing: 6) {
+                Text("字体").font(.caption).foregroundStyle(OmiStyle.subtleText)
+                Picker("", selection: Binding(
+                    get: { model.selectedTextOverlay.flatMap { $0.id == id ? $0.fontName : nil }
+                        ?? "system" },
+                    set: { newValue in model.updateOverlay(id: id) { $0.fontName = newValue } })) {
+                    Text("默认").tag("system")
+                    Text("苹方").tag("PingFangSC-Regular")
+                    Text("宋体").tag("Songti SC")
+                    Text("楷体").tag("Kaiti SC")
+                }
+                .labelsHidden()
+            }
+            textOverlaySliderRow("字号",
+                                 binding: overlayFieldBinding(id, \.fontSize,
+                                                              fallback: EditOverlay.defaultFontSize),
+                                 range: 0.02...0.25) {
+                // 显示 %（×100）；括号防 ?? 与 * 优先级串位。
+                String(format: "%.0f%%",
+                       (model.selectedTextOverlay?.fontSize ?? EditOverlay.defaultFontSize) * 100)
+            }
+            textOverlaySliderRow("不透明度",
+                                 binding: overlayFieldBinding(id, \.opacity, fallback: 0.5),
+                                 range: 0...1)
+            HStack(spacing: 6) {
+                textOverlayColorRow("填充色", id: id, keyPath: \.fillHex)
+                textOverlayColorRow("描边", id: id, keyPath: \.strokeHex)
+            }
+            textOverlaySliderRow("描边宽",
+                                 binding: overlayFieldBinding(id, \.strokeWidth, fallback: 0),
+                                 range: 0...0.05)
+            HStack(spacing: 6) {
+                Text("入场").font(.caption).foregroundStyle(OmiStyle.subtleText)
+                Picker("", selection: Binding(
+                    get: { model.selectedTextOverlay.flatMap { $0.id == id ? $0.entrance : nil }
+                        ?? .none },
+                    set: { newValue in model.updateOverlay(id: id) { $0.entrance = newValue } })) {
+                    Text("无").tag(EditOverlay.Entrance.none)
+                    Text("淡入").tag(EditOverlay.Entrance.fade)
+                }
+                .labelsHidden()
+            }
+            Text("位置大小").font(.caption).foregroundStyle(OmiStyle.subtleText)
+            textOverlaySliderRow("X 位置",
+                                 binding: overlayRectBinding(id, \.rect.origin.x, fallback: 0.3),
+                                 range: 0...1)
+            textOverlaySliderRow("Y 位置",
+                                 binding: overlayRectBinding(id, \.rect.origin.y, fallback: 0.42),
+                                 range: 0...1)
+            textOverlaySliderRow("宽度",
+                                 binding: overlayRectBinding(id, \.rect.size.width, fallback: 0.4),
+                                 range: 0...1)
+            textOverlaySliderRow("高度",
+                                 binding: overlayRectBinding(id, \.rect.size.height, fallback: 0.16),
+                                 range: 0...1)
+            Button(role: .destructive) {
+                model.removeOverlay(id: id)
+            } label: {
+                Text("删除").font(.caption)
+            }
+            .help(NSLocalizedString("删除", comment: "Overlay delete"))
+        }
+    }
+
+    /// 行式滑杆（label + Slider；字号行附 % 读数——归一化字号×100 直观化）。
+    private func textOverlaySliderRow(_ title: String, binding: Binding<Double>,
+                                      range: ClosedRange<Double>,
+                                      readout: (() -> String)? = nil) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.caption).foregroundStyle(OmiStyle.subtleText)
+            Slider(value: binding, in: range)
+            if let readout {
+                Text(readout()).font(.caption2).monospacedDigit()
+                    .foregroundStyle(OmiStyle.subtleText)
+            }
+        }
+    }
+
+    /// 行式取色器（label + ColorPicker）：get 实读选中元素 hex（id 防串；空串/非法
+    /// ——描边无色——显示兜白，点开即改）；set 经 `OverlayHexColor.hex(from:)` 回存
+    /// 大写 sRGB（alpha 剔除——supportsOpacity false 双保险）。
+    private func textOverlayColorRow(_ title: String, id: String,
+                                     keyPath: WritableKeyPath<EditOverlay, String>) -> some View {
+        HStack(spacing: 6) {
+            Text(title).font(.caption).foregroundStyle(OmiStyle.subtleText)
+            ColorPicker("", selection: Binding(
+                get: { Color(nsColor: OverlayHexColor.color(
+                    fromHex: model.selectedTextOverlay.flatMap {
+                        $0.id == id ? $0[keyPath: keyPath] : nil
+                    } ?? "") ?? .white) },
+                set: { newColor in
+                    model.updateOverlay(id: id) {
+                        $0[keyPath: keyPath] = OverlayHexColor.hex(from: NSColor(newColor))
+                    }
+                }), supportsOpacity: false)
+                .labelsHidden()
+        }
+    }
+
+    /// 叠层 Double 字段绑定：get 实读选中元素（id 防串——选中已切走时回 fallback）、
+    /// set 经 `updateOverlay` 统一闸（validate 钳制兜底）。
+    private func overlayFieldBinding(_ id: String, _ keyPath: WritableKeyPath<EditOverlay, Double>,
+                                     fallback: Double) -> Binding<Double> {
+        Binding(
+            get: { model.selectedTextOverlay.flatMap { $0.id == id ? $0[keyPath: keyPath] : nil } ?? fallback },
+            set: { newValue in model.updateOverlay(id: id) { $0[keyPath: keyPath] = newValue } })
+    }
+
+    /// rect 分量绑定（CGRect 坐标域是 CGFloat 独立类型，Slider 走 Double——边界转换；
+    /// get/set 纪律同 `overlayFieldBinding`）。
+    private func overlayRectBinding(_ id: String, _ keyPath: WritableKeyPath<EditOverlay, CGFloat>,
+                                    fallback: CGFloat) -> Binding<Double> {
+        Binding(
+            get: { Double(model.selectedTextOverlay.flatMap {
+                $0.id == id ? $0[keyPath: keyPath] : nil
+            } ?? fallback) },
+            set: { newValue in
+                model.updateOverlay(id: id) { $0[keyPath: keyPath] = CGFloat(newValue) }
+            })
     }
 
     /// 多源预览准备状态覆盖层（单源且无会话恒空）：准备中「正在准备预览…」；失败显示
@@ -4639,7 +4860,10 @@ struct ZoomEditorView: View {
 
             // —— 功能组（02.png 左起：文本 / 遮挡 / 裁剪 / 倒放 / 镜像 / 旋转 …） ——
             // 未实现的仍置灰并写明原因（裁剪不复刻、复制片段需时间线支持同素材多次出现）。
-            disabledTool("textformat.characters", "文本：未实现")
+            // 文本（C-2 Task 4 解锁）：点击切左栏文本页签（02.png 序位不变）。
+            Button { sideTab = .text } label: {
+                Image(systemName: "textformat.characters")
+            }.help("文本")
             disabledTool("shield", "遮挡/马赛克：未实现")
             disabledTool("crop", "裁剪：未实现")
             // 倒放 / 变速 / 定格（Task 10b 模型接线）

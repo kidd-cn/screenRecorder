@@ -529,3 +529,29 @@
 
 /* Overlay lane (C-1 Task 5) */
 "标注框" = "Box";
+
+/* Text side tab panel + overlay lane text kind label (C-2 Task 4, 2026-12-19;
+   "文本" is shared by the side tab title, toolbar help, and lane label) */
+"文本" = "Text";
+"默认文本" = "Default Text";
+"添加文本" = "Add Text";
+"白字黑边" = "White, Black Outline";
+"黄字黑边" = "Yellow, Black Outline";
+"作用于选中的文本叠层" = "Applies to the selected text overlay";
+"选中时间线上的文本叠层后编辑" = "Select a text overlay on the timeline to edit";
+"需要先导入素材（成片时长不足）" = "Import media first (output duration too short)";
+"字体" = "Font";
+"内容" = "Content";
+"描边" = "Outline";
+"描边宽" = "Outline Width";
+"填充色" = "Fill Color";
+"不透明度" = "Opacity";
+"入场" = "Entrance";
+"淡入" = "Fade In";
+"默认" = "Default";
+"苹方" = "PingFang";
+"宋体" = "Songti";
+"楷体" = "Kaiti";
+"X 位置" = "X Position";
+"Y 位置" = "Y Position";
+"高度" = "Height";

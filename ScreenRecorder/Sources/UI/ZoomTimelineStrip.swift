@@ -1090,9 +1090,8 @@ final class ZoomTimelineCanvas: NSView {
     /// 叠层 kind 本地名（车道块内标签；C-2 起随 kind 扩充）。
     private func overlayKindLabel(_ kind: EditOverlay.Kind) -> String {
         switch kind {
-        // .text 暂随 box 标签（C-2 Task 4 换「文本」本地名 + 双语补键；文本创建入口
-        // 未开放前车道不会出现 text 元素）
-        case .box, .text: NSLocalizedString("标注框", comment: "Overlay lane box kind label")
+        case .box: NSLocalizedString("标注框", comment: "Overlay lane box kind label")
+        case .text: NSLocalizedString("文本", comment: "Overlay lane text kind label")
         }
     }
 
