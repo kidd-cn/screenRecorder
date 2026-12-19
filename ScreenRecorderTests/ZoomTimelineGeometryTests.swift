@@ -658,6 +658,42 @@ final class AspectFillCenteringTests: XCTestCase {
         XCTAssertEqual(rect.midY, band.midY, "垂直居中")
         XCTAssertEqual(rect.midX, band.midX, "水平居中")
     }
+
+    /// 视频带逐片段块布局（2026-12-19 换位命中面 Task 7）：成品轴首尾相接，宽度按
+    /// `displayDuration`（变速片段折算），纵向 = 视频带全高。
+    func testClipBlocksLayoutAccumulatesDisplayDurations() {
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 1),            // 1s
+                     EditClip(sourceStart: 0, sourceEnd: 2, speed: 2)]  // 1s（变速折算）
+        let blocks = ZoomTimelineGeometry.clipBlocks(
+            clips: clips, scale: 100, offset: 0, height: 100)
+        XCTAssertEqual(blocks.count, 2)
+        XCTAssertEqual(blocks[0].index, 0)
+        XCTAssertEqual(blocks[1].index, 1)
+        let band = ZoomTimelineGeometry.videoBandRect(height: 100, width: 0)
+        XCTAssertEqual(blocks[0].rect,
+                       CGRect(x: 0, y: band.minY, width: 100, height: band.height))
+        XCTAssertEqual(blocks[1].rect.minX, 100, accuracy: 1e-6, "首尾相接（缝隙为 0）")
+        XCTAssertEqual(blocks[1].rect.width, 100, accuracy: 1e-6, "变速片段宽按 displayDuration")
+        XCTAssertEqual(blocks[1].rect.height, band.height)
+    }
+
+    /// 命中优先级（Task 7）：缩放段块 > 接缝手柄（±4pt）> 片段块 > 空白。
+    func testHitPrefersSeamHandleThenClipBlock() {
+        let clipBlocks = [(index: 0, rect: CGRect(x: 0, y: 10, width: 100, height: 40)),
+                          (index: 1, rect: CGRect(x: 100, y: 10, width: 100, height: 40))]
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 50, y: 30), zoomBlocks: [],
+                                                seams: [], height: 100,
+                                                clipBlocks: clipBlocks),
+                       .clipBlock(index: 0), "块中段 → 片段块")
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 98, y: 30), zoomBlocks: [],
+                                                seams: [(seam: 1, position: 100)],
+                                                height: 100, clipBlocks: clipBlocks),
+                       .seamHandle(index: 1), "接缝 ±4pt 优先于块（x98 距缝 2pt）")
+        XCTAssertEqual(ZoomTimelineGeometry.hit(at: CGPoint(x: 250, y: 30), zoomBlocks: [],
+                                                seams: [], height: 100,
+                                                clipBlocks: clipBlocks),
+                       .background, "块区外 → 空白")
+    }
 }
 
 /// letterbox（fit）语义钉测（缝保留语义——2026-12-05 用户新裁定 filmstrip 槽位帧

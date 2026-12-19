@@ -127,13 +127,15 @@ enum ZoomTimelineGeometry {
         let rect: CGRect
     }
 
-    /// 命中分类（剪辑 v2 片段流）：缩放段把手/段体、接缝把手（含首尾裁切缝）、背景。
+    /// 命中分类（剪辑 v2 片段流）：缩放段把手/段体、接缝把手（含首尾裁切缝）、片段块
+    ///（2026-12-19 换位命中面）、背景。
     enum Hit: Equatable {
         case background
         case leadingHandle(index: Int)
         case trailingHandle(index: Int)
         case segment(index: Int)
         case seamHandle(index: Int)
+        case clipBlock(index: Int)
     }
 
     /// 段块矩形（画布坐标）：x = timeToX(start)（含平移），宽 = max((end − start) × scale,
@@ -177,7 +179,8 @@ enum ZoomTimelineGeometry {
     /// 命中重载：接缝带显式接缝号（Task 16——过滤掉定格/倒放相邻接缝后仍能返回
     /// 真实接缝号，避免转场菜单/移动接缝错位）。取最近一条且 ≤ `seamHitHalfWidth`。
     static func hit(at point: CGPoint, zoomBlocks: [Block],
-                    seams: [(seam: Int, position: CGFloat)], height: CGFloat) -> Hit {
+                    seams: [(seam: Int, position: CGFloat)], height: CGFloat,
+                    clipBlocks: [(index: Int, rect: CGRect)] = []) -> Hit {
         let zoomHit = hit(at: point, in: zoomBlocks)
         if zoomHit != .background { return zoomHit }
         var nearest: (position: Int, seam: Int)?
@@ -190,8 +193,29 @@ enum ZoomTimelineGeometry {
             }
         }
         if let nearest { return .seamHandle(index: nearest.seam) }
+        for block in clipBlocks.reversed() {
+            if block.rect.contains(point) { return .clipBlock(index: block.index) }
+        }
         _ = height
         return .background
+    }
+
+    /// 视频带逐片段块矩形（2026-12-19 换位命中面，Task 7）：成品轴 x = timeToX(输出
+    /// 起点，输出起点 = 前序 `displayDuration` 累加——与 compositionPlacements 同一
+    /// 铺排真源），宽 = `displayDuration × scale`（变速片段折算），纵向 = 视频带全高。
+    /// 换位拖拽/块单击的命中面；缩放段块与接缝手柄命中优先于本层（hit 分类序）。
+    static func clipBlocks(clips: [EditClip], scale: CGFloat,
+                           offset: TimeInterval, height: CGFloat) -> [(index: Int, rect: CGRect)] {
+        let band = videoBandRect(height: height, width: 0)
+        var cursor: TimeInterval = 0
+        return clips.enumerated().map { index, clip in
+            let start = cursor
+            cursor += clip.displayDuration
+            let x = timeToX(start, pxPerSec: scale, offset: offset)
+            let width = max(clip.displayDuration * scale, minimumBlockWidth)
+            return (index: index,
+                    rect: CGRect(x: x, y: band.minY, width: width, height: band.height))
+        }
     }
 
     static func hit(at point: CGPoint, in blocks: [Block]) -> Hit {
@@ -487,6 +511,9 @@ final class ZoomTimelineCanvas: NSView {
     }
 
     private var dragSession: DragSession?
+    /// 片段块按下待定态（2026-12-19 换位 Task 7）：未拖 ≥6px 前是单击候选（选中 +
+    /// 播放头落点）；拖越阈值 → Task 8 升格为换位会话。nil = 无待定。
+    private var pendingClipPress: (index: Int, startX: CGFloat, time: TimeInterval)?
     /// 当前激活的磁吸点（拖拽中画黄色指示线；松手/脱吸清除）。
     private var activeSnapIndicator: TimeInterval?
     /// 叠层拖拽预览（C-1 Task 5：未提交位移画在拖拽位；mouseUp 经模型闸提交后清除）。
@@ -1172,8 +1199,11 @@ final class ZoomTimelineCanvas: NSView {
             // 单击音频道 = 跳播（与视频带一致）；拖动落入下方通用波纹删除分支
         }
         let zoomBlocks = currentBlocks(scale: scale)
+        let clipBlocks = ZoomTimelineGeometry.clipBlocks(
+            clips: model.clips, scale: scale, offset: offset, height: bounds.height)
         switch ZoomTimelineGeometry.hit(at: point, zoomBlocks: zoomBlocks,
-                                        seams: seamHandlePositions(), height: bounds.height) {
+                                        seams: seamHandlePositions(), height: bounds.height,
+                                        clipBlocks: clipBlocks) {
         case .leadingHandle(let index):
             beginZoomDrag(index: index, isLeading: true, startX: point.x, model: model)
         case .trailingHandle(let index):
@@ -1189,6 +1219,23 @@ final class ZoomTimelineCanvas: NSView {
             dragSession = DragSession(
                 kind: .seamHandle(seamIndex: seamIndex, baseSourceTime: baseSource),
                 startX: point.x, lastSnappedTime: baseSource)
+        case .clipBlock(let index):
+            let rawTime = ZoomTimelineGeometry.xToTime(point.x, pxPerSec: scale, offset: offset)
+            if event.modifierFlags.contains(.option) {
+                // ⌥ + 块上按下 = 框选波纹删除起选（原空白拖选迁移——升格后片段铺满
+                // 视频带，空白不复存在；Task 7 手势重划 D2）。
+                let snapped = ZoomTimelineGeometry.magnetSnap(
+                    proposed: rawTime, previous: nil, activeSnap: nil,
+                    candidates: magnetCandidates(model: model),
+                    toleranceSeconds: snapTolerance(pxPerSec: scale))
+                let anchor = snapped?.time ?? rawTime
+                activeSnapIndicator = snapped != nil ? anchor : nil
+                dragSession = DragSession(
+                    kind: .rippleDelete(anchor: anchor), startX: point.x, lastSnappedTime: anchor)
+                return
+            }
+            // 块按下待定：单击（未拖 ≥6px）= 选中 + 播放头落点；拖动 = 换位（Task 8）。
+            pendingClipPress = (index: index, startX: point.x, time: rawTime)
         case .background:
             let rawTime = ZoomTimelineGeometry.xToTime(point.x, pxPerSec: scale, offset: offset)
             if event.modifierFlags.contains(.command), let clipIndex = model.clipIndex(atOutputTime: rawTime) {
@@ -1196,8 +1243,19 @@ final class ZoomTimelineCanvas: NSView {
                 model.selectedClipIndex = model.selectedClipIndex == clipIndex ? nil : clipIndex
                 return
             }
-            // 空白按下：波纹删除拖选武装（拖出 ≥4px 成红罩预览）；松手未拖 = 点击跳播。
-            // 锚点参与磁吸（吸缝边）。
+            if event.modifierFlags.contains(.option) {
+                // ⌥ + 空白按下：框选波纹删除起选（升格后空白仅剩无 clip 覆盖区）。
+                let snapped = ZoomTimelineGeometry.magnetSnap(
+                    proposed: rawTime, previous: nil, activeSnap: nil,
+                    candidates: magnetCandidates(model: model),
+                    toleranceSeconds: snapTolerance(pxPerSec: scale))
+                let anchor = snapped?.time ?? rawTime
+                activeSnapIndicator = snapped != nil ? anchor : nil
+                dragSession = DragSession(
+                    kind: .rippleDelete(anchor: anchor), startX: point.x, lastSnappedTime: anchor)
+                return
+            }
+            // 空白按下（无 ⌥）：仅点击跳播（松手未拖；拖选已退役迁 ⌥）。
             let snapped = ZoomTimelineGeometry.magnetSnap(
                 proposed: rawTime, previous: nil, activeSnap: nil,
                 candidates: magnetCandidates(model: model), toleranceSeconds: snapTolerance(pxPerSec: scale))
@@ -1316,6 +1374,15 @@ final class ZoomTimelineCanvas: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        // 片段块待定态：拖越阈值 → 取消单击候选（Task 8 在此升格换位会话）；未越阈值
+        // 不产生任何预览。
+        if pendingClipPress != nil {
+            let point = convert(event.locationInWindow, from: nil)
+            if let pending = pendingClipPress, abs(point.x - pending.startX) >= 6 {
+                pendingClipPress = nil
+            }
+            return
+        }
         guard let session = dragSession, let model else { return }
         let point = convert(event.locationInWindow, from: nil)
         let scale = pxPerSec(model: model)
@@ -1339,7 +1406,9 @@ final class ZoomTimelineCanvas: NSView {
             model.moveSeam(at: seamIndex, toSourceTime: sourceTarget)
             model.scrub(to: currentTime)
         case .rippleDelete(let anchor):
-            // 波纹删除拖选：红罩预览（含磁吸/穿越）；扫查跟随光标（原始成品坐标）。
+            // 波纹删除拖选（⌥ 武装——Task 7 手势重划 D2：原空白拖选退役）：红罩预览
+            //（含磁吸/穿越）；扫查跟随光标（原始成品坐标）。无 ⌥ → 仅点击跳播路径。
+            guard event.modifierFlags.contains(.option) else { return }
             guard abs(point.x - session.startX) >= 4 else { return }
             let previous = session.lastSnappedTime
             let raw = ZoomTimelineGeometry.xToTime(point.x, pxPerSec: scale, offset: offset)
@@ -1374,6 +1443,15 @@ final class ZoomTimelineCanvas: NSView {
             model?.ripplePreview = nil
             if model?.dragPreview != nil { model?.dragPreview = nil }
             overlayDragPreview = nil
+        }
+        // 片段块单击（未拖 ≥6px）：选中该片段 + 播放头落到点击点（2026-12-19 D2）。
+        if let pending = pendingClipPress {
+            pendingClipPress = nil
+            if let model {
+                model.selectedClipIndex = pending.index
+                model.seek(to: pending.time)
+            }
+            return
         }
         guard let session = dragSession, let model else { return }
         switch session.kind {
@@ -1418,6 +1496,10 @@ final class ZoomTimelineCanvas: NSView {
                 return nil // 片头/片尾缝无转场
             }
             return ZoomEditorMenus.transitionMenu(at: seamIndex, model: model)
+        case .clipBlock(let hitIndex):
+            // 片段块右键：先选中（⌫ 分割删除等键盘流可用）；块专属菜单后续批次。
+            model.selectedClipIndex = hitIndex
+            return nil
         case .background:
             return nil
         }
