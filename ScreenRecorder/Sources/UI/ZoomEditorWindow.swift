@@ -3981,6 +3981,9 @@ struct ZoomEditorView: View {
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 8)
             .fill(Color.secondary.opacity(0.08)))
+        // 拖入时间线（2026-12-20 媒体池拖放 Task 3）：NSItemProvider 字符串 = 来源 id，
+        // 时间线画布 .string 目的地消费（拖动中显示插入指示线，松手按落点插入）。
+        .onDrag { NSItemProvider(object: source.id as NSString) }
     }
 
     /// 卡片缩略图（16:9 容器、aspect-fill；无缩略图 → 胶片占位）。

@@ -475,6 +475,58 @@ final class ZoomTimelineCanvas: NSView {
     ///（FloatingControlBarPanel `$state` 订阅同款纪律），绕过宿主桥。
     private var changeObservation: AnyCancellable?
 
+    // MARK: 媒体池拖放（2026-12-20 Task 3）：卡片 onDrag（NSItemProvider 字符串 = 来源
+    // id）→ 画布 .string 拖放目的地；拖动中显示插入指示线（青色全高），松手按落点插入
+    //（insertSourceAtOutputTime：缝插/段内分割插/末尾追加，剪映同款）。
+    private var dropInsertionTime: TimeInterval?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            registerForDraggedTypes([.string])
+        }
+    }
+
+    private func dropOutputTime(at point: CGPoint) -> TimeInterval? {
+        guard let model else { return nil }
+        let scale = pxPerSec(model: model)
+        let offset = model.timelineOffset
+        let raw = ZoomTimelineGeometry.xToTime(point.x, pxPerSec: scale, offset: offset)
+        return min(max(raw, 0), model.outputDuration)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard model != nil,
+              sender.draggingPasteboard.canReadObject(forClasses: [NSString.self]) else { return [] }
+        dropInsertionTime = dropOutputTime(at: convert(sender.draggingLocation, from: nil))
+        needsDisplay = true
+        return .move
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        dropInsertionTime = dropOutputTime(at: convert(sender.draggingLocation, from: nil))
+        needsDisplay = true
+        return .move
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dropInsertionTime = nil
+        needsDisplay = true
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer {
+            dropInsertionTime = nil
+            needsDisplay = true
+        }
+        guard let model else { return false }
+        let point = convert(sender.draggingLocation, from: nil)
+        guard let time = dropOutputTime(at: point),
+              let sourceID = sender.draggingPasteboard.string(forType: .string) else { return false }
+        model.insertSourceAtOutputTime(id: sourceID, outputTime: time)
+        return true
+    }
+
     private func observeModel() {
         changeObservation?.cancel()
         guard let model else { return }
@@ -766,6 +818,13 @@ final class ZoomTimelineCanvas: NSView {
             NSColor.systemBlue.withAlphaComponent(0.9).setFill()
             NSBezierPath(rect: CGRect(x: seamX - 1.5, y: band.minY, width: 3,
                                       height: band.height)).fill()
+        }
+
+        // 媒体池拖放插入指示线（Task 3）：青色全高，区别于换位的蓝色带内线。
+        if let dropTime = dropInsertionTime, scale > 0 {
+            let x = ZoomTimelineGeometry.timeToX(dropTime, pxPerSec: scale, offset: offset)
+            NSColor.systemTeal.withAlphaComponent(0.9).setFill()
+            NSBezierPath(rect: CGRect(x: x - 1.5, y: 0, width: 3, height: bounds.height)).fill()
         }
 
         // 片段流：接缝竖线（白 1pt）+ 选中 clip 高亮（蓝 1pt 描边）；缩略图/波形经
