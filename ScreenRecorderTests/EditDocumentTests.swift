@@ -15,12 +15,12 @@ final class EditDocumentTests: XCTestCase {
     /// 对调——画面在接缝处跳变）。非法丢弃/钳制规则不变；重叠对**任一**已保留片段判定
     ///（保留先者）；零长区间（frozen 的 `[s, s]`）只与「仅相接」的区间不重叠，落在已保留
     /// 片段**内部**的零长区间仍判重叠丢弃（定格段须排在相邻片段之外——Task 10b 依赖）。
-    func testValidatePreservesAuthoredOrderAndKeepsFirstOnOverlap() {
+    func testValidatePreservesAuthoredOrderAndDropsIllegalClips() {
         let document = EditDocument.validate(EditDocument(
             clips: [
                 EditClip(sourceStart: 2, sourceEnd: 4),
                 EditClip(sourceStart: -1, sourceEnd: 1), // 乱序输入 + 钳 start ≥ 0：保持输入序
-                EditClip(sourceStart: 3, sourceEnd: 6, speed: 50), // 与已保留 [2,4) 重叠（上一个已保留是 [0,1)，不重叠）→ 丢弃
+                EditClip(sourceStart: 3, sourceEnd: 6, speed: 50), // 同源重叠不再丢弃（2026-12-20 平权：同素材可多次出现）→ 保留
                 EditClip(sourceStart: 5, sourceEnd: 5), // 零长丢弃
                 EditClip(sourceStart: 6, sourceEnd: 2), // 倒序丢弃
                 EditClip(sourceStart: 8, sourceEnd: 9, speed: 0.01), // 速度钳 0.25
@@ -29,6 +29,7 @@ final class EditDocumentTests: XCTestCase {
         XCTAssertEqual(document.clips, [
             EditClip(sourceStart: 2, sourceEnd: 4),
             EditClip(sourceStart: 0, sourceEnd: 1),
+            EditClip(sourceStart: 3, sourceEnd: 6, speed: 4), // speed 50 → 钳上限 4
             EditClip(sourceStart: 8, sourceEnd: 9, speed: 0.25),
         ])
         // 首尾相接不算重叠
@@ -44,13 +45,13 @@ final class EditDocumentTests: XCTestCase {
             zoomSegments: []))
         XCTAssertEqual(withFrozen.clips.count, 3, "零长 frozen 区间与仅相接的相邻片段不判重叠")
         XCTAssertNotNil(withFrozen.clips[1].frozenDuration, "frozen 段仍在输入位置")
-        // 零长区间落在已保留片段**内部** → 判重叠丢弃（`1 < 2 && 0 < 1` 为真）
+        // 零长区间落在片段内部 → 保留（重叠判定退役；定格段锚其源时间合法存在）
         let frozenInside = EditDocument.validate(EditDocument(
             clips: [EditClip(sourceStart: 0, sourceEnd: 2),
                     EditClip(sourceStart: 1, sourceEnd: 1, frozenDuration: 0.5)],
             zoomSegments: []))
-        XCTAssertEqual(frozenInside.clips, [EditClip(sourceStart: 0, sourceEnd: 2)],
-                       "frozen 落在已保留 [0,2) 内部 → 重叠丢弃")
+        XCTAssertEqual(frozenInside.clips.count, 2, "frozen 内部保留（重叠判定退役）")
+        XCTAssertNotNil(frozenInside.clips[1].frozenDuration)
     }
 
     func testInitialDocument() {
@@ -1168,6 +1169,75 @@ final class EditDocumentTests: XCTestCase {
         let roundtrip = base.movingClip(from: 2, to: 0).movingClip(from: 0, to: 2)
         XCTAssertEqual(roundtrip.clips, base.clips, "往返 clips 还原")
         XCTAssertEqual(roundtrip.transitions, [1: transitions[1]], "往返后转场按幸存规则收敛")
+    }
+
+    /// 来源片段插入成品轴任意位置（2026-12-20 媒体池拖放 Task 1）：镜像 freezing 三路
+    /// 落位——缝插 / 段内经 splittingClip 断开插两半之间（倒放刀口镜像）/ 末尾追加；
+    /// 边界 0.05s 免分割；定格段内 → 插定格块前；转场下标与关键帧右移复用
+    /// insertingClip 内建。
+    func testInsertingSourceWithSplitPlacementRules() {
+        let pool = EditMediaSource(id: "pool-b", bookmark: Data(), name: "池源.mp4")
+        func doc(_ transitions: [Int: EditTransition]) -> EditDocument {
+            EditDocument(
+                clips: [EditClip(sourceStart: 0, sourceEnd: 1),                     // A [0,1)
+                        EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"), // B [1,2)
+                        EditClip(sourceStart: 1, sourceEnd: 2)],                    // C [2,3)
+                zoomSegments: [],
+                transitions: transitions, mediaSources: [pool])
+        }
+        let newClip = EditClip(sourceStart: 0, sourceEnd: 0.5, sourceID: "pool-b")
+
+        // ① 缝插（t 恰在 A|B 缝 = 1.0）：插到 B 前。
+        let atSeam = doc([:]).insertingSourceWithSplit(newClip, atOutputTime: 1.0)
+        XCTAssertEqual(atSeam.clips, [
+            EditClip(sourceStart: 0, sourceEnd: 1),
+            EditClip(sourceStart: 0, sourceEnd: 0.5, sourceID: "pool-b"),
+            EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b"),
+            EditClip(sourceStart: 1, sourceEnd: 2),
+        ])
+
+        // ② 段内分割插（t = 1.5 在 B 内部 → B 断成 [0,0.5)+[0.5,1)，新片段插两半之间）。
+        let inside = doc([:]).insertingSourceWithSplit(newClip, atOutputTime: 1.5)
+        XCTAssertEqual(inside.clips.count, 5, "A + B 前半 + 新片段 + B 后半 + C")
+        XCTAssertEqual(inside.clips[1].sourceStart, 0, "B 前半源起点")
+        XCTAssertEqual(inside.clips[1].sourceEnd, 0.5, "B 前半源终点（刀口）")
+        XCTAssertEqual(inside.clips[2], newClip, "新片段插两半之间")
+        XCTAssertEqual(inside.clips[3].sourceStart, 0.5, "B 后半源起点（刀口）")
+
+        // ③ 倒放段内部：刀口镜像（源 [0,1] 倒放，输出 0.5 → 源切点 0.5，前半 [0.5,1]）。
+        let reversedDoc = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1, reversed: true),
+                    EditClip(sourceStart: 0, sourceEnd: 1, sourceID: "pool-b")],
+            zoomSegments: [], mediaSources: [pool])
+        let revInside = reversedDoc.insertingSourceWithSplit(newClip, atOutputTime: 0.5)
+        XCTAssertEqual(revInside.clips[0].sourceStart, 0.5, "倒放前半播源尾部 [切点, sourceEnd)")
+        XCTAssertEqual(revInside.clips[1].sourceID, "pool-b", "新片段插两半之间")
+        XCTAssertEqual(revInside.clips[2].sourceEnd, 0.5, "倒放后半播 [sourceStart, 切点)")
+
+        // ④ 末尾追加（t ≥ outputDuration）。
+        let atEnd = doc([:]).insertingSourceWithSplit(newClip, atOutputTime: 5.0)
+        XCTAssertEqual(atEnd.clips.count, 4)
+        XCTAssertEqual(atEnd.clips.last?.sourceID, "pool-b")
+        XCTAssertEqual(atEnd.clips.last?.sourceEnd, 0.5)
+
+        // ⑤ 转场重排：缝 1 转场被分割点拆走（保留在新缝 2？——缝 1 在刀口左侧不动），
+        //    缝 2（B|C）右移一位到缝 3。
+        let withTransitions = doc([1: EditTransition(kind: .black, duration: 0.5),
+                                   2: EditTransition(kind: .crossfade, duration: 0.5)])
+            .insertingSourceWithSplit(newClip, atOutputTime: 1.5)
+        XCTAssertEqual(withTransitions.transitions[1], EditTransition(kind: .black, duration: 0.5),
+                       "刀口左侧缝不动")
+        XCTAssertEqual(withTransitions.transitions[4], EditTransition(kind: .crossfade, duration: 0.5),
+                       "B|C 缝经分割(+1)再插入(+1)右移到 4")
+
+        // ⑥ 关键帧右移：插入点右侧的帧平移新增时长（0.5s）。
+        let withKeyframe = EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1)],
+            zoomSegments: [], keyframes: [EditKeyframe(outputTime: 0.8, volume: 0.5)],
+            mediaSources: [pool])
+        let shifted = withKeyframe.insertingSourceWithSplit(newClip, atOutputTime: 0.2)
+        XCTAssertEqual(shifted.keyframes.first?.outputTime ?? -1, 1.3, accuracy: 1e-9,
+                       "插入点右侧关键帧右移新增时长")
     }
 }
 

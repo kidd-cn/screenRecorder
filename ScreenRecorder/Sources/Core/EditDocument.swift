@@ -773,17 +773,10 @@ struct EditDocument: Codable, Equatable {
                 clip.speed = min(max(clip.speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
                 guard clip.sourceEnd - clip.sourceStart >= Self.minimumClipSourceDuration else { continue }
             }
-            // 重叠保留先者：与**任一**同来源已保留片段的源区间相交即丢弃（保序后已保留
-            // 片段不再按源时间单调，不能只看上一个）。不同来源不互相判重叠（多源 Phase A-1：
-            // 各源从 0 起，跨源源区间重叠是常态）。零长区间（frozen 的 [s, s]）只与「仅相接」
-            // 的区间不重叠（对 [a, s) / [s, b) 恒假）；落在同来源已保留片段**内部**的零长
-            // 区间仍判重叠丢弃（对 [a, b)、a < s < b 为真）——定格段须排在相邻片段之外，
-            // 无需特判。
-            let overlapsKept = clips.contains { kept in
-                kept.sourceID == clip.sourceID
-                    && clip.sourceStart < kept.sourceEnd && kept.sourceStart < clip.sourceEnd
-            }
-            if overlapsKept { continue }
+            // 同源重叠判定已退役（2026-12-20 媒体池平权）：剪映允许同一素材在时间线出现
+            // 任意次（每次独立读源）——合成预览/导出逐 placement 独立 reader 支撑重叠源
+            // 区间；拖放插入/重复插入不再静默丢弃既有片段（数据丢失隐患实证）。片段按
+            // **作者顺序**保序即铺排真源，源区间是否重叠不再是合法性口径。
             clips.append(clip)
         }
         // 转场过滤：接缝下标须 ∈ 1..<clips.count（首缝之前/末缝之后无转场）；时长钳制。
@@ -1441,6 +1434,38 @@ struct EditDocument: Codable, Equatable {
             sourceVolume: sourceVolume, backgroundMusic: backgroundMusic,
             keyframes: keyframes, transitions: reindexed, transform: transform, adjust: adjust,
             blendMode: blendMode, voiceover: voiceover, overlays: overlays, mediaSources: mediaSources))
+    }
+
+    /// 来源片段插入成品轴任意位置（2026-12-20 媒体池拖放，纯函数）：镜像 `freezing`
+    /// 的三路落位——缝/片段边界 0.05s 内免分割直接贴缝插、片段内部经 `splittingClip`
+    /// 断开再插两半之间（倒放刀口镜像）、`t ≥ outputDuration` 追加末尾；插入经
+    /// `insertingClip` 波纹（转场下标重排 + 关键帧右移内建）。分割失败（刀口距源端
+    /// 不足最短约束，speed≠1 时输出边界分支盖不住）→ 贴缝兜底；落点在定格段内 →
+    /// 插到定格块前（splittingClip 拒绝定格，v1 不拆定格）。
+    func insertingSourceWithSplit(_ clip: EditClip, atOutputTime t: TimeInterval) -> EditDocument {
+        let target = min(max(t.isFinite ? t : 0, 0), outputDuration)
+        if clips.isEmpty { return insertingClip(clip, at: 0) }
+        if target >= outputDuration - 1e-9 { return insertingClip(clip, at: clips.count) }
+        var outputCursor: TimeInterval = 0
+        for (index, existing) in clips.enumerated() {
+            let start = outputCursor
+            let end = outputCursor + existing.displayDuration
+            outputCursor = end
+            guard target >= start, target < end else { continue } // 半开 [start, end)
+            if existing.frozenDuration != nil {
+                return insertingClip(clip, at: index) // v1：定格段不拆 → 插定格块前
+            }
+            if target - start < 0.05 { return insertingClip(clip, at: index) }
+            if end - target < 0.05 { return insertingClip(clip, at: index + 1) }
+            let sourceCut = existing.reversed
+                ? existing.sourceEnd - (target - start) * existing.speed
+                : existing.sourceStart + (target - start) * existing.speed
+            if let split = splittingClip(at: index, sourceTime: sourceCut) {
+                return split.insertingClip(clip, at: index + 1)
+            }
+            return insertingClip(clip, at: index + 1) // 刀口距源端不足最短约束 → 贴缝兜底
+        }
+        return insertingClip(clip, at: clips.count) // 防御：钳制后不应到达
     }
 
     /// 播放头处定格（剪映「定格」）：在成品时间 t 冻结该处源画面 `duration` 秒，波纹插入成品轴

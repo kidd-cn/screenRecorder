@@ -497,10 +497,11 @@ final class MultiSourceDocumentTests: XCTestCase {
         XCTAssertEqual(model.poolSourceLabel(for: appended),
                        "池源.mp4  0:04", "名称条 = 来源文件名 + 时长")
 
-        // 同源同区间第二次追加：appendingClip 过 validate 去重叠 → 丢弃（模型既有语义）。
+        // 同源同区间第二次追加：重叠闸退役（2026-12-20 平权）→ 允许同素材多次出现
+        //（剪映同款；拖放插入依赖此语义）。
         model.insertSourceToTimeline(id: importedID)
-        XCTAssertEqual(model.clips.count, 2, "同源同区间追加被 validate 丢弃")
-        XCTAssertNotNil(model.sourceImportFailure, "兜底可见提示")
+        XCTAssertEqual(model.clips.count, 3, "同素材可重复追加（主源+池×2）")
+        XCTAssertNil(model.sourceImportFailure, "不再拒绝")
     }
 
     /// 移除：未被引用 → 成功且池减少；被引用 → 拒绝 + 可见提示；解除引用后移除成功。
