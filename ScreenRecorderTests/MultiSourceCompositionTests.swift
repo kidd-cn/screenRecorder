@@ -409,6 +409,49 @@ final class MultiSourceCompositionTests: XCTestCase {
         model.prepareForClose()
     }
 
+    /// 拖放插入模型 API（2026-12-20 Task 2）：时长就绪 → 按落点插（段内分割/缝/末尾）
+    /// 统一闸可撤销、落草稿；undo/redo 语义完整。
+    @MainActor
+    func testInsertSourceAtOutputTimePlacesByDropPoint() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        let poolURL = directory.appendingPathComponent("池源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        try await makePlainMovie(at: poolURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 2)],
+            zoomSegments: [], mediaSources: []), for: item)
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        await model.loadMediaInfo()
+        let imported = await model.importVideoSource(from: poolURL)
+        let poolID = try XCTUnwrap(imported)
+        let duration = try XCTUnwrap(model.mediaSourceInfos[poolID]?.duration,
+                                     "前置：导入已解析时长")
+
+        // 落点在主源片段内部 t=1.0 → 主源分割、池片段插两半之间。
+        model.insertSourceAtOutputTime(id: poolID, outputTime: 1.0)
+        XCTAssertEqual(model.clips.count, 3)
+        XCTAssertEqual(model.clips[1].sourceID, poolID, "池片段插两半之间")
+        XCTAssertEqual(model.clips[0].sourceEnd, 1, accuracy: 1e-6, "主源前半刀口")
+        XCTAssertEqual(model.clips[2].sourceStart, 1, accuracy: 1e-6, "主源后半刀口")
+        XCTAssertEqual(vm.loadDraft(for: item, sourceDuration: 2).clips.count, 3,
+                       "涟漪结果已落草稿")
+
+        model.undo()
+        XCTAssertEqual(model.clips.count, 1, "撤销还原")
+        model.redo()
+        XCTAssertEqual(model.clips.count, 3, "重做重放")
+
+        // 落点越界（远超末尾）→ 追加末尾。
+        model.insertSourceAtOutputTime(id: poolID, outputTime: 100)
+        XCTAssertEqual(model.clips.count, 4)
+        XCTAssertEqual(model.clips.last?.sourceID, poolID, "越界落点追加末尾")
+        model.prepareForClose()
+    }
+
     /// 池删除确认涟漪流（2026-12-19 媒体池平权 Task 4）：removeMediaSource 涟漪语义
     /// ——被引用来源删除时相关片段一并移除（确认弹窗在 UI 层），统一闸可撤销、落草稿。
     @MainActor

@@ -1209,6 +1209,48 @@ final class ZoomEditorModel: ObservableObject {
         applyClipEdit { $0 = $0.movingClip(from: fromIndex, to: toIndex) }
     }
 
+    /// 拖放插入（2026-12-20 媒体池拖放 Task 2）：时长就绪 → 按落点插（分割+插入统一闸）；
+    /// 未就绪 → 走异步解析（insertingSourceIDs 去重），完成后按捕获落点补插。
+    func insertSourceAtOutputTime(id: String, outputTime: TimeInterval) {
+        guard let source = mediaSources.first(where: { $0.id == id }) else { return }
+        if let duration = mediaSourceInfos[id]?.duration, duration.isFinite, duration > 0 {
+            insertSourceClip(sourceID: id, duration: duration, atOutputTime: outputTime)
+            return
+        }
+        guard !insertingSourceIDs.contains(id) else { return }
+        insertingSourceIDs.insert(id)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.insertingSourceIDs.remove(id) }
+            guard let url = Self.resolveMediaSourceURL(source.bookmark) else {
+                self.unavailableSourceIDs.insert(id)
+                self.sourceImportFailure = "素材解析失败：\(source.name)"
+                return
+            }
+            let scoped = url.startAccessingSecurityScopedResource()
+            let info = await Self.resolveMediaSourceInfo(url: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            guard self.mediaSources.contains(where: { $0.id == id }) else { return }
+            self.mediaSourceInfos[id] = info
+            self.unavailableSourceIDs.remove(id)
+            guard let duration = info.duration, duration.isFinite, duration > 0 else {
+                self.sourceImportFailure = "无法读取素材时长：\(source.name)"
+                return
+            }
+            self.insertSourceClip(sourceID: id, duration: duration, atOutputTime: outputTime)
+        }
+    }
+
+    /// 按落点插入统一闸（拖放/异步补插共用）。
+    private func insertSourceClip(sourceID: String, duration: TimeInterval,
+                                  atOutputTime outputTime: TimeInterval) {
+        let clippedOutputTime = min(max(outputTime, 0), outputDuration)
+        applyClipEdit { $0 = $0.insertingSourceWithSplit(
+            EditClip(sourceStart: 0, sourceEnd: duration, sourceID: sourceID),
+            atOutputTime: clippedOutputTime) }
+        clampSelections()
+    }
+
     /// 池条目移除（2026-12-19 平权语义 Task 4）：被引用 → 相关片段涟漪移除 + 条目删除
     /// （确认弹窗在 UI 层）；未引用 → 仅移除条目。走统一闸（applyClipEdit）可撤销。
     /// 返回移除的片段数。**不清 `mediaSourceInfos`**——undo 还原条目后卡片元信息
