@@ -328,10 +328,11 @@ final class MultiSourceCompositionTests: XCTestCase {
                !(model.waveforms["pool-b"] ?? []).isEmpty { break }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        XCTAssertNotNil(model.filmstrips[nil], "主源帧网格就位")
+        XCTAssertNil(model.filmstrips[nil], "nil 键退役：主源按条目 id 装载，不冗余采样")
+        XCTAssertNotNil(model.filmstrips[model.mainSourceEntryID], "主源帧网格就位（条目 id 键）")
         XCTAssertNotNil(model.filmstrips["pool-b"],
                         "池源帧网格就位（此前缺失 → 时间线池片段缩略图空白）")
-        XCTAssertGreaterThan(model.waveforms[nil]?.count ?? 0, 0, "主源波形就位")
+        XCTAssertNotNil(model.waveforms[model.mainSourceEntryID], "主源波形就位（条目 id 键）")
         XCTAssertGreaterThan(model.waveforms["pool-b"]?.count ?? 0, 0,
                              "池源波形就位（此前错用主源同区间振幅）")
         model.prepareForClose()

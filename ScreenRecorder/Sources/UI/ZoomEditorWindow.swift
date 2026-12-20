@@ -645,49 +645,16 @@ final class ZoomEditorModel: ObservableObject {
 
     /// filmstrip + 波形统一按来源补载（两消费端同一真源集合：主源 + 被引用池源）。
     private func loadMediaStrips() {
-        var keys: Set<String?> = [nil]
-        for clip in clips where clip.sourceID != nil { keys.insert(clip.sourceID) }
+        // 装载键 = **被片段引用的来源 id**（2026-12-20 平权：主源已升格为池条目，经
+        // resolveSourceURLs 身份直供 item.url；nil 键无条件采样退役——升格会话中主源
+        // 条带从未被绘制，纯浪费 CPU/内存，最终自查 deferred 项清理）。
+        var keys: Set<String?> = []
+        for clip in clips { keys.insert(clip.sourceID) }
         let pendingFilmstrips = keys.subtracting(filmstripRequested)
         let pendingWaveforms = keys.subtracting(waveformRequested)
         guard !pendingFilmstrips.isEmpty || !pendingWaveforms.isEmpty else { return }
         let maxSize = CGSize(width: 128, height: 72) // 显示 64×36 槽位的 2x 余量
         for key in keys {
-            if key == nil {
-                // 主源：本 app 录制产物，直取无需安全域。
-                let url = item.url
-                if pendingFilmstrips.contains(key) {
-                    filmstripRequested.insert(key) // 成功路径才标记；失败留待下次补载
-                    if let cached = Self.filmstripCache[url] {
-                        filmstrips[key] = cached
-                    } else {
-                        Task.detached(priority: .utility) { [weak self] in
-                            let strip = await OfflineZoomRenderer.sampleFilmstrip(
-                                sourceURL: url, maxSize: maxSize)
-                            await MainActor.run {
-                                if let strip {
-                                    Self.filmstripCache[url] = strip
-                                    self?.filmstrips[nil] = strip
-                                }
-                            }
-                        }
-                    }
-                }
-                if pendingWaveforms.contains(key) {
-                    waveformRequested.insert(key)
-                    if let cached = Self.waveformCache[url] {
-                        waveforms[key] = cached
-                    } else {
-                        Task.detached(priority: .utility) { [weak self] in
-                            let buckets = await OfflineZoomRenderer.sampleWaveform(sourceURL: url)
-                            await MainActor.run {
-                                Self.waveformCache[url] = buckets
-                                self?.waveforms[nil] = buckets
-                            }
-                        }
-                    }
-                }
-                continue
-            }
             // 池源：书签解析 + 安全域访问（start/stop 严格配对——cache 命中立即停，
             // 后台任务完成时停）。filmstrip/waveform 两支**完全独立**：各自解析、各自
             // 标记（成功才标记，失败留待下次文档变化重试），互不阻塞（此前 formUnion
