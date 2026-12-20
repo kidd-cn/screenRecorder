@@ -503,8 +503,9 @@ final class ZoomTimelineCanvas: NSView {
             /// 拖拽中画预览位，松手经 `setOverlayTimeRange` 统一闸提交（validate + 钳制）。
             case overlayMove(id: String, grabOffset: TimeInterval,
                              originalStart: TimeInterval, originalEnd: TimeInterval)
-            /// 片段块换位（2026-12-19 平权 Part 2 Task 8）：fromIndex = 按下片段；
-            /// targetIndex = 移除后坐标系的目标下标（最近缝磁吸），拖拽中更新。
+            /// 片段块换位（2026-12-19 平权 Part 2 Task 8；光标锚定 2026-12-20）：
+            /// fromIndex = 按下片段；targetIndex = 移除后坐标系的目标下标——**光标落在
+            /// 短化序列哪个片段之内/之前，就插到它前面**（光标越过缝 = 插入位越过缝）。
             case reorder(fromIndex: Int, targetIndex: Int)
         }
         var kind: Kind
@@ -514,8 +515,8 @@ final class ZoomTimelineCanvas: NSView {
     }
 
     private var dragSession: DragSession?
-    /// 换位拖拽预览（源块半透明 + 目标接缝高亮线；Task 8）。
-    private var reorderDragPreview: (fromIndex: Int, targetIndex: Int)?
+    /// 换位拖拽预览（源块半透明跟手 + 目标接缝高亮线；Task 8 / 2026-12-20 跟手修正）。
+    private var reorderDragPreview: (fromIndex: Int, targetIndex: Int, dragDX: CGFloat)?
     /// 片段块按下待定态（2026-12-19 换位 Task 7）：未拖 ≥6px 前是单击候选（选中 +
     /// 播放头落点）；拖越阈值 → Task 8 升格为换位会话。nil = 无待定。
     private var pendingClipPress: (index: Int, startX: CGFloat, time: TimeInterval)?
@@ -747,13 +748,15 @@ final class ZoomTimelineCanvas: NSView {
 
         // 换位拖拽预览（Task 8）：源块半透明 + 目标接缝高亮线（3pt 蓝条）。
         if let session = dragSession, case .reorder(let fromIndex, let targetIndex) = session.kind,
-           scale > 0 {
+           scale > 0, let preview = reorderDragPreview {
             let blocks = ZoomTimelineGeometry.clipBlocks(
                 clips: model.clips, scale: scale, offset: offset, height: bounds.height)
             let band = ZoomTimelineGeometry.videoBandRect(height: bounds.height, width: bounds.width)
             if let source = blocks.first(where: { $0.index == fromIndex }) {
+                // 幽灵块跟手：源块矩形按指针位移刚性平移。
                 NSColor.white.withAlphaComponent(0.4).setFill()
-                NSBezierPath(rect: source.rect).fill()
+                NSBezierPath(rect: source.rect.offsetBy(
+                    dx: preview.dragDX, dy: 0)).fill()
             }
             let boundaries = model.clipsDocument.seamBoundaries(of: model.clips)
             // 预览线 = 目标下标的插入缝（当前布局）：t ≥ f ⇔ 缝 t+1，否则缝 t。
@@ -1409,12 +1412,13 @@ final class ZoomTimelineCanvas: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        // 片段块待定态：拖越阈值 → 取消单击候选（Task 8 在此升格换位会话）；未越阈值
-        // 不产生任何预览。
-        if let pending = pendingClipPress {
-            let point = convert(event.locationInWindow, from: nil)
+        let point = convert(event.locationInWindow, from: nil)
+        // 片段块待定态：拖越阈值 → 升格换位会话（Task 8：grabOffset = 此刻指针相对
+        // 块输出起点——块随指针刚性平移的锚）；未越阈值保持单击候选，不产生预览。
+        if let pending = pendingClipPress, let model {
+            let scale = pxPerSec(model: model)
+            let offset = model.timelineOffset
             if abs(point.x - pending.startX) >= 6 {
-                // 拖越阈值 → 升格换位会话（Task 8）：目标初值 = 原位（拖拽中按最近缝更新）。
                 pendingClipPress = nil
                 dragSession = DragSession(
                     kind: .reorder(fromIndex: pending.index, targetIndex: pending.index),
@@ -1423,7 +1427,6 @@ final class ZoomTimelineCanvas: NSView {
             return
         }
         guard let session = dragSession, let model else { return }
-        let point = convert(event.locationInWindow, from: nil)
         let scale = pxPerSec(model: model)
         let offset = model.timelineOffset
         let delta = (point.x - session.startX) / scale
@@ -1445,21 +1448,24 @@ final class ZoomTimelineCanvas: NSView {
             model.moveSeam(at: seamIndex, toSourceTime: sourceTarget)
             model.scrub(to: currentTime)
         case .reorder(let fromIndex, _):
-            // 换位磁吸：指针成品时间 → 最近缝（1-based）→ 移除后坐标系目标下标。
-            // 播放头/ticker 不受影响（不 scrub）。
+            // 换位光标锚定（2026-12-20——前两版败因：绝对最近缝在长片段上恒自身、
+            // 前缘规则要拖满邻居全长）：插入位 = **光标**在短化序列（移除拖拽片段）
+            // 中落在哪个片段之内/之前 → 插到它前面。光标越过缝 ⇔ 插入位越过缝，
+            // 手感与视觉（幽灵块跟手 + 缝高亮线）一致。播放头/ticker 不受影响。
             let pointerTime = max(
                 ZoomTimelineGeometry.xToTime(point.x, pxPerSec: scale, offset: offset), 0)
-            let boundaries = model.clipsDocument.seamBoundaries(of: model.clips)
-            var nearestSeam = 1
-            var nearestDist = TimeInterval.infinity
-            for (i, boundary) in boundaries.enumerated() {
-                let distance = abs(boundary - pointerTime)
-                if distance < nearestDist { nearestDist = distance; nearestSeam = i + 1 }
+            var target = 0
+            var cursor2: TimeInterval = 0
+            for (index, clip) in model.clips.enumerated() {
+                if index == fromIndex { continue }
+                let end = cursor2 + clip.displayDuration
+                if pointerTime < end - 1e-9 { break } // 光标在本片段区间内/之前 → 插它前面
+                cursor2 = end
+                target += 1
             }
-            // 缝 s（1-based）右邻 = 0-based clip s：target（最终下标）= s − (f < s ? 1 : 0)。
-            let target = nearestSeam - (fromIndex < nearestSeam ? 1 : 0)
             dragSession?.kind = .reorder(fromIndex: fromIndex, targetIndex: target)
-            reorderDragPreview = (fromIndex: fromIndex, targetIndex: target)
+            reorderDragPreview = (fromIndex: fromIndex, targetIndex: target,
+                                  dragDX: point.x - session.startX)
         case .rippleDelete(let anchor):
             // 波纹删除拖选（⌥ 武装——Task 7 手势重划 D2：原空白拖选退役）：红罩预览
             //（含磁吸/穿越）；扫查跟随光标（原始成品坐标）。无 ⌥ → 仅点击跳播路径。

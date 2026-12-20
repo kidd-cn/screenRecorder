@@ -227,7 +227,7 @@ final class EditorSnapshotTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(50))
         }
         let filmstripWait = Date().timeIntervalSince(loadStarted)
-        XCTAssertNotNil(model.filmstrips[nil], "缩略图应在 5s 内到位（夹具有视频轨）")
+        XCTAssertNotNil(model.filmstrips[model.clips.first?.sourceID], "缩略图应在 5s 内到位（夹具有视频轨）")
         XCTAssertEqual(model.waveforms[nil]?.count ?? 0, 0, "夹具无音轨 → 波形为空")
 
         let started = Date()
@@ -311,7 +311,7 @@ final class EditorSnapshotTests: XCTestCase {
         // 时间线缩略图是后台抽帧——渲染前在模型上 await 到位（同冒烟测试）。
         let pending = Date()
         model.loadFilmstrip()
-        while model.filmstrips[nil] == nil, Date().timeIntervalSince(pending) < 5 {
+        while model.filmstrips[model.clips.first?.sourceID] == nil, Date().timeIntervalSince(pending) < 5 {
             try await Task.sleep(for: .milliseconds(50))
         }
 
@@ -362,7 +362,7 @@ final class EditorSnapshotTests: XCTestCase {
         // 时间线缩略图是后台抽帧——渲染前在模型上 await 到位（同其他快照）。
         let pending = Date()
         model.loadFilmstrip()
-        while model.filmstrips[nil] == nil, Date().timeIntervalSince(pending) < 5 {
+        while model.filmstrips[model.clips.first?.sourceID] == nil, Date().timeIntervalSince(pending) < 5 {
             try await Task.sleep(for: .milliseconds(50))
         }
 
@@ -412,7 +412,7 @@ final class EditorSnapshotTests: XCTestCase {
         // 时间线缩略图是后台抽帧——渲染前在模型上 await 到位（同冒烟测试）。
         let pending = Date()
         model.loadFilmstrip()
-        while model.filmstrips[nil] == nil, Date().timeIntervalSince(pending) < 5 {
+        while model.filmstrips[model.clips.first?.sourceID] == nil, Date().timeIntervalSince(pending) < 5 {
             try await Task.sleep(for: .milliseconds(50))
         }
 
@@ -701,7 +701,7 @@ final class EditorSnapshotTests: XCTestCase {
         // 时间线缩略图是后台抽帧——渲染前在模型上 await 到位（同其它快照）。
         let pending = Date()
         model.loadFilmstrip()
-        while model.filmstrips[nil] == nil, Date().timeIntervalSince(pending) < 5 {
+        while model.filmstrips[model.clips.first?.sourceID] == nil, Date().timeIntervalSince(pending) < 5 {
             try await Task.sleep(for: .milliseconds(50))
         }
 
@@ -777,10 +777,10 @@ final class EditorSnapshotTests: XCTestCase {
         // 色带缩略图是后台抽帧——渲染前在模型上 await 到位（同其它快照）。
         let pending = Date()
         model.loadFilmstrip()
-        while model.filmstrips[nil] == nil, Date().timeIntervalSince(pending) < 5 {
+        while model.filmstrips[model.clips.first?.sourceID] == nil, Date().timeIntervalSince(pending) < 5 {
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertNotNil(model.filmstrips[nil], "色带缩略图应在 5s 内到位")
+        XCTAssertNotNil(model.filmstrips[model.clips.first?.sourceID], "色带缩略图应在 5s 内到位")
 
         let png = try EditorSnapshot.render(
             model: model, viewModel: vm, initialInspectorTab: .speed)
@@ -833,7 +833,7 @@ final class EditorSnapshotTests: XCTestCase {
 
         let pending = Date()
         model.loadFilmstrip()
-        while model.filmstrips[nil] == nil, Date().timeIntervalSince(pending) < 5 {
+        while model.filmstrips[model.clips.first?.sourceID] == nil, Date().timeIntervalSince(pending) < 5 {
             try await Task.sleep(for: .milliseconds(50))
         }
 
@@ -949,10 +949,10 @@ final class EditorSnapshotTests: XCTestCase {
         // 抽帧后台任务——渲染前 await 到位（其他快照同款纪律）。
         model.loadFilmstrip()
         let pending = Date()
-        while model.filmstrips[nil] == nil, Date().timeIntervalSince(pending) < 5 {
+        while model.filmstrips[model.clips.first?.sourceID] == nil, Date().timeIntervalSince(pending) < 5 {
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertNotNil(model.filmstrips[nil], "缩略图应在 5s 内到位")
+        XCTAssertNotNil(model.filmstrips[model.clips.first?.sourceID], "缩略图应在 5s 内到位")
 
         let canvasSize = CGSize(width: 1000, height: 156) // 标尺 20 + 带 120 + 音频 16
         let png = try renderTimelineCanvas(model: model, zoom: 1, size: canvasSize)
@@ -1151,10 +1151,10 @@ final class EditorSnapshotTests: XCTestCase {
         // 主源卡片缩略图取 filmstrip 首帧：渲染前等到位（同 editor-smoke 口径）。
         model.loadFilmstrip()
         let filmstripDeadline = Date().addingTimeInterval(5)
-        while model.filmstrips[nil] == nil, Date() < filmstripDeadline {
+        while model.filmstrips[model.clips.first?.sourceID] == nil, Date() < filmstripDeadline {
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertNotNil(model.filmstrips[nil], "主源 filmstrip 应就绪（主源卡片缩略图）")
+        XCTAssertNotNil(model.filmstrips[model.clips.first?.sourceID], "主源 filmstrip 应就绪（主源卡片缩略图）")
 
         // 预览解析直连夹具 URL（不依赖沙盒书签解析，快照只关心素材页）。
         model.previewRebuildDebounceForTesting = 0.01
