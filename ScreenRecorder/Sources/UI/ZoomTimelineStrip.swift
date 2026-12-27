@@ -212,7 +212,9 @@ enum ZoomTimelineGeometry {
             let start = cursor
             cursor += clip.displayDuration
             let x = timeToX(start, pxPerSec: scale, offset: offset)
-            let width = max(clip.displayDuration * scale, minimumBlockWidth)
+            // 宽 = displayDuration × scale（deferred 清理 #3：无下限——任何下限都会让
+            // 亚像素片段与相邻块重叠、命中错位；最短片段 0.05s 保证非零宽）。
+            let width = clip.displayDuration * scale
             return (index: index,
                     rect: CGRect(x: x, y: band.minY, width: width, height: band.height))
         }

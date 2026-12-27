@@ -677,6 +677,19 @@ final class AspectFillCenteringTests: XCTestCase {
         XCTAssertEqual(blocks[1].rect.height, band.height)
     }
 
+    /// 亚像素片段不重叠（deferred 清理 #3）：宽 = displayDuration × scale **无下限**
+    ///——任何下限都会让亚像素片段与相邻块重叠（原 minimumBlockWidth=2px 实锤）。
+    func testClipBlocksNoOverlapForTinyClips() {
+        let clips = [EditClip(sourceStart: 0, sourceEnd: 0.005),   // 0.5px @100
+                     EditClip(sourceStart: 0.005, sourceEnd: 1)]   // 99.5px
+        let blocks = ZoomTimelineGeometry.clipBlocks(
+            clips: clips, scale: 100, offset: 0, height: 100)
+        XCTAssertEqual(blocks.count, 2)
+        XCTAssertLessThanOrEqual(blocks[0].rect.maxX, blocks[1].rect.minX + 1e-6,
+                                 "相邻块不重叠（无宽度下限）")
+        XCTAssertEqual(blocks[0].rect.width, 0.5, accuracy: 1e-6, "宽 = displayDuration × scale 原值")
+    }
+
     /// 命中优先级（Task 7）：缩放段块 > 接缝手柄（±4pt）> 片段块 > 空白。
     func testHitPrefersSeamHandleThenClipBlock() {
         let clipBlocks = [(index: 0, rect: CGRect(x: 0, y: 10, width: 100, height: 40)),
