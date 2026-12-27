@@ -55,14 +55,14 @@ func render(scale: CGFloat) -> NSImage {
     birdMask.draw(in: CGRect(origin: .zero, size: birdSize), from: .zero,
                   operation: .destinationIn, fraction: 1)
     birdWhite.unlockFocus()
-    let birdHeight: CGFloat = 500
+    let birdHeight: CGFloat = 560
     let birdWidth = birdHeight * birdSize.width / birdSize.height
     let birdRect = CGRect(x: (1024 - birdWidth) / 2, y: (1024 - birdHeight) / 2 - 30,
                           width: birdWidth, height: birdHeight)
     birdWhite.draw(in: birdRect, from: .zero, operation: .sourceOver, fraction: 1)
 
-    // 录制红点（右上括号内侧：完全在取景框内，不压括号臂、不碰蜂鸟）
-    let dotCenter = CGPoint(x: 786, y: 786)
+    // 录制红点（右下括号角内侧：与放大的蜂鸟（头在右上）错开，不重叠、不压括号臂）
+    let dotCenter = CGPoint(x: 770, y: 770)
     let dotRadius: CGFloat = 44
     NSColor(red: 1.0, green: 0.28, blue: 0.30, alpha: 1).setFill()
     NSBezierPath(ovalIn: CGRect(x: dotCenter.x - dotRadius, y: dotCenter.y - dotRadius,
