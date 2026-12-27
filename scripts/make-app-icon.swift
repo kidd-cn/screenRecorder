@@ -23,7 +23,7 @@ func render(scale: CGFloat) -> NSImage {
 
     // 取景框四角括号（白色——「屏幕录制/捕获」主语义元素；框区 190…834，臂长 130，
     // 描边 26）
-    let frameMin: CGFloat = 210, frameMax: CGFloat = 814
+    let frameMin: CGFloat = 150, frameMax: CGFloat = 874
     let arm: CGFloat = 130, stroke: CGFloat = 26
     NSColor.white.setFill()
     func bracketArm(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) {
@@ -55,14 +55,14 @@ func render(scale: CGFloat) -> NSImage {
     birdMask.draw(in: CGRect(origin: .zero, size: birdSize), from: .zero,
                   operation: .destinationIn, fraction: 1)
     birdWhite.unlockFocus()
-    let birdHeight: CGFloat = 380
+    let birdHeight: CGFloat = 440
     let birdWidth = birdHeight * birdSize.width / birdSize.height
-    let birdRect = CGRect(x: (1024 - birdWidth) / 2, y: (1024 - birdHeight) / 2 - 20,
+    let birdRect = CGRect(x: (1024 - birdWidth) / 2, y: (1024 - birdHeight) / 2 - 10,
                           width: birdWidth, height: birdHeight)
     birdWhite.draw(in: birdRect, from: .zero, operation: .sourceOver, fraction: 1)
 
     // 录制红点（右上括号臂旁：红心即「REC」）
-    let dotCenter = CGPoint(x: 748, y: 742)
+    let dotCenter = CGPoint(x: 760, y: 790)
     let dotRadius: CGFloat = 52
     NSColor(red: 1.0, green: 0.28, blue: 0.30, alpha: 1).setFill()
     NSBezierPath(ovalIn: CGRect(x: dotCenter.x - dotRadius, y: dotCenter.y - dotRadius,
