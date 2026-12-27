@@ -761,10 +761,9 @@ final class ZoomEditorModel: ObservableObject {
         self.helperStore = helperStore
         self.promotesMainSource = promotesMainSource
         self.player = AVPlayer(url: item.url)
-        let document = promotesMainSource
-            ? promoteMainSourceIfNeeded(
-                listViewModel.loadDraft(for: item, sourceDuration: 0)) // 时长就绪后补初始 clip
-            : listViewModel.loadDraft(for: item, sourceDuration: 0)
+        let loaded = listViewModel.loadDraft(for: item, sourceDuration: 0) // 时长就绪后补初始 clip
+        let hadNilClips = loaded.clips.contains { $0.sourceID == nil }
+        let document = promotesMainSource ? promoteMainSourceIfNeeded(loaded) : loaded
         segments = document.zoomSegments
         clips = document.clips
         // 全字段装载（2026-11-22 修复）：此前只装 clips/segments——重开 clips 非空的
@@ -789,6 +788,8 @@ final class ZoomEditorModel: ObservableObject {
         mountTimeObserver()
         // 多源草稿（重开编辑器）：异步准备合成预览（单源不触发，行为不变）。
         schedulePreviewRebuild()
+        // 升格即时落盘（deferred 清理 #2）：崩溃重开不重升格（条目 id 稳定）。
+        if hadNilClips && promotesMainSource { saveDocument() }
     }
 
     /// 源时长补齐（视图 `.task` 调用）：时间线比例尺 + 预估大小 + 新增段贴界的数据面。

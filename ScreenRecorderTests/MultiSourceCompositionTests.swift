@@ -410,6 +410,30 @@ final class MultiSourceCompositionTests: XCTestCase {
         model.prepareForClose()
     }
 
+    /// 升格即时落盘（deferred 清理 #2）：init 升格后**未经任何编辑**草稿即已持久——
+    /// 崩溃重开不重升格（条目 id 稳定）。
+    @MainActor
+    func testPromotionPersistsImmediatelyAfterInit() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mainURL = directory.appendingPathComponent("主源.mp4")
+        try await makePlainMovie(at: mainURL, seconds: 2)
+        let item = metadata(for: mainURL)
+        let vm = makeViewModel(directory: directory)
+        try vm.saveDraft(EditDocument(
+            clips: [EditClip(sourceStart: 0, sourceEnd: 1)],
+            zoomSegments: [], mediaSources: []), for: item)
+
+        let model = ZoomEditorModel(item: item, listViewModel: vm)
+        let mainID = try XCTUnwrap(model.mainSourceEntryID)
+        // 未做任何编辑：草稿已含升格结果（无 nil 引用 + 主源条目在池首位）
+        let persisted = vm.loadDraft(for: item, sourceDuration: 1)
+        XCTAssertFalse(persisted.clips.contains { $0.sourceID == nil },
+                       "升格结果已即时落盘（崩溃重开不重升格）")
+        XCTAssertEqual(persisted.mediaSources.first?.id, mainID, "主源条目随落盘持久")
+        model.prepareForClose()
+    }
+
     /// 拖放插入模型 API（2026-12-20 Task 2）：时长就绪 → 按落点插（段内分割/缝/末尾）
     /// 统一闸可撤销、落草稿；undo/redo 语义完整。
     @MainActor
