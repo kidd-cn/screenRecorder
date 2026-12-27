@@ -55,15 +55,15 @@ func render(scale: CGFloat) -> NSImage {
     birdMask.draw(in: CGRect(origin: .zero, size: birdSize), from: .zero,
                   operation: .destinationIn, fraction: 1)
     birdWhite.unlockFocus()
-    let birdHeight: CGFloat = 440
+    let birdHeight: CGFloat = 500
     let birdWidth = birdHeight * birdSize.width / birdSize.height
-    let birdRect = CGRect(x: (1024 - birdWidth) / 2, y: (1024 - birdHeight) / 2 - 10,
+    let birdRect = CGRect(x: (1024 - birdWidth) / 2, y: (1024 - birdHeight) / 2 - 30,
                           width: birdWidth, height: birdHeight)
     birdWhite.draw(in: birdRect, from: .zero, operation: .sourceOver, fraction: 1)
 
-    // 录制红点（右上括号臂旁：红心即「REC」）
-    let dotCenter = CGPoint(x: 760, y: 790)
-    let dotRadius: CGFloat = 52
+    // 录制红点（叠在右上括号角上作 REC 徽章——鸟放大后让位，角标构图）
+    let dotCenter = CGPoint(x: 858, y: 858)
+    let dotRadius: CGFloat = 50
     NSColor(red: 1.0, green: 0.28, blue: 0.30, alpha: 1).setFill()
     NSBezierPath(ovalIn: CGRect(x: dotCenter.x - dotRadius, y: dotCenter.y - dotRadius,
                                 width: dotRadius * 2, height: dotRadius * 2)).fill()
