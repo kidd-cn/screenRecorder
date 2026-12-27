@@ -61,9 +61,9 @@ func render(scale: CGFloat) -> NSImage {
                           width: birdWidth, height: birdHeight)
     birdWhite.draw(in: birdRect, from: .zero, operation: .sourceOver, fraction: 1)
 
-    // 录制红点（叠在右上括号角上作 REC 徽章——鸟放大后让位，角标构图）
-    let dotCenter = CGPoint(x: 858, y: 858)
-    let dotRadius: CGFloat = 50
+    // 录制红点（右上括号内侧：完全在取景框内，不压括号臂、不碰蜂鸟）
+    let dotCenter = CGPoint(x: 786, y: 786)
+    let dotRadius: CGFloat = 44
     NSColor(red: 1.0, green: 0.28, blue: 0.30, alpha: 1).setFill()
     NSBezierPath(ovalIn: CGRect(x: dotCenter.x - dotRadius, y: dotCenter.y - dotRadius,
                                 width: dotRadius * 2, height: dotRadius * 2)).fill()
