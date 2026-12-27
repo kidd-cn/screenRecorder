@@ -1805,6 +1805,32 @@ final class OfflineZoomRendererTests: XCTestCase {
         try assertPixel(zoomed, x: 32, y: 90, near: marker, "门开：升格主源片段缩放生效（标记放大移到 x32）")
         try assertPixel(zoomed, x: 92, y: 90, near: background, "门开：原标记位出画 → 背景")
 
+        // 重复身份（deferred 清理 #4）：同文件导入两次（两个条目 id → 同一 URL）——
+        // zoom 门按身份**集合**判定，两个 id 的冻结帧都套缩放（原「取首个」实现必有一帧漏缩放）。
+        let dupClips = [EditClip(sourceStart: 0.5, sourceEnd: 0.5, frozenDuration: 1.0,
+                                 sourceID: "main-1"),
+                        EditClip(sourceStart: 0.5, sourceEnd: 0.5, frozenDuration: 1.0,
+                                 sourceID: "main-2")]
+        let dupURL = try await OfflineZoomRenderer.render(
+            sourceURL: sourceURL,
+            segments: zoomSegments,
+            clips: dupClips,
+            destinationURL: directory.appendingPathComponent("重复身份zoom_两帧.mp4"),
+            mediaSources: [EditMediaSource(id: "main-1", bookmark: Data(), name: "主源.mp4"),
+                           EditMediaSource(id: "main-2", bookmark: Data(), name: "主源副本.mp4")],
+            poolSourceURLs: ["main-1": sourceURL, "main-2": sourceURL],
+            options: ExportVideoOptions(fps: nil, maxHeight: nil, codec: .h264),
+            progress: { _ in },
+            context: CIContext(options: [.useSoftwareRenderer: true]))
+        let dupGenerator = AVAssetImageGenerator(asset: AVURLAsset(url: dupURL))
+        dupGenerator.appliesPreferredTrackTransform = true
+        dupGenerator.requestedTimeToleranceBefore = .zero
+        dupGenerator.requestedTimeToleranceAfter = .zero
+        let dupFirst = try await dupGenerator.image(at: CMTime(seconds: 0.75, preferredTimescale: 600)).image
+        let dupSecond = try await dupGenerator.image(at: CMTime(seconds: 1.25, preferredTimescale: 600)).image
+        try assertPixel(dupFirst, x: 32, y: 90, near: marker, "重复身份①：冻结帧缩放生效")
+        try assertPixel(dupSecond, x: 32, y: 90, near: marker, "重复身份②：冻结帧缩放生效（原实现取首个必漏）")
+
         // 门关（池表无同文件条目）：全部片段来源不可达 → 渲染响亮失败（既有「解析失败
         // 跳过片段」语义的空集出口）。生产中 resolveSourceURLs 恒身份直供主源，门关仅
         // 出现在书签整体失效场景。
