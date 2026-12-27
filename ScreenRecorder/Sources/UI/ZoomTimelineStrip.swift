@@ -569,8 +569,9 @@ final class ZoomTimelineCanvas: NSView {
     }
 
     private var dragSession: DragSession?
-    /// 换位拖拽预览（源块半透明跟手 + 目标接缝高亮线；Task 8 / 2026-12-20 跟手修正）。
-    private var reorderDragPreview: (fromIndex: Int, targetIndex: Int, dragDX: CGFloat)?
+    /// 换位拖拽的指针位移（幽灵块跟手偏移；fromIndex/targetIndex 从 session.kind 读——
+    /// 单一真源，无冗余副本）。
+    private var reorderDragDX: CGFloat?
     /// 片段块按下待定态（2026-12-19 换位 Task 7）：未拖 ≥6px 前是单击候选（选中 +
     /// 播放头落点）；拖越阈值 → Task 8 升格为换位会话。nil = 无待定。
     private var pendingClipPress: (index: Int, startX: CGFloat, time: TimeInterval)?
@@ -802,7 +803,7 @@ final class ZoomTimelineCanvas: NSView {
 
         // 换位拖拽预览（Task 8）：源块半透明 + 目标接缝高亮线（3pt 蓝条）。
         if let session = dragSession, case .reorder(let fromIndex, let targetIndex) = session.kind,
-           scale > 0, let preview = reorderDragPreview {
+           scale > 0, let dragDX = reorderDragDX {
             let blocks = ZoomTimelineGeometry.clipBlocks(
                 clips: model.clips, scale: scale, offset: offset, height: bounds.height)
             let band = ZoomTimelineGeometry.videoBandRect(height: bounds.height, width: bounds.width)
@@ -810,7 +811,7 @@ final class ZoomTimelineCanvas: NSView {
                 // 幽灵块跟手：源块矩形按指针位移刚性平移。
                 NSColor.white.withAlphaComponent(0.4).setFill()
                 NSBezierPath(rect: source.rect.offsetBy(
-                    dx: preview.dragDX, dy: 0)).fill()
+                    dx: dragDX, dy: 0)).fill()
             }
             let boundaries = model.clipsDocument.seamBoundaries(of: model.clips)
             // 预览线 = 目标下标的插入缝（当前布局）：t ≥ f ⇔ 缝 t+1，否则缝 t。
@@ -1247,7 +1248,7 @@ final class ZoomTimelineCanvas: NSView {
     override func cancelOperation(_ sender: Any?) {
         if case .reorder = dragSession?.kind {
             dragSession = nil
-            reorderDragPreview = nil
+            reorderDragDX = nil
         }
         super.cancelOperation(sender)
     }
@@ -1525,8 +1526,7 @@ final class ZoomTimelineCanvas: NSView {
                 target += 1
             }
             dragSession?.kind = .reorder(fromIndex: fromIndex, targetIndex: target)
-            reorderDragPreview = (fromIndex: fromIndex, targetIndex: target,
-                                  dragDX: point.x - session.startX)
+            reorderDragDX = point.x - session.startX
         case .rippleDelete(let anchor):
             // 波纹删除拖选（⌥ 武装——Task 7 手势重划 D2：原空白拖选退役）：红罩预览
             //（含磁吸/穿越）；扫查跟随光标（原始成品坐标）。无 ⌥ → 仅点击跳播路径。
@@ -1565,7 +1565,7 @@ final class ZoomTimelineCanvas: NSView {
             model?.ripplePreview = nil
             if model?.dragPreview != nil { model?.dragPreview = nil }
             overlayDragPreview = nil
-            reorderDragPreview = nil
+            reorderDragDX = nil
         }
         // 片段块单击（未拖 ≥6px）：选中该片段 + 播放头落到点击点（2026-12-19 D2）。
         if let pending = pendingClipPress {
