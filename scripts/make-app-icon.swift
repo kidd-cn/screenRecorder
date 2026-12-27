@@ -13,21 +13,17 @@ func render(scale: CGFloat) -> NSImage {
     let ctx = NSGraphicsContext.current!.cgContext
     ctx.scaleBy(x: canvas * scale / 1024, y: canvas * scale / 1024)
 
-    // 圆角矩形（Big Sur 图标网格：824×824 @ (100,100)，圆角 185）
-    let rect = CGRect(x: 100, y: 100, width: 824, height: 824)
-    let path = NSBezierPath(roundedRect: rect, xRadius: 185, yRadius: 185)
-    ctx.saveGState()
-    ctx.addPath(path.cgPath)
-    ctx.clip()
+    // 满版方形（新图标管线：系统自动切圆角——Dock/Finder 同一合成结果；内容留
+    // ~8% 边距避开圆角裁切）
+    let rect = CGRect(x: 0, y: 0, width: 1024, height: 1024)
     // 绿色渐变（顶亮绿 → 底深绿；与时间线 UI 的 systemGreen 家族一致）
     let gradient = NSGradient(starting: NSColor(red: 0.05, green: 0.42, blue: 0.28, alpha: 1),
                               ending: NSColor(red: 0.34, green: 0.86, blue: 0.60, alpha: 1))!
     gradient.draw(in: rect, angle: 90)
-    ctx.restoreGState()
 
     // 取景框四角括号（白色——「屏幕录制/捕获」主语义元素；框区 190…834，臂长 130，
     // 描边 26）
-    let frameMin: CGFloat = 190, frameMax: CGFloat = 834
+    let frameMin: CGFloat = 210, frameMax: CGFloat = 814
     let arm: CGFloat = 130, stroke: CGFloat = 26
     NSColor.white.setFill()
     func bracketArm(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) {
@@ -59,14 +55,14 @@ func render(scale: CGFloat) -> NSImage {
     birdMask.draw(in: CGRect(origin: .zero, size: birdSize), from: .zero,
                   operation: .destinationIn, fraction: 1)
     birdWhite.unlockFocus()
-    let birdHeight: CGFloat = 400
+    let birdHeight: CGFloat = 380
     let birdWidth = birdHeight * birdSize.width / birdSize.height
-    let birdRect = CGRect(x: (1024 - birdWidth) / 2, y: (1024 - birdHeight) / 2 - 10,
+    let birdRect = CGRect(x: (1024 - birdWidth) / 2, y: (1024 - birdHeight) / 2 - 20,
                           width: birdWidth, height: birdHeight)
     birdWhite.draw(in: birdRect, from: .zero, operation: .sourceOver, fraction: 1)
 
     // 录制红点（右上括号臂旁：红心即「REC」）
-    let dotCenter = CGPoint(x: 762, y: 758)
+    let dotCenter = CGPoint(x: 748, y: 742)
     let dotRadius: CGFloat = 52
     NSColor(red: 1.0, green: 0.28, blue: 0.30, alpha: 1).setFill()
     NSBezierPath(ovalIn: CGRect(x: dotCenter.x - dotRadius, y: dotCenter.y - dotRadius,
