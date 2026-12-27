@@ -25,8 +25,26 @@ func render(scale: CGFloat) -> NSImage {
     gradient.draw(in: rect, angle: 90)
     ctx.restoreGState()
 
+    // 取景框四角括号（白色——「屏幕录制/捕获」主语义元素；框区 190…834，臂长 130，
+    // 描边 26）
+    let frameMin: CGFloat = 190, frameMax: CGFloat = 834
+    let arm: CGFloat = 130, stroke: CGFloat = 26
+    NSColor.white.setFill()
+    func bracketArm(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) {
+        NSBezierPath(rect: CGRect(x: x, y: y, width: width, height: height)).fill()
+    }
+    // 左上 / 右上 / 左下 / 右下（NSImage 坐标 y 向上）
+    bracketArm(x: frameMin, y: frameMax - stroke, width: arm, height: stroke)
+    bracketArm(x: frameMin, y: frameMax - arm, width: stroke, height: arm)
+    bracketArm(x: frameMax - arm, y: frameMax - stroke, width: arm, height: stroke)
+    bracketArm(x: frameMax - stroke, y: frameMax - arm, width: stroke, height: arm)
+    bracketArm(x: frameMin, y: frameMin, width: arm, height: stroke)
+    bracketArm(x: frameMin, y: frameMin, width: stroke, height: arm)
+    bracketArm(x: frameMax - arm, y: frameMin, width: arm, height: stroke)
+    bracketArm(x: frameMax - stroke, y: frameMin, width: stroke, height: arm)
+
     // 蜂鸟剪影（SF Symbol bird.fill 遮罩合成白色——palette/模板着色在脚本上下文
-    // 不生效，destinationIn 百试百灵；居中偏上）
+    // 不生效，destinationIn 百试百灵；居中，略小于框区）
     let bird = NSImage(systemSymbolName: "bird.fill", accessibilityDescription: nil)!
         .withSymbolConfiguration(.init(pointSize: 380, weight: .medium))!
     let birdSize = bird.size
@@ -41,23 +59,18 @@ func render(scale: CGFloat) -> NSImage {
     birdMask.draw(in: CGRect(origin: .zero, size: birdSize), from: .zero,
                   operation: .destinationIn, fraction: 1)
     birdWhite.unlockFocus()
-    let birdHeight: CGFloat = 470
+    let birdHeight: CGFloat = 400
     let birdWidth = birdHeight * birdSize.width / birdSize.height
-    let birdRect = CGRect(x: (1024 - birdWidth) / 2, y: (1024 - birdHeight) / 2 + 60,
+    let birdRect = CGRect(x: (1024 - birdWidth) / 2, y: (1024 - birdHeight) / 2 - 10,
                           width: birdWidth, height: birdHeight)
     birdWhite.draw(in: birdRect, from: .zero, operation: .sourceOver, fraction: 1)
 
-    // 录制红点（右上：白描边红心——「REC」视觉）
-    let dotCenter = CGPoint(x: 790, y: 800)
-    let dotRadius: CGFloat = 62
+    // 录制红点（右上括号臂旁：红心即「REC」）
+    let dotCenter = CGPoint(x: 762, y: 758)
+    let dotRadius: CGFloat = 52
     NSColor(red: 1.0, green: 0.28, blue: 0.30, alpha: 1).setFill()
     NSBezierPath(ovalIn: CGRect(x: dotCenter.x - dotRadius, y: dotCenter.y - dotRadius,
                                 width: dotRadius * 2, height: dotRadius * 2)).fill()
-    NSColor.white.withAlphaComponent(0.92).setStroke()
-    let ring = NSBezierPath(ovalIn: CGRect(x: dotCenter.x - dotRadius - 12, y: dotCenter.y - dotRadius - 12,
-                                           width: dotRadius * 2 + 24, height: dotRadius * 2 + 24))
-    ring.lineWidth = 12
-    ring.stroke()
 
     img.unlockFocus()
     return img
